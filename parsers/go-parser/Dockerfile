@@ -10,9 +10,9 @@ RUN apk add --no-cache git ca-certificates
 
 WORKDIR /build
 
-# Cache dependencies
-COPY go.mod go.sum* ./
-RUN go mod download 2>/dev/null || true
+# Cache dependencies — go mod tidy generates go.sum if missing
+COPY go.mod ./
+RUN go mod tidy && go mod download
 
 # Build static binary
 COPY *.go ./

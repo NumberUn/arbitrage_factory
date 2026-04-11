@@ -18,10 +18,9 @@ crash.*.log
 # Go
 # =============================================================================
 **/vendor/
-**/go.sum
-# Compiled binaries
-**/parser
-**/dex-client
+# Compiled binaries only (not directories named parser/dex-client)
+parsers/go-parser/parser
+parsers/dex-client/dex-client
 **/*.exe
 
 # =============================================================================
@@ -71,4 +70,3 @@ venv/
 # =============================================================================
 files.zip
 files/
-{infra,parsers/
