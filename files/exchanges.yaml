@@ -1,0 +1,43 @@
+# =============================================================================
+# Exchange Parser Configuration
+#
+# min_depth_usd: minimum USD value at top of book to log
+#   - If best bid/ask < this value, parser digs deeper into the book
+#   - Prevents logging thin, meaningless top-of-book quotes
+#
+# max_internal_latency_us: max microseconds for processing one update
+#   - If exceeded, latency_alert flag is set
+#   - Sustained violations trigger optimization warnings
+# =============================================================================
+
+min_depth_usd: 50
+max_internal_latency_us: 50000   # 50ms — should be way under this for Go
+batch_size: 100                   # flush to DB every N snapshots
+flush_interval_ms: 1000           # or every 1 second, whichever comes first
+
+exchanges:
+  # --- Reference implementation ---
+  - slug: binance
+    name: Binance
+    type: CEX
+    ws_url: "wss://stream.binance.com:9443/ws"
+    rest_url: "https://api.binance.com"
+    parser: binance
+    rate_limit_ms: 100
+    pairs:
+      - BTC/USDT
+      - ETH/USDT
+      - SOL/USDT
+      - XRP/USDT
+
+  # --- Template for adding new exchanges ---
+  # - slug: mexc
+  #   name: MEXC
+  #   type: CEX
+  #   ws_url: "wss://wbs.mexc.com/ws"
+  #   rest_url: "https://api.mexc.com"
+  #   parser: generic_ccxt    # or custom parser name
+  #   rate_limit_ms: 100
+  #   pairs:
+  #     - BTC/USDT
+  #     - ETH/USDT

@@ -1,0 +1,140 @@
+version: "3.9"
+
+# =============================================================================
+# Crypto Arbitrage Scout System — Docker Compose
+# Target: AWS EC2 t3.small (Tokyo ap-northeast-1) — 2 vCPU, 2GB RAM
+# =============================================================================
+
+services:
+
+  # ---------------------------------------------------------------------------
+  # PostgreSQL — orderbook snapshots + exchange metadata
+  # ---------------------------------------------------------------------------
+  postgres:
+    image: timescale/timescaledb:latest-pg16
+    container_name: arb-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-arb}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-arbdata}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./infra/sql/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    ports:
+      - "127.0.0.1:5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U arb -d arbdata"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          cpus: "0.5"
+
+  # ---------------------------------------------------------------------------
+  # Redis — heartbeat, pub/sub between services, caching
+  # ---------------------------------------------------------------------------
+  redis:
+    image: redis:7-alpine
+    container_name: arb-redis
+    restart: unless-stopped
+    command: redis-server --maxmemory 64mb --maxmemory-policy allkeys-lru --save ""
+    ports:
+      - "127.0.0.1:6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          memory: 96M
+          cpus: "0.15"
+
+  # ---------------------------------------------------------------------------
+  # Go Orderbook Parser — main data collection service
+  # ---------------------------------------------------------------------------
+  parser:
+    build:
+      context: ./parsers/go-parser
+      dockerfile: Dockerfile
+    container_name: arb-parser
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: "postgres://${POSTGRES_USER:-arb}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-arbdata}?sslmode=disable"
+      REDIS_URL: "redis://redis:6379/0"
+      MIN_DEPTH_USD: ${MIN_DEPTH_USD:-50}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      MAX_INTERNAL_LATENCY_MS: ${MAX_INTERNAL_LATENCY_MS:-50}
+    volumes:
+      - ./configs/exchanges.yaml:/app/configs/exchanges.yaml:ro
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: "0.5"
+
+  # ---------------------------------------------------------------------------
+  # Analyzer — daily cron, arb pair detection
+  # ---------------------------------------------------------------------------
+  analyzer:
+    build:
+      context: ./analyzer
+      dockerfile: Dockerfile
+    container_name: arb-analyzer
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: "postgres://${POSTGRES_USER:-arb}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-arbdata}?sslmode=disable"
+      REDIS_URL: "redis://redis:6379/0"
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:?Set TELEGRAM_BOT_TOKEN in .env}
+      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:?Set TELEGRAM_CHAT_ID in .env}
+      # Run analysis at 00:05 UTC daily
+      CRON_SCHEDULE: ${CRON_SCHEDULE:-"5 0 * * *"}
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: "0.3"
+
+  # ---------------------------------------------------------------------------
+  # Telegram Bot — notifications + command interface
+  # ---------------------------------------------------------------------------
+  telegram-bot:
+    build:
+      context: ./telegram-bot
+      dockerfile: Dockerfile
+    container_name: arb-telegram
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: "postgres://${POSTGRES_USER:-arb}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-arbdata}?sslmode=disable"
+      REDIS_URL: "redis://redis:6379/0"
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN}
+      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID}
+    deploy:
+      resources:
+        limits:
+          memory: 64M
+          cpus: "0.1"
+
+volumes:
+  pgdata:
+    driver: local

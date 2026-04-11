@@ -1,0 +1,3 @@
+key_pair_name_tokyo     = "tokyo_key"
+key_pair_name_frankfurt = "frankfurt_key"
+allowed_ssh_cidrs       = ["YOUR_IP/32"]  # Replace with your IP
