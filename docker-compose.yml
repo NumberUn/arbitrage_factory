@@ -111,6 +111,33 @@ services:
           cpus: "0.3"
 
   # ---------------------------------------------------------------------------
+  # DEX Client — on-chain price monitoring (Synthetix sUSD, etc.)
+  # ---------------------------------------------------------------------------
+  dex-client:
+    build:
+      context: ./parsers/dex-client
+      dockerfile: Dockerfile
+    container_name: arb-dex-client
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: "postgres://${POSTGRES_USER:-arb}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-arbdata}?sslmode=disable"
+      REDIS_URL: "redis://redis:6379/0"
+      OPTIMISM_RPC_URL: ${OPTIMISM_RPC_URL:-}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    volumes:
+      - ./configs/dex-exchanges.yaml:/app/configs/dex-exchanges.yaml:ro
+    deploy:
+      resources:
+        limits:
+          memory: 128M
+          cpus: "0.2"
+
+  # ---------------------------------------------------------------------------
   # Telegram Bot — notifications + command interface
   # ---------------------------------------------------------------------------
   telegram-bot:

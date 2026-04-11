@@ -21,8 +21,11 @@ type BinanceDepthMsg struct {
 	Asks         [][]string `json:"asks"`
 }
 
-// BinanceParser implements exchange-specific message parsing
+// BinanceParser implements exchange-specific message parsing for spot markets
 type BinanceParser struct{}
+
+// BinanceFuturesParser implements exchange-specific message parsing for perpetual futures
+type BinanceFuturesParser struct{}
 
 // BuildSubscribeMsg creates the WebSocket subscription message for Binance
 func (p *BinanceParser) BuildSubscribeMsg(pairs []string) ([]byte, error) {
@@ -44,6 +47,16 @@ func (p *BinanceParser) BuildSubscribeMsg(pairs []string) ([]byte, error) {
 
 // ParseMessage parses a Binance WebSocket depth message into RawOrderbook
 func (p *BinanceParser) ParseMessage(data []byte, pair string) (*RawOrderbook, error) {
+	return parseBinanceDepthMessage(data, pair, "SPOT")
+}
+
+// ParseMessage for futures market
+func (pf *BinanceFuturesParser) ParseMessage(data []byte, pair string) (*RawOrderbook, error) {
+	return parseBinanceDepthMessage(data, pair, "PERP")
+}
+
+// parseBinanceDepthMessage is the common depth parsing logic for both spot and futures
+func parseBinanceDepthMessage(data []byte, pair string, marketType string) (*RawOrderbook, error) {
 	var msg BinanceDepthMsg
 	if err := json.Unmarshal(data, &msg); err != nil {
 		return nil, fmt.Errorf("binance unmarshal: %w", err)
@@ -54,12 +67,21 @@ func (p *BinanceParser) ParseMessage(data []byte, pair string) (*RawOrderbook, e
 		return nil, nil // not an error, just not a depth message
 	}
 
+	// Extract quote asset from pair (e.g., "BTC/USDT" -> "USDT")
+	var quoteAsset string
+	parts := strings.Split(pair, "/")
+	if len(parts) == 2 {
+		quoteAsset = parts[1]
+	}
+
 	ob := &RawOrderbook{
 		Exchange:   "binance",
 		Pair:       pair,
-		TsExchange: time.Now(), // Binance depth stream doesn't include timestamp
+		TsExchange: time.Time{}, // Binance depth stream doesn't include timestamp, use zero value
 		Bids:       make([]OrderLevel, 0, len(msg.Bids)),
 		Asks:       make([]OrderLevel, 0, len(msg.Asks)),
+		MarketType: marketType,
+		QuoteAsset: quoteAsset,
 	}
 
 	for _, bid := range msg.Bids {
@@ -95,12 +117,49 @@ func (p *BinanceParser) ParseMessage(data []byte, pair string) (*RawOrderbook, e
 	return ob, nil
 }
 
-// GetWSURL returns the WebSocket URL for Binance
+// GetWSURL returns the WebSocket URL for Binance Spot
 func (p *BinanceParser) GetWSURL() string {
 	return "wss://stream.binance.com:9443/ws"
+}
+
+// GetMarketType returns the market type for Binance Spot
+func (p *BinanceParser) GetMarketType() string {
+	return "SPOT"
 }
 
 // GetPairSymbol converts normalized pair to exchange format
 func (p *BinanceParser) GetPairSymbol(pair string) string {
 	return strings.ToLower(strings.ReplaceAll(pair, "/", ""))
+}
+
+// GetWSURL returns the WebSocket URL for Binance Futures
+func (pf *BinanceFuturesParser) GetWSURL() string {
+	return "wss://fstream.binance.com/ws"
+}
+
+// GetMarketType returns the market type for Binance Futures
+func (pf *BinanceFuturesParser) GetMarketType() string {
+	return "PERP"
+}
+
+// GetPairSymbol converts normalized pair to exchange format
+func (pf *BinanceFuturesParser) GetPairSymbol(pair string) string {
+	return strings.ToLower(strings.ReplaceAll(pair, "/", ""))
+}
+
+// BuildSubscribeMsg for futures (same format as spot)
+func (pf *BinanceFuturesParser) BuildSubscribeMsg(pairs []string) ([]byte, error) {
+	streams := make([]string, len(pairs))
+	for i, pair := range pairs {
+		symbol := strings.ToLower(strings.ReplaceAll(pair, "/", ""))
+		streams[i] = fmt.Sprintf("%s@depth20@100ms", symbol)
+	}
+
+	msg := map[string]interface{}{
+		"method": "SUBSCRIBE",
+		"params": streams,
+		"id":     1,
+	}
+
+	return json.Marshal(msg)
 }

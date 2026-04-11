@@ -1,0 +1,45 @@
+rpc_provider: "alchemy"
+rpc_url: "${OPTIMISM_RPC_URL}"
+chain_id: 10
+poll_interval_ms: 2000
+
+protocols:
+  - slug: synthetix_susd
+    name: "Synthetix sUSD"
+    chain: optimism
+    chain_id: 10
+    stablecoin:
+      symbol: sUSD
+      address: "0x8c6f28f2f1a3c87f0f938b96d27520d9751ec8d9"
+      decimals: 18
+      peg_target: 1.00
+      peg_currency: USD
+    pools:
+      - name: "Velodrome USDC/sUSD v2"
+        address: "0xbc26519f936a90e78fe2c9aa2a03cc208f041234"
+        type: "velodrome_v2"
+        token0: USDC
+        token1: sUSD
+        token0_decimals: 6
+        token1_decimals: 18
+        priority: 1
+      - name: "Velodrome USDC/sUSD SlipStream"
+        address: "0x3c01ec09d15d5450fc702dc4353b17cd2978d8a5"
+        type: "velodrome_v2"
+        token0: USDC
+        token1: sUSD
+        token0_decimals: 6
+        token1_decimals: 18
+        priority: 2
+      - name: "Curve 3CRV/sUSD"
+        address: "0x061b87122ed14b9526a813209c8a59a633257bab"
+        type: "curve_stable"
+        token0: "3CRV"
+        token1: sUSD
+        token0_decimals: 18
+        token1_decimals: 18
+        priority: 3
+    pairs:
+      - sUSD/USDC
+    market_type: DEX
+    canonical_pair: "sUSD/USDC:DEX"

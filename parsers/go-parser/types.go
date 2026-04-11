@@ -6,18 +6,27 @@ import "time"
 // Core types for orderbook parsing
 // =============================================================================
 
+// MarketConfig defines configuration for a specific market type (spot, perp, etc)
+type MarketConfig struct {
+	Pairs      []string `yaml:"pairs"`      // trading pairs in this market
+	WSEndpoint string   `yaml:"ws_endpoint"` // WebSocket URL for this market
+}
+
 // ExchangeConfig — per-exchange configuration loaded from YAML
 type ExchangeConfig struct {
-	Slug              string   `yaml:"slug"`
-	Name              string   `yaml:"name"`
-	Type              string   `yaml:"type"` // CEX | DEX
+	Slug              string                `yaml:"slug"`
+	Name              string                `yaml:"name"`
+	Type              string                `yaml:"type"` // CEX | DEX
+	RestURL           string                `yaml:"rest_url"`
+	RateLimitMs       int                   `yaml:"rate_limit_ms"`
+	SubscribeTemplate string                `yaml:"subscribe_template"`
+	Parser            string                `yaml:"parser"` // binance | mexc | custom
+	Markets           map[string]MarketConfig `yaml:"markets"` // "spot" -> config, "perp" -> config
+	SymbolMap         map[string]string     `yaml:"symbol_map"` // native symbol -> canonical pair
+
+	// Legacy fields for backward compatibility (will be removed once all exchanges use Markets)
 	WSURL             string   `yaml:"ws_url"`
-	RestURL           string   `yaml:"rest_url"`
 	Pairs             []string `yaml:"pairs"`
-	RateLimitMs       int      `yaml:"rate_limit_ms"`
-	SubscribeTemplate string   `yaml:"subscribe_template"`
-	// How to extract data from WS messages
-	Parser string `yaml:"parser"` // binance | generic_ccxt | custom
 }
 
 // Config — global parser configuration
@@ -60,6 +69,9 @@ type EffectiveTOB struct {
 	LatencyMs        int   // network latency: TsLocal - TsExchange
 	InternalLatencyUs int64 // processing time in microseconds
 	LatencyAlert     bool  // true if InternalLatencyUs > threshold
+
+	QuoteAsset string // "USDT" | "USDC" | other quote asset
+	MarketType string // "SPOT" | "PERP" | other market type
 }
 
 // RawOrderbook — full orderbook snapshot from exchange
@@ -69,6 +81,8 @@ type RawOrderbook struct {
 	TsExchange time.Time
 	Bids       []OrderLevel // sorted desc by price
 	Asks       []OrderLevel // sorted asc by price
+	MarketType string       // "SPOT" | "PERP"
+	QuoteAsset string       // "USDT" | "USDC" | etc
 }
 
 // HealthStatus — parser health metrics

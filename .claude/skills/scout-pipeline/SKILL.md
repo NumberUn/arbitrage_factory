@@ -156,10 +156,20 @@ VALUES ('<Name>', '<slug>', 'CEX', <year>, true,
 
 ### Step 2b — For DEX / On-chain exchanges (Categories A, D):
 
-These need a different client architecture (not Go WS parser). Note in file:
-- Mark status as `⚠️ issues` with note "Requires on-chain client, not WS parser"
-- Send Telegram noting this is Phase 2 work
-- Move to next exchange (do NOT block pipeline on DEX architecture)
+**DEX client is now implemented.** Read `.claude/skills/dex-client/SKILL.md` first.
+
+DEX protocols use `parsers/dex-client/` (separate Go service), NOT `parsers/go-parser/`.
+
+Create `parsers/dex-client/protocol_<slug>.go`:
+1. Implement `ProtocolParser` interface (GetPoolAddresses, ParseSwapEvent, etc.)
+2. Identify AMM pool addresses and event topics (Swap, Sync)
+3. Determine token decimals (CRITICAL — USDC=6, most others=18)
+4. Register in `parsers/dex-client/main.go` protocol factory
+5. Add config entry in `configs/dex-exchanges.yaml`
+6. Add exchange row in DB with `type='DEX'`, `supported_markets='{DEX}'`
+7. Docker service: `dex-client` (separate from `parser`)
+
+Reference implementation: `protocol_synthetix.go` (Synthetix sUSD on Optimism)
 
 ---
 

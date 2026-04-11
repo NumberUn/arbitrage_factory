@@ -37,6 +37,7 @@ CREATE TABLE IF NOT EXISTS exchanges (
     rest_orderbook_endpoint TEXT,
     status          TEXT DEFAULT 'candidate',      -- candidate | scouted | approved | active | disabled
     notes           TEXT,
+    supported_markets   TEXT[] DEFAULT '{SPOT}',   -- SPOT | PERP | MARGIN
     created_at      TIMESTAMPTZ DEFAULT NOW(),
     updated_at      TIMESTAMPTZ DEFAULT NOW()
 );
@@ -50,23 +51,27 @@ CREATE TABLE IF NOT EXISTS orderbook_snapshots (
     ts_exchange     TIMESTAMPTZ,                   -- exchange-reported timestamp
     exchange_id     INT             NOT NULL REFERENCES exchanges(id),
     pair            TEXT            NOT NULL,       -- e.g. BTC/USDT
-    
+
     -- Effective best bid/ask at MIN_DEPTH_USD threshold
     bid_price       NUMERIC(20,8)   NOT NULL,
     bid_qty         NUMERIC(20,8)   NOT NULL,
     bid_depth_usd   NUMERIC(18,2)   NOT NULL,      -- total USD depth accumulated
     bid_levels      SMALLINT        NOT NULL,       -- how many levels deep we went
-    
+
     ask_price       NUMERIC(20,8)   NOT NULL,
     ask_qty         NUMERIC(20,8)   NOT NULL,
     ask_depth_usd   NUMERIC(18,2)   NOT NULL,
     ask_levels      SMALLINT        NOT NULL,
-    
+
     latency_ms      INT,                           -- ts_local - ts_exchange
     internal_latency_us  INT,                      -- processing time in microseconds
 
     -- Alert flag: TRUE if internal latency exceeded threshold
-    latency_alert   BOOLEAN         DEFAULT FALSE
+    latency_alert   BOOLEAN         DEFAULT FALSE,
+
+    -- Quote asset and market type
+    quote_asset     TEXT,                          -- USDT | USDC | etc
+    market_type     TEXT            DEFAULT 'SPOT' -- SPOT | PERP
 );
 
 -- Convert to TimescaleDB hypertable (partition by day)
@@ -93,30 +98,36 @@ CREATE TABLE IF NOT EXISTS arb_reports (
     exchange_a_id   INT NOT NULL REFERENCES exchanges(id),
     exchange_b_id   INT NOT NULL REFERENCES exchanges(id),
     pair            TEXT NOT NULL,
-    
+
     -- A→B direction: buy on B, sell on A
     spread_ab_mean_bps   NUMERIC(10,4),
     spread_ab_max_bps    NUMERIC(10,4),
     spread_ab_count      INT,                      -- how many times spread was positive
-    
+
     -- B→A direction: buy on A, sell on B
     spread_ba_mean_bps   NUMERIC(10,4),
     spread_ba_max_bps    NUMERIC(10,4),
     spread_ba_count      INT,
-    
+
     -- Net after fees
     net_spread_ab_bps    NUMERIC(10,4),
     net_spread_ba_bps    NUMERIC(10,4),
-    
+
     -- Depth info
     avg_depth_a_usd      NUMERIC(18,2),
     avg_depth_b_usd      NUMERIC(18,2),
-    
+
     -- Is this a viable bi-directional pair?
     bidirectional        BOOLEAN DEFAULT FALSE,
-    
-    created_at      TIMESTAMPTZ DEFAULT NOW(),
-    
+
+    -- Quote asset mismatch flag
+    quote_mismatch       BOOLEAN DEFAULT FALSE,
+
+    -- Market type for analysis
+    market_type          TEXT,                      -- SPOT | PERP
+
+    created_at           TIMESTAMPTZ DEFAULT NOW(),
+
     UNIQUE(report_date, exchange_a_id, exchange_b_id, pair)
 );
 

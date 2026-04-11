@@ -126,6 +126,7 @@ func (bw *BatchWriter) flushBatch(ctx context.Context, batch []*EffectiveTOB) {
 		"bid_price", "bid_qty", "bid_depth_usd", "bid_levels",
 		"ask_price", "ask_qty", "ask_depth_usd", "ask_levels",
 		"latency_ms", "internal_latency_us", "latency_alert",
+		"quote_asset", "market_type",
 	}
 	numCols := len(cols)
 
@@ -149,6 +150,7 @@ func (bw *BatchWriter) flushBatch(ctx context.Context, batch []*EffectiveTOB) {
 			tob.BidPrice, tob.BidQty, tob.BidDepthUSD, tob.BidLevels,
 			tob.AskPrice, tob.AskQty, tob.AskDepthUSD, tob.AskLevels,
 			tob.LatencyMs, tob.InternalLatencyUs, tob.LatencyAlert,
+			tob.QuoteAsset, tob.MarketType,
 		}
 	}
 

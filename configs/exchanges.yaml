@@ -16,28 +16,49 @@ batch_size: 100                   # flush to DB every N snapshots
 flush_interval_ms: 1000           # or every 1 second, whichever comes first
 
 exchanges:
-  # --- Reference implementation ---
+  # --- Binance Spot & Futures ---
   - slug: binance
     name: Binance
     type: CEX
-    ws_url: "wss://stream.binance.com:9443/ws"
-    rest_url: "https://api.binance.com"
     parser: binance
     rate_limit_ms: 100
-    pairs:
-      - BTC/USDT
-      - ETH/USDT
-      - SOL/USDT
-      - XRP/USDT
+    rest_url: "https://api.binance.com"
+    markets:
+      spot:
+        pairs:
+          - BTC/USDT
+          - ETH/USDT
+          - SOL/USDT
+          - XRP/USDT
+        ws_endpoint: "wss://stream.binance.com:9443/ws"
+      perp:
+        pairs:
+          - BTC/USDT
+          - ETH/USDT
+        ws_endpoint: "wss://fstream.binance.com/ws"
+    symbol_map:
+      BTCUSDT: BTC/USDT
+      ETHUSDT: ETH/USDT
+      SOLUSDT: SOL/USDT
+      XRPUSDT: XRP/USDT
 
-  # --- Template for adding new exchanges ---
-  # - slug: mexc
-  #   name: MEXC
-  #   type: CEX
-  #   ws_url: "wss://wbs.mexc.com/ws"
-  #   rest_url: "https://api.mexc.com"
-  #   parser: generic_ccxt    # or custom parser name
-  #   rate_limit_ms: 100
-  #   pairs:
-  #     - BTC/USDT
-  #     - ETH/USDT
+  # --- MEXC Spot ---
+  - slug: mexc
+    name: MEXC
+    type: CEX
+    parser: mexc
+    rate_limit_ms: 100
+    rest_url: "https://api.mexc.com"
+    markets:
+      spot:
+        pairs:
+          - BTC/USDT
+          - ETH/USDT
+          - SOL/USDT
+          - XRP/USDT
+        ws_endpoint: "wss://wbs.mexc.com/raw"
+    symbol_map:
+      BTCUSDT: BTC/USDT
+      ETHUSDT: ETH/USDT
+      SOLUSDT: SOL/USDT
+      XRPUSDT: XRP/USDT

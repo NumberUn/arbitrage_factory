@@ -31,7 +31,7 @@ Stage 6: Deployed        → docker compose up -d on Tokyo + Frankfurt
 
 | # | Exchange/Protocol | Stablecoin | Peg | Arb Mechanism | Status | Notes |
 |---|---|---|---|---|---|---|
-| 1 | **Synthetix** | sUSD | USD | sUSD regularly trades $0.96-0.99. Redemption via protocol at $1 through debt burning. Highest-fidelity USDN analog. On Optimism + Base. | 🔲 pending | DEX, needs web3 client not WS |
+| 1 | **Synthetix** | sUSD | USD | sUSD regularly trades $0.96-0.99. Redemption via protocol at $1 through debt burning. Highest-fidelity USDN analog. On Optimism + Base. | ⚠️ issues | DEX — requires on-chain client, not WS parser. Phase 2 work. |
 | 2 | **Hyperliquid** | USDH | USD | Launched Sep 2025. USDH/USDC spot pair. Traded $1.001 on day 1 — peg not yet stable. Platform is perp DEX rank ~8 globally. | 🔲 pending | DEX, USDC collateral |
 | 3 | **Aave** | GHO | USD | GHO historically $0.96-0.99. Stability Module redeems at $1. On-chain, verifiable. Active on Ethereum mainnet + Arbitrum. | 🔲 pending | DEX, needs on-chain client |
 | 4 | **Kujira** | USK | USD | Liquidation-backed stablecoin on Cosmos. Same USDN pattern: USK depegs, liquidation bots arbitrage back. Small volume but clean mechanism. | 🔲 pending | Cosmos chain, non-EVM |
@@ -72,7 +72,7 @@ Stage 6: Deployed        → docker compose up -d on Tokyo + Frankfurt
 | # | Exchange | CoinGecko Trust | EU Access | Why Interesting | Status | Notes |
 |---|---|---|---|---|---|---|
 | 21 | **CoinEx** | 7/10 | ✅ Yes | Large altcoin listing. Prices lag Binance 0.5-2% on small caps. Founded 2017. | 🔲 pending | |
-| 22 | **MEXC** | 8/10 | ✅ Yes | Massive new token listings. Huge spread on listing day (sometimes 5-20%). | 🔲 pending | Top target |
+| 22 | **MEXC** | 8/10 | ✅ Yes | Massive new token listings. Huge spread on listing day (sometimes 5-20%). | ⏳ validating | Parser written, pending deploy |
 | 23 | **Gate.io** | 9/10 | ✅ Yes | Early listings. GT token pairs. Large orderbook depth on altcoins. | 🔲 pending | Near top 10 |
 | 24 | **Phemex** | 7/10 | ✅ Yes | Spot-perp basis trading. Funding rate arb. | 🔲 pending | |
 | 25 | **BingX** | 7/10 | ✅ Yes | Copy-trading exchange. Price lags due to architecture. | 🔲 pending | |
@@ -128,7 +128,7 @@ Before moving to next exchange, agent MUST:
 ## Current Position Tracker
 
 ```
-Last completed: — (none yet)
-Currently processing: — (none)
-Next up: #1 Synthetix / sUSD
+Last completed: #1 Synthetix (⚠️ issues — DEX, Phase 2)
+Currently processing: #22 MEXC (parser written, pending deploy)
+Next up: #21 CoinEx
 ```

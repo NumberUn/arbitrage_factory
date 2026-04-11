@@ -424,6 +424,26 @@ without WHERE clause on a hypertable.
 
 ---
 
+## Agent Role Separation (MANDATORY)
+
+**Opus** (Cowork orchestrator) = architect, reviewer, prompt writer.
+**Sonnet** (subagents) = code writer, implementer.
+
+Rules:
+- Opus NEVER writes code directly. All code tasks are delegated to Sonnet agents
+  via the Agent tool with `model: sonnet`.
+- Opus reviews Sonnet's output, catches bugs, writes fix prompts if needed.
+- Opus designs architecture, writes skills, creates prompts, manages pipeline.
+- If Opus finds issues in Sonnet's code during review, it writes a NEW prompt
+  for Sonnet to fix — does NOT edit files directly.
+- Exception: trivial config edits (1-3 lines, YAML, .env, markdown status updates)
+  can be done by Opus directly.
+
+This separation ensures: best use of each model's strengths, token efficiency
+(Sonnet is faster/cheaper for code), and quality (Opus catches what Sonnet misses).
+
+---
+
 ## Agent Task Patterns
 
 These patterns define how to structure requests for Claude Code agents.

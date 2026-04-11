@@ -2,14 +2,18 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
 
+	"github.com/gorilla/websocket"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"gopkg.in/yaml.v3"
@@ -193,6 +197,10 @@ func runExchangeParser(
 	switch exchCfg.Parser {
 	case "binance":
 		parser = &BinanceParser{}
+	case "binance_futures":
+		parser = &BinanceFuturesParser{}
+	case "mexc":
+		parser = &MEXCParser{}
 	default:
 		log.Error("unknown parser type", zap.String("parser", exchCfg.Parser))
 		return
@@ -240,34 +248,277 @@ func connectAndParse(
 	health *HealthMonitor,
 	log *zap.Logger,
 ) error {
+	// If new Markets structure is used, iterate per market type
+	if len(exchCfg.Markets) > 0 {
+		var wg sync.WaitGroup
+		errChan := make(chan error, len(exchCfg.Markets))
+
+		for marketType, marketCfg := range exchCfg.Markets {
+			marketType := marketType // capture for goroutine
+			marketCfg := marketCfg
+
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				err := connectAndParseMarket(ctx, exchangeID, marketType, marketCfg, parser, exchCfg.Parser, config, writer, health, log)
+				if err != nil {
+					errChan <- err
+				}
+			}()
+		}
+
+		go func() {
+			wg.Wait()
+			close(errChan)
+		}()
+
+		// Wait for all market parsers to finish or error
+		for err := range errChan {
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	// Legacy path: single parser with old-style Pairs/WSURL
+	if len(exchCfg.Pairs) == 0 {
+		return fmt.Errorf("no pairs configured for exchange %s", exchCfg.Slug)
+	}
+
 	wsURL := exchCfg.WSURL
 	if wsURL == "" {
 		wsURL = parser.GetWSURL()
 	}
 
-	// TODO: implement actual WebSocket connection using gorilla/websocket
-	// This is the connection skeleton — exchange-specific implementations
-	// will fill in the details
+	return parseWebSocket(ctx, exchangeID, wsURL, exchCfg.Pairs, parser, config, writer, health, log)
+}
 
-	log.Info("connected", zap.String("ws_url", wsURL))
+// connectAndParseMarket handles a single market type for an exchange
+func connectAndParseMarket(
+	ctx context.Context,
+	exchangeID int,
+	marketType string,
+	marketCfg MarketConfig,
+	parser ExchangeParser,
+	parserName string,
+	config *Config,
+	writer *BatchWriter,
+	health *HealthMonitor,
+	log *zap.Logger,
+) error {
+	log = log.With(zap.String("market_type", marketType))
+
+	if len(marketCfg.Pairs) == 0 {
+		return fmt.Errorf("no pairs configured for market type %s", marketType)
+	}
+
+	// Override parser for futures/perp market types
+	marketParser := parser
+	if marketType == "perp" || marketType == "futures" {
+		switch parserName {
+		case "binance":
+			marketParser = &BinanceFuturesParser{}
+		}
+	}
+
+	wsURL := marketCfg.WSEndpoint
+	if wsURL == "" {
+		wsURL = marketParser.GetWSURL()
+	}
+
+	return parseWebSocket(ctx, exchangeID, wsURL, marketCfg.Pairs, marketParser, config, writer, health, log)
+}
+
+// parseWebSocket connects to a WebSocket URL and processes depth messages
+func parseWebSocket(
+	ctx context.Context,
+	exchangeID int,
+	wsURL string,
+	pairs []string,
+	parser ExchangeParser,
+	config *Config,
+	writer *BatchWriter,
+	health *HealthMonitor,
+	log *zap.Logger,
+) error {
+	// Parse URL to validate
+	u, err := url.Parse(wsURL)
+	if err != nil {
+		return fmt.Errorf("invalid ws url: %w", err)
+	}
+
+	// Dial WebSocket
+	dialer := websocket.DefaultDialer
+	dialer.HandshakeTimeout = 10 * time.Second
+
+	conn, _, err := dialer.DialContext(ctx, wsURL, nil)
+	if err != nil {
+		return fmt.Errorf("dial websocket: %w", err)
+	}
+	defer conn.Close()
+
+	log.Info("connected", zap.String("ws_url", u.Host))
 
 	// Subscribe to pairs
-	subMsg, err := parser.BuildSubscribeMsg(exchCfg.Pairs)
+	// Some exchanges (e.g. MEXC) require separate subscription messages per pair
+	// These are newline-delimited in the BuildSubscribeMsg output
+	subMsg, err := parser.BuildSubscribeMsg(pairs)
 	if err != nil {
 		return fmt.Errorf("build subscribe msg: %w", err)
 	}
-	log.Debug("subscribing", zap.ByteString("msg", subMsg))
 
-	// Message processing loop would go here
-	// For each message:
-	//   1. Parse raw orderbook
-	//   2. CalcEffectiveTOB with minDepthUSD
-	//   3. writer.Add(tob)
-	//   4. health.RecordLatency(exchangeID, tob.InternalLatencyUs)
+	// Split by newline and send each separately
+	subMsgs := strings.Split(string(subMsg), "\n")
+	for _, msg := range subMsgs {
+		msg = strings.TrimSpace(msg)
+		if msg == "" {
+			continue
+		}
+		if err := conn.WriteMessage(websocket.TextMessage, []byte(msg)); err != nil {
+			return fmt.Errorf("write subscribe: %w", err)
+		}
+	}
+	log.Debug("subscribed", zap.Strings("pairs", pairs))
 
-	// Placeholder — actual WS implementation will replace this
-	<-ctx.Done()
-	return nil
+	// Set read deadline and pong handler for connection health
+	conn.SetReadDeadline(time.Now().Add(60 * time.Second))
+	conn.SetPongHandler(func(string) error {
+		conn.SetReadDeadline(time.Now().Add(60 * time.Second))
+		return nil
+	})
+
+	// Message processing loop
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+		}
+
+		// Read next message
+		_, data, err := conn.ReadMessage()
+		if err != nil {
+			if websocket.IsUnexpectedCloseError(err, websocket.CloseGoingAway, websocket.CloseAbnormalClosure) {
+				log.Warn("ws closed", zap.Error(err))
+			}
+			return fmt.Errorf("read message: %w", err)
+		}
+
+		// Determine which pair this message is for (exchange-specific logic)
+		pair, rawOB, err := parseDepthMessage(data, pairs, parser, log)
+		if err != nil {
+			log.Debug("parse error", zap.Error(err))
+			continue
+		}
+
+		// Skip non-depth messages
+		if rawOB == nil {
+			continue
+		}
+
+		// Ensure rawOB has required fields
+		if rawOB.QuoteAsset == "" {
+			rawOB.QuoteAsset = extractQuoteAsset(pair)
+		}
+		if rawOB.MarketType == "" {
+			rawOB.MarketType = parser.GetMarketType()
+		}
+
+		// Calculate effective top-of-book
+		tob := CalcEffectiveTOB(rawOB, exchangeID, config.MinDepthUSD, config.MaxInternalLatencyUs)
+		tob.QuoteAsset = rawOB.QuoteAsset
+		tob.MarketType = rawOB.MarketType
+
+		// Handle empty orderbooks gracefully
+		if tob.BidPrice == 0 || tob.AskPrice == 0 {
+			log.Info("empty orderbook, skipping", zap.String("pair", pair))
+			continue
+		}
+
+		// Record in writer and health monitor
+		writer.Add(tob)
+		health.RecordLatency(exchangeID, tob.InternalLatencyUs)
+	}
+}
+
+// parseDepthMessage extracts the pair and parses the depth data
+// Returns (pair, rawOrderbook, error)
+// If the message is not a depth message, rawOrderbook will be nil (not an error)
+func parseDepthMessage(
+	data []byte,
+	pairs []string,
+	parser ExchangeParser,
+	log *zap.Logger,
+) (string, *RawOrderbook, error) {
+	// Step 1: Try Binance combined stream format: {"stream":"btcusdt@depth20@100ms","data":{...}}
+	var combined struct {
+		Stream string          `json:"stream"`
+		Data   json.RawMessage `json:"data"`
+	}
+
+	if err := json.Unmarshal(data, &combined); err == nil && combined.Stream != "" {
+		pair := extractPairFromStream(combined.Stream, pairs, parser)
+		if pair == "" {
+			return "", nil, nil
+		}
+		rawOB, err := parser.ParseMessage(combined.Data, pair)
+		return pair, rawOB, err
+	}
+
+	// Step 2: Try MEXC-style format: {"channel":"...", "symbol":"BTCUSDT", "data":{...}}
+	var symbolMsg struct {
+		Symbol string `json:"symbol"`
+	}
+	if err := json.Unmarshal(data, &symbolMsg); err == nil && symbolMsg.Symbol != "" {
+		// Map native symbol to canonical pair
+		pair := ""
+		nativeSymbol := symbolMsg.Symbol
+		for _, p := range pairs {
+			if parser.GetPairSymbol(p) == nativeSymbol {
+				pair = p
+				break
+			}
+		}
+		if pair == "" {
+			// Unknown symbol, skip
+			return "", nil, nil
+		}
+		rawOB, err := parser.ParseMessage(data, pair)
+		return pair, rawOB, err
+	}
+
+	// Step 3: Fallback — direct parse with first pair (single-pair connections)
+	if len(pairs) > 0 {
+		rawOB, err := parser.ParseMessage(data, pairs[0])
+		return pairs[0], rawOB, err
+	}
+
+	return "", nil, fmt.Errorf("no pairs available")
+}
+
+// extractPairFromStream converts exchange stream name to canonical pair
+// Example: "btcusdt@depth20@100ms" -> "BTC/USDT"
+func extractPairFromStream(stream string, pairs []string, parser ExchangeParser) string {
+	// This is exchange-specific — for Binance, we need to map symbols
+	// For now, a simple heuristic: look for a pair that matches when the symbol is lowercased
+	for _, pair := range pairs {
+		symbol := parser.GetPairSymbol(pair)
+		if symbol != "" && len(stream) > len(symbol) && stream[:len(symbol)] == symbol {
+			return pair
+		}
+	}
+	return ""
+}
+
+// extractQuoteAsset extracts the quote asset from a trading pair
+// "BTC/USDT" -> "USDT"
+func extractQuoteAsset(pair string) string {
+	parts := strings.Split(pair, "/")
+	if len(parts) == 2 {
+		return parts[1]
+	}
+	return ""
 }
 
 // ExchangeParser — interface that each exchange implements
@@ -275,6 +526,7 @@ type ExchangeParser interface {
 	BuildSubscribeMsg(pairs []string) ([]byte, error)
 	ParseMessage(data []byte, pair string) (*RawOrderbook, error)
 	GetWSURL() string
+	GetMarketType() string // "SPOT" | "PERP" | other
 	GetPairSymbol(pair string) string
 }
 
