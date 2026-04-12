@@ -13,19 +13,20 @@ import (
 //
 // WS Endpoint: wss://wbs.mexc.com/ws
 // Symbol format: BTCUSDT (uppercase, no separator) → canonical BTC/USDT:SPOT
-// Depth stream: spot@public.limit.depth.v3.api.pb@{SYMBOL}@20
+// Depth stream: spot@public.limit.depth.v3.api@{SYMBOL}@{levels}
 //   - Uses limit.depth (full snapshot), NOT aggre.depth (incremental deltas)
-//   - aggre.depth requires local orderbook caching + REST snapshots = complex & error-prone
+//   - aggre.depth uses ".api.pb" suffix; limit.depth uses ".api" suffix
 //   - limit.depth pushes complete top-N levels on every update = exactly what we need
 //   - Levels: 5, 10, or 20 (we use 20 for max depth)
-// Subscribe format: {"op":"sub","ch":"spot@public.limit.depth.v3.api.pb@BTCUSDT@20"}
-// Response format (JSON, despite .pb suffix):
-//   {"channel":"spot@public.limit.depth.v3.api.pb@BTCUSDT@20",
-//    "publiclimitdepths":{"asksList":[{"price":"93180.18","quantity":"0.219"},...],
-//                         "bidsList":[...],"eventtype":"...","version":"..."},
+// Subscribe format: {"method":"SUBSCRIPTION","params":["spot@public.limit.depth.v3.api@BTCUSDT@20"]}
+// Response format:
+//   {"channel":"spot@public.limit.depth.v3.api@BTCUSDT@20",
+//    "data":{"asksList":[{"price":"93180.18","quantity":"0.219"},...],
+//            "bidsList":[...],"eventtype":"...","version":"..."},
 //    "symbol":"BTCUSDT","sendtime":1736411838730}
+//   NOTE: response key may be "data" or "publiclimitdepths" — we try both.
 // Timestamp: sendtime field (milliseconds) in depth messages
-// Rate limits: 30 subscriptions per connection, connection timeout 1 minute without activity
+// Rate limits: 30 subscriptions per connection
 // Source: https://www.mexc.com/api-docs/spot-v3/websocket-market-streams
 // =============================================================================
 
@@ -44,60 +45,47 @@ type MEXCDepthData struct {
 }
 
 // MEXCDepthMsg represents a limit.depth message from MEXC
-// Response key is "publiclimitdepths" (not "data" as in aggre.depth)
+// Response key may be "data" or "publiclimitdepths" depending on channel.
+// We unmarshal both and merge.
 type MEXCDepthMsg struct {
 	Channel           string       `json:"channel"`
 	Symbol            string       `json:"symbol"`
-	PublicLimitDepths MEXCDepthData `json:"publiclimitdepths"`
-	SendTime          int64        `json:"sendtime"` // lowercase 't' in actual API response
+	Data              MEXCDepthData `json:"data"`              // common response key
+	PublicLimitDepths MEXCDepthData `json:"publiclimitdepths"` // alternative key
+	SendTime          int64        `json:"sendtime"`           // lowercase 't' in actual API
 }
 
 // MEXCParser implements ExchangeParser interface for MEXC spot orderbook
 type MEXCParser struct{}
 
 // BuildSubscribeMsg creates the WebSocket subscription message for MEXC
-// Subscribes to limit.depth with 20 levels per pair (full snapshot, not deltas)
+// Uses limit.depth for full snapshot (not aggre.depth which is incremental).
+// MEXC V3 subscription format: {"method":"SUBSCRIPTION","params":["channel1","channel2",...]}
+// Channel: spot@public.limit.depth.v3.api@{SYMBOL}@{levels}
+// Note: limit.depth uses ".api" suffix, NOT ".api.pb" (that's aggre.depth).
+// Source: https://www.mexc.com/api-docs/spot-v3/websocket-market-streams
 func (p *MEXCParser) BuildSubscribeMsg(pairs []string) ([]byte, error) {
 	// MEXC requires uppercase symbol without separators
 	// Convert BTC/USDT -> BTCUSDT
 	channels := make([]string, len(pairs))
 	for i, pair := range pairs {
 		symbol := strings.ToUpper(strings.ReplaceAll(pair, "/", ""))
-		channels[i] = fmt.Sprintf("spot@public.limit.depth.v3.api.pb@%s@20", symbol)
+		channels[i] = fmt.Sprintf("spot@public.limit.depth.v3.api@%s@20", symbol)
 	}
 
-	// MEXC subscription format: send multiple subscriptions
-	// We'll send them as individual subscription messages
-	// Since the interface requires a single []byte, we'll create a JSON array
-	// and the caller will need to send each element separately, OR we can
-	// try sending them all together. Looking at MEXC docs, we can send
-	// subscription requests as individual JSON objects or combined.
-	// For now, let's create a multi-line format or wrapped format.
-
-	// Actually, looking at MEXC API more carefully, each subscription is sent as:
-	// {"op":"sub","ch":"channel_name"}
-	// We'll return them newline-delimited or as individual messages
-	// For simplicity and following the Binance pattern, we'll construct
-	// a message that can be sent multiple times or as a batch.
-
-	// Build individual subscription messages
-	var msgBuilder strings.Builder
-	for i, ch := range channels {
-		msg := map[string]interface{}{
-			"op": "sub",
-			"ch": ch,
-		}
-		data, err := json.Marshal(msg)
-		if err != nil {
-			return nil, fmt.Errorf("marshal subscription: %w", err)
-		}
-		msgBuilder.Write(data)
-		if i < len(channels)-1 {
-			msgBuilder.WriteString("\n")
-		}
+	// MEXC V3 API uses a single subscription message with all channels in params array.
+	// Format: {"method":"SUBSCRIPTION","params":["ch1","ch2",...]}
+	// Max 30 subscriptions per connection.
+	msg := map[string]interface{}{
+		"method": "SUBSCRIPTION",
+		"params": channels,
+	}
+	data, err := json.Marshal(msg)
+	if err != nil {
+		return nil, fmt.Errorf("marshal subscription: %w", err)
 	}
 
-	return []byte(msgBuilder.String()), nil
+	return data, nil
 }
 
 // ParseMessage parses a MEXC WebSocket depth message into RawOrderbook
@@ -108,7 +96,11 @@ func (p *MEXCParser) ParseMessage(data []byte, pair string) (*RawOrderbook, erro
 		return nil, nil
 	}
 
-	depth := msg.PublicLimitDepths
+	// Try both possible response keys: "data" and "publiclimitdepths"
+	depth := msg.Data
+	if depth.BidsList == nil && depth.AsksList == nil {
+		depth = msg.PublicLimitDepths
+	}
 
 	// Skip non-depth messages (subscription confirmations, pings, etc.)
 	if depth.BidsList == nil || depth.AsksList == nil {
@@ -178,6 +170,12 @@ func (p *MEXCParser) ParseMessage(data []byte, pair string) (*RawOrderbook, erro
 // GetWSURL returns the WebSocket URL for MEXC
 func (p *MEXCParser) GetWSURL() string {
 	return "wss://wbs.mexc.com/ws"
+}
+
+// BuildPingMsg returns MEXC application-level ping message.
+// MEXC requires {"method":"PING"} to keep connection alive, in addition to WS-level pings.
+func (p *MEXCParser) BuildPingMsg() []byte {
+	return []byte(`{"method":"PING"}`)
 }
 
 // BuildStreamURL for MEXC is a no-op: MEXC uses SUBSCRIBE messages, not URL-embedded streams.

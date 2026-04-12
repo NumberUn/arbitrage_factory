@@ -10,12 +10,22 @@ import (
 	"go.uber.org/zap"
 )
 
-// RPCClient wraps ethclient with connection management
+// RPCClient wraps ethclient with connection management.
+// Supports two endpoints:
+//   - client (WSS): for SubscribeFilterLogs — must be WebSocket
+//   - httpClient (HTTPS): for block header polling — avoids overloading WSS
+//
+// Alchemy: set OPTIMISM_RPC_WSS=wss://opt-mainnet.g.alchemy.com/v2/<key>
+//          set OPTIMISM_RPC_URL=https://opt-mainnet.g.alchemy.com/v2/<key>
+// Infura:  set OPTIMISM_RPC_WSS=wss://optimism-mainnet.infura.io/ws/v3/<key>
+//          set OPTIMISM_RPC_URL=https://optimism-mainnet.infura.io/v3/<key>
+// Single URL: set OPTIMISM_RPC_URL=wss://... (used for both — works, but higher load)
 type RPCClient struct {
-	client   *ethclient.Client
-	url      string
-	logger   *zap.Logger
-	chainID  int
+	client     *ethclient.Client  // WSS — used for subscriptions
+	httpClient *ethclient.Client  // HTTPS — used for block header polling (optional)
+	url        string
+	logger     *zap.Logger
+	chainID    int
 }
 
 // NewRPCClient creates a new RPC client and verifies connection
@@ -48,24 +58,49 @@ func NewRPCClient(ctx context.Context, rpcURL string, chainID int, logger *zap.L
 	}, nil
 }
 
-// GetBlockTimestamp retrieves the timestamp for a given block number
+// SetHTTPSClient creates a secondary HTTPS client for block header calls.
+// This keeps SubscribeFilterLogs traffic on the WSS client and block polling
+// on the HTTPS client — avoids Alchemy/Infura WSS rate limits.
+func (rc *RPCClient) SetHTTPSClient(ctx context.Context, httpsURL string, logger *zap.Logger) {
+	client, err := ethclient.DialContext(ctx, httpsURL)
+	if err != nil {
+		logger.Warn("failed to connect HTTPS RPC, falling back to WSS for headers",
+			zap.String("url", maskRPCURL(httpsURL)),
+			zap.Error(err),
+		)
+		return
+	}
+	rc.httpClient = client
+	logger.Info("HTTPS RPC client connected (for block headers)",
+		zap.String("url", maskRPCURL(httpsURL)),
+	)
+}
+
+// GetBlockTimestamp retrieves the timestamp for a given block number.
+// Uses the HTTPS client if available (avoids overloading the WSS subscription).
 func (rc *RPCClient) GetBlockTimestamp(ctx context.Context, blockNumber uint64) (time.Time, error) {
-	header, err := rc.client.HeaderByNumber(ctx, new(big.Int).SetUint64(blockNumber))
+	c := rc.client
+	if rc.httpClient != nil {
+		c = rc.httpClient
+	}
+	header, err := c.HeaderByNumber(ctx, new(big.Int).SetUint64(blockNumber))
 	if err != nil {
 		return time.Time{}, fmt.Errorf("get header: %w", err)
 	}
-
 	return time.Unix(int64(header.Time), 0), nil
 }
 
-// GetClient returns the underlying ethclient.Client
+// GetClient returns the WSS ethclient (for subscriptions).
 func (rc *RPCClient) GetClient() *ethclient.Client {
 	return rc.client
 }
 
-// Close closes the RPC connection
+// Close closes all RPC connections
 func (rc *RPCClient) Close() {
 	if rc.client != nil {
 		rc.client.Close()
+	}
+	if rc.httpClient != nil {
+		rc.httpClient.Close()
 	}
 }

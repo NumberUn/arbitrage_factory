@@ -260,6 +260,31 @@ net_ab = spread_ab_mean_bps - fee_a_bps - fee_b_bps
 Matching uses `time_bucket('1 second', ts_local)` join. Only pairs with
 matching `market_type` are compared (never SPOT vs PERP).
 
+### Hedging rule (CRITICAL for execution safety)
+
+Spatial arbitrage requires **hedging**: when you buy on exchange A, you must
+simultaneously sell on exchange B to lock in the spread. This imposes constraints
+on which market type combinations are valid for comparison:
+
+| Leg A | Leg B | Valid? | Reason |
+|-------|-------|--------|--------|
+| SPOT  | PERP  | ✅ Yes | Hedge spot with short perp (basis trade) |
+| PERP  | PERP  | ✅ Yes | Hedge long perp A with short perp B |
+| SPOT  | SPOT  | ❌ No  | Cannot short spot — no hedge available |
+
+**Rule: at least one leg must be a futures/perp market** to enable hedging.
+Two spot legs have no hedging mechanism — the trader holds directional risk.
+
+This rule does NOT affect data collection (we still collect all SPOT orderbooks).
+It applies at the **analyzer** stage when generating arb_reports: SPOT↔SPOT
+pairs should be flagged as `hedgeable: false` and excluded from the main
+opportunity report. They can be shown in a separate "unhedged opportunities"
+section for information only.
+
+**Future consideration:** Once fund transfer logic is implemented (deposits,
+withdrawals between exchanges), pure SPOT↔SPOT becomes viable IF both exchanges
+have existing inventory. But for now, flag and exclude.
+
 ---
 
 ## Analyzer (Daily, 00:05 UTC)
@@ -441,22 +466,28 @@ USDT/USDC rate and add a warning to the report when this happens.
 ### MEXC Spot WebSocket
 
 - Endpoint: `wss://wbs.mexc.com/ws`
-- Subscribe format: `{"op":"sub","ch":"spot@public.limit.depth.v3.api.pb@BTCUSDT@20"}`
+- **Subscribe format (V3):** `{"method":"SUBSCRIPTION","params":["spot@public.limit.depth.v3.api@BTCUSDT@20"]}`
+  - ⚠️ NOT `{"op":"sub","ch":"..."}` — that's the OLD format
+  - ⚠️ limit.depth uses `.api` suffix, NOT `.api.pb` (that's aggre.depth)
+  - Multiple channels in one message: `"params":["ch1","ch2",...]`
 - **Use `limit.depth` (full snapshot), NOT `aggre.depth` (incremental deltas)**
   - `aggre.depth` requires local orderbook caching + REST sync = complex, error-prone
   - `limit.depth` pushes complete top-N levels each update = exactly what we need
 - Levels: 5, 10, or 20
-- Response (JSON, despite .pb suffix):
+- **Keepalive:** Must send `{"method":"PING"}` every 15 seconds. Server responds `{"msg":"PONG"}`.
+  Without this, MEXC closes connection after 30 seconds (code 1005).
+  Standard WebSocket ping frames are NOT sufficient — must use application-level JSON ping.
+- Response format:
   ```json
-  {"channel":"spot@public.limit.depth.v3.api.pb@BTCUSDT@20",
-   "publiclimitdepths":{"asksList":[{"price":"93180.18","quantity":"0.219"},...],
-                        "bidsList":[...],"eventtype":"...","version":"..."},
+  {"channel":"spot@public.limit.depth.v3.api@BTCUSDT@20",
+   "data":{"asksList":[{"price":"93180.18","quantity":"0.219"},...],
+           "bidsList":[...],"eventtype":"...","version":"..."},
    "symbol":"BTCUSDT","sendtime":1736411838730}
   ```
-- Note: response key is `publiclimitdepths` (NOT `data`)
+- Note: response key may be `"data"` or `"publiclimitdepths"` — parser tries both
 - Note: timestamp key is `sendtime` (lowercase t), NOT `sendTime`
 - REST tickers: `GET https://api.mexc.com/api/v3/ticker/24hr` → same format as Binance
-- Rate limits: 30 subscriptions per connection, 1 min timeout without activity
+- Rate limits: 30 subscriptions per connection
 - Source: https://www.mexc.com/api-docs/spot-v3/websocket-market-streams
 
 ---
@@ -726,6 +757,50 @@ quote_mismatch flag → generates summary in chat.
 
 Agent: edits main.tf → terraform plan → Telegram for approval → apply →
 bootstrap → deploy. Frankfurt gets NO Telegram bot in docker-compose.
+
+---
+
+## DEX Client (dex-client)
+
+Separate binary from go-parser. Subscribes to on-chain AMM events via Ethereum
+RPC, not WebSocket to an exchange.
+
+**Architecture:** `SubscribeFilterLogs(WSS)` → Swap/Sync events → `CalcPrice` → DB
+
+**Running locally:**
+```bash
+export OPTIMISM_RPC_WSS=wss://opt-mainnet.g.alchemy.com/v2/<key>
+export OPTIMISM_RPC_URL=https://opt-mainnet.g.alchemy.com/v2/<key>
+./scripts/local-run-dex.sh debug    # DRY_RUN, no DB/Redis needed
+./scripts/local-run-dex.sh full     # writes to local DB (docker-compose.local)
+```
+
+**RPC Provider setup (env vars — never commit keys):**
+
+| Provider | WSS endpoint | HTTPS endpoint |
+|----------|-------------|----------------|
+| Alchemy  | `wss://opt-mainnet.g.alchemy.com/v2/<key>` | `https://opt-mainnet.g.alchemy.com/v2/<key>` |
+| Infura   | `wss://optimism-mainnet.infura.io/ws/v3/<key>` | `https://optimism-mainnet.infura.io/v3/<key>` |
+
+**Why two URLs?** `OPTIMISM_RPC_WSS` is used for `SubscribeFilterLogs` (persistent
+websocket, low message volume). `OPTIMISM_RPC_URL` is used for `HeaderByNumber`
+calls (HTTPS, one call per block ≈ 0.5 req/s). Separating them avoids consuming
+WSS rate limits with polling.
+
+**Self-hosted node: NOT recommended** for t3.small. Optimism requires ~3TB SSD
++ 16GB RAM. Alchemy/Infura free tier (300M CU/mo) handles our ~1.3M req/mo easily.
+
+**Config path:** Docker → `DEX_CONFIG_PATH` env → `../../configs/dex-exchanges.yaml`
+(same fallback pattern as go-parser)
+
+**DRY_RUN mode:** Set `DRY_RUN=true`. Skips DB/Redis, logs each DEX snapshot
+to stdout. Requires only `OPTIMISM_RPC_WSS` or `OPTIMISM_RPC_URL`.
+
+**On servers, add to .env:**
+```
+OPTIMISM_RPC_WSS=wss://opt-mainnet.g.alchemy.com/v2/<key>
+OPTIMISM_RPC_URL=https://opt-mainnet.g.alchemy.com/v2/<key>
+```
 
 ---
 

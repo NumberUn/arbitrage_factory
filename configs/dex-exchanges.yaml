@@ -1,5 +1,32 @@
+# =============================================================================
+# DEX Client Configuration — Synthetix sUSD on Optimism
+#
+# RPC Provider Setup (set via env vars, NOT in this file — keys are secrets):
+#
+#   Alchemy (recommended for Tokyo/Frankfurt):
+#     OPTIMISM_RPC_WSS=wss://opt-mainnet.g.alchemy.com/v2/<YOUR_KEY>
+#     OPTIMISM_RPC_URL=https://opt-mainnet.g.alchemy.com/v2/<YOUR_KEY>
+#     Free tier: 300M compute units/month → ~1.3M req/month → sufficient
+#     Regional endpoint (lower latency):
+#       ap-northeast-1: wss://opt-mainnet.g.alchemy.com/v2/<key>   (same URL, CDN)
+#
+#   Infura (alternative):
+#     OPTIMISM_RPC_WSS=wss://optimism-mainnet.infura.io/ws/v3/<YOUR_KEY>
+#     OPTIMISM_RPC_URL=https://optimism-mainnet.infura.io/v3/<YOUR_KEY>
+#
+#   Single URL (simpler but higher WSS load):
+#     OPTIMISM_RPC_URL=wss://opt-mainnet.g.alchemy.com/v2/<key>  (no OPTIMISM_RPC_WSS needed)
+#
+# How the client uses RPC:
+#   - OPTIMISM_RPC_WSS → SubscribeFilterLogs (live swap/sync events)
+#   - OPTIMISM_RPC_URL → HeaderByNumber (block timestamps, low frequency)
+#   Separating them avoids hitting WSS rate limits on Alchemy free tier.
+#
+# Self-hosted node: NOT recommended for t3.small. Optimism archive node
+# requires ~3TB SSD + 16GB RAM + several days to sync. Use a provider.
+# =============================================================================
+
 rpc_provider: "alchemy"
-rpc_url: "${OPTIMISM_RPC_URL}"
 chain_id: 10
 poll_interval_ms: 2000
 

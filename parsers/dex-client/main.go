@@ -32,8 +32,14 @@ func main() {
 	}
 	defer logger.Sync()
 
-	// Load configuration
-	dexConfig, err := loadConfig("/app/configs/dex-exchanges.yaml", logger)
+	// Load configuration — try Docker path first, then local dev fallback
+	configPath := "/app/configs/dex-exchanges.yaml"
+	if envPath := os.Getenv("DEX_CONFIG_PATH"); envPath != "" {
+		configPath = envPath
+	} else if _, statErr := os.Stat(configPath); os.IsNotExist(statErr) {
+		configPath = "../../configs/dex-exchanges.yaml"
+	}
+	dexConfig, err := loadConfig(configPath, logger)
 	if err != nil {
 		logger.Fatal("failed to load config", zap.Error(err))
 	}
@@ -41,39 +47,60 @@ func main() {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	// Initialize PostgreSQL connection
-	dbConnStr := os.Getenv("DATABASE_URL")
-	if dbConnStr == "" {
-		logger.Fatal("DATABASE_URL environment variable not set")
+	// DRY_RUN mode: no DB/Redis required, events printed to stdout
+	dryRun := os.Getenv("DRY_RUN") == "true"
+	if dryRun {
+		logger.Info("DRY_RUN mode — no DB/Redis required, events printed to stdout")
 	}
 
-	pgConn, err := NewPGConn(ctx, dbConnStr, logger)
-	if err != nil {
-		logger.Fatal("failed to connect to database", zap.Error(err))
-	}
-	defer pgConn.Close()
-
-	// Initialize Redis connection
-	redisURL := os.Getenv("REDIS_URL")
-	if redisURL == "" {
-		redisURL = "redis://localhost:6379/0"
-	}
-
-	redisOpt, err := redis.ParseURL(redisURL)
-	if err != nil {
-		logger.Fatal("failed to parse redis url", zap.Error(err))
+	// Initialize PostgreSQL connection (skip in DRY_RUN)
+	var pgConn *PGConn
+	if !dryRun {
+		dbConnStr := os.Getenv("DATABASE_URL")
+		if dbConnStr == "" {
+			logger.Fatal("DATABASE_URL environment variable not set")
+		}
+		pgConn, err = NewPGConn(ctx, dbConnStr, logger)
+		if err != nil {
+			logger.Fatal("failed to connect to database", zap.Error(err))
+		}
+		defer pgConn.Close()
 	}
 
-	redisClient := redis.NewClient(redisOpt)
-	if err := redisClient.Ping(ctx).Err(); err != nil {
-		logger.Fatal("failed to connect to redis", zap.Error(err))
+	// Initialize Redis connection (skip in DRY_RUN)
+	var redisClient *redis.Client
+	if !dryRun {
+		redisURL := os.Getenv("REDIS_URL")
+		if redisURL == "" {
+			redisURL = "redis://localhost:6379/0"
+		}
+		redisOpt, err := redis.ParseURL(redisURL)
+		if err != nil {
+			logger.Fatal("failed to parse redis url", zap.Error(err))
+		}
+		redisClient = redis.NewClient(redisOpt)
+		if err := redisClient.Ping(ctx).Err(); err != nil {
+			logger.Fatal("failed to connect to redis", zap.Error(err))
+		}
+		defer redisClient.Close()
 	}
-	defer redisClient.Close()
 
 	// Initialize RPC client
-	rpcURL := os.Getenv("OPTIMISM_RPC_URL")
+	// OPTIMISM_RPC_WSS  — WebSocket endpoint for live log subscriptions (primary)
+	// OPTIMISM_RPC_URL  — HTTPS endpoint for block/header calls (fallback)
+	// Providers: Alchemy (wss://opt-mainnet.g.alchemy.com/v2/<key>)
+	//            Infura   (wss://optimism-mainnet.infura.io/ws/v3/<key>)
+	// If only OPTIMISM_RPC_URL is set, it is used for both (works if it's a WSS URL).
+	rpcWSS := os.Getenv("OPTIMISM_RPC_WSS")
+	rpcHTTPS := os.Getenv("OPTIMISM_RPC_URL")
+
+	// Determine which URL to use for SubscribeFilterLogs (needs WSS)
+	rpcURL := rpcWSS
 	if rpcURL == "" {
-		logger.Fatal("OPTIMISM_RPC_URL environment variable not set")
+		rpcURL = rpcHTTPS
+	}
+	if rpcURL == "" {
+		logger.Fatal("OPTIMISM_RPC_WSS or OPTIMISM_RPC_URL environment variable must be set")
 	}
 
 	rpcClient, err := NewRPCClient(ctx, rpcURL, dexConfig.ChainID, logger)
@@ -82,8 +109,19 @@ func main() {
 	}
 	defer rpcClient.Close()
 
-	// Initialize batch writer
-	writer := NewDEXBatchWriter(pgConn, 50, 5000, logger)
+	// If separate HTTPS URL provided, create a second client for block header fetches.
+	// This avoids putting heavy polling load on the WSS connection.
+	if rpcHTTPS != "" && rpcHTTPS != rpcURL {
+		rpcClient.SetHTTPSClient(ctx, rpcHTTPS, logger)
+	}
+
+	// Initialize batch writer (null writer in DRY_RUN)
+	var writer *DEXBatchWriter
+	if dryRun {
+		writer = NewDEXDryRunWriter(logger)
+	} else {
+		writer = NewDEXBatchWriter(pgConn, 50, 5000, logger)
+	}
 	writer.Start(ctx)
 	defer writer.Stop()
 
@@ -111,6 +149,7 @@ func main() {
 	logger.Info("dex-client started successfully",
 		zap.Int("protocols", len(protocols)),
 		zap.String("rpc_url", maskRPCURL(rpcURL)),
+		zap.Bool("dry_run", dryRun),
 	)
 
 	// Wait for shutdown signal

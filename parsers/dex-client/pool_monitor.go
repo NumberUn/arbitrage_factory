@@ -413,6 +413,11 @@ func (pm *PoolMonitor) reportHealth(ctx context.Context) {
 
 // publishHealthMetrics publishes health status to Redis
 func (pm *PoolMonitor) publishHealthMetrics(ctx context.Context) {
+	// Skip Redis publish in DRY_RUN mode (redis client is nil)
+	if pm.redis == nil {
+		return
+	}
+
 	for slug := range pm.protocols {
 		health := map[string]interface{}{
 			"protocol":   slug,

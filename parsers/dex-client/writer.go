@@ -9,7 +9,8 @@ import (
 	"go.uber.org/zap"
 )
 
-// DEXBatchWriter writes DEX price snapshots to the orderbook_snapshots table
+// DEXBatchWriter writes DEX price snapshots to the orderbook_snapshots table.
+// When dryRun=true, snapshots are logged to stdout instead of written to DB.
 type DEXBatchWriter struct {
 	db              *PGConn
 	batchSize       int
@@ -22,6 +23,24 @@ type DEXBatchWriter struct {
 	done            chan struct{}
 	lastBlockNumber uint64
 	blockMu         sync.RWMutex
+	dryRun          bool
+}
+
+// NewDEXDryRunWriter creates a writer that logs snapshots to stdout instead of DB.
+// Used when DRY_RUN=true — no database connection required.
+func NewDEXDryRunWriter(logger *zap.Logger) *DEXBatchWriter {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &DEXBatchWriter{
+		db:              nil,
+		batchSize:       1,
+		flushIntervalMs: 1000,
+		logger:          logger,
+		queue:           make([]*PriceSnapshot, 0, 1),
+		ctx:             ctx,
+		cancel:          cancel,
+		done:            make(chan struct{}),
+		dryRun:          true,
+	}
 }
 
 // NewDEXBatchWriter creates a new DEX batch writer
@@ -90,6 +109,24 @@ func (dbw *DEXBatchWriter) Flush() {
 
 func (dbw *DEXBatchWriter) flush() {
 	if len(dbw.queue) == 0 {
+		return
+	}
+
+	// DRY_RUN: log to stdout instead of writing to DB
+	if dbw.dryRun {
+		for _, snap := range dbw.queue {
+			dbw.logger.Info("DEX snapshot",
+				zap.String("protocol", snap.Protocol),
+				zap.String("pair", snap.Pair),
+				zap.String("source", snap.Source),
+				zap.Float64("bid_price", snap.BidPrice),
+				zap.Float64("ask_price", snap.AskPrice),
+				zap.Float64("depth_usd", snap.DepthUSD),
+				zap.Uint64("block", snap.BlockNumber),
+				zap.Time("block_time", snap.BlockTime),
+			)
+		}
+		dbw.queue = dbw.queue[:0]
 		return
 	}
 

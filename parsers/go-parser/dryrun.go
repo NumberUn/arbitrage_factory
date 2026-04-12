@@ -109,18 +109,19 @@ func (dw *DryRunWriter) Add(tob *EffectiveTOB) {
 		exchange = fmt.Sprintf("id=%d", tob.ExchangeID)
 	}
 
-	// Latency display:
-	//   "net=Xms"  — real network latency from exchange timestamp
-	//   "~est=Xms" — interval-estimated latency (no exchange timestamp)
-	//   "int=Xµs"  — only internal processing time (no data yet for estimation)
-	var latStr string
+	// Latency in seconds (e.g. 0.038 = 38ms, 0.000021 = 21µs)
+	var latSec float64
+	var latType string
 	switch {
 	case tob.LatencyMs != 0 && tob.LatencyEstimated:
-		latStr = fmt.Sprintf("~est=%dms", tob.LatencyMs)
+		latSec = float64(tob.LatencyMs) / 1000.0
+		latType = "~est"
 	case tob.LatencyMs != 0:
-		latStr = fmt.Sprintf("net=%dms", tob.LatencyMs)
+		latSec = float64(tob.LatencyMs) / 1000.0
+		latType = "net"
 	default:
-		latStr = fmt.Sprintf("int=%dµs", tob.InternalLatencyUs)
+		latSec = float64(tob.InternalLatencyUs) / 1_000_000.0
+		latType = "int"
 	}
 
 	dw.logger.Info("◀ ob",
@@ -130,7 +131,8 @@ func (dw *DryRunWriter) Add(tob *EffectiveTOB) {
 		zap.Float64("bid", tob.BidPrice),
 		zap.Float64("ask", tob.AskPrice),
 		zap.Float64("spread_bps", (tob.AskPrice-tob.BidPrice)/tob.BidPrice*10000),
-		zap.String("lat", latStr),
+		zap.Float64("lat_sec", latSec),
+		zap.String("lat_type", latType),
 		zap.Int64("n", dw.count),
 	)
 }

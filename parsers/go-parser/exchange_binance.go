@@ -24,18 +24,26 @@ import (
 //   {"e":"depthUpdate","E":1571889248277,"T":1571889248276,"s":"BTCUSDT",
 //    "U":390497796,"u":390497878,"b":[...],"a":[...]}
 //   T = transaction time (ms), E = event time (ms) — use T for latency.
+// BinanceDepthMsg handles BOTH spot and futures partial book depth.
+//
+// Spot payload:    {"lastUpdateId":N, "bids":[[p,q],...], "asks":[[p,q],...]}
+// Futures payload: {"e":"depthUpdate","E":ms,"T":ms,"s":"BTCUSDT",
+//                   "U":N,"u":N,"pu":N, "b":[[p,q],...], "a":[[p,q],...]}
+//
+// Note: Spot uses "bids"/"asks", Futures uses "b"/"a" for the same data!
 type BinanceDepthMsg struct {
-	// Spot partial book fields
+	// Spot fields
 	LastUpdateID int64      `json:"lastUpdateId"`
-	Bids         [][]string `json:"bids"`
-	Asks         [][]string `json:"asks"`
+	Bids         [][]string `json:"bids"` // spot
+	Asks         [][]string `json:"asks"` // spot
 
-	// Futures diff/depth fields (also present in futures partial book)
-	EventType string `json:"e"` // "depthUpdate"
-	EventTime int64  `json:"E"` // event time ms
-	TxTime    int64  `json:"T"` // transaction time ms (use this for latency)
-	Symbol    string `json:"s"`
-	// Futures uses "b"/"a" same as spot bids/asks — already mapped above
+	// Futures fields
+	EventType  string     `json:"e"` // "depthUpdate"
+	EventTime  int64      `json:"E"` // event time ms
+	TxTime     int64      `json:"T"` // transaction time ms
+	Symbol     string     `json:"s"`
+	FutBids    [][]string `json:"b"` // futures bids
+	FutAsks    [][]string `json:"a"` // futures asks
 }
 
 // BinanceParser implements exchange-specific message parsing for spot markets
@@ -79,8 +87,18 @@ func parseBinanceDepthMessage(data []byte, pair string, marketType string) (*Raw
 		return nil, fmt.Errorf("binance unmarshal: %w", err)
 	}
 
+	// Merge spot/futures field names: futures uses "b"/"a" instead of "bids"/"asks"
+	bids := msg.Bids
+	asks := msg.Asks
+	if len(bids) == 0 && len(msg.FutBids) > 0 {
+		bids = msg.FutBids
+	}
+	if len(asks) == 0 && len(msg.FutAsks) > 0 {
+		asks = msg.FutAsks
+	}
+
 	// Skip subscription confirmations and other non-depth messages
-	if msg.LastUpdateID == 0 && len(msg.Bids) == 0 && len(msg.Asks) == 0 {
+	if msg.LastUpdateID == 0 && msg.EventType == "" && len(bids) == 0 && len(asks) == 0 {
 		return nil, nil // not an error, just not a depth message
 	}
 
@@ -114,14 +132,14 @@ func parseBinanceDepthMessage(data []byte, pair string, marketType string) (*Raw
 		Exchange:       "binance",
 		Pair:           pair,
 		TsExchange:     tsExchange,
-		Bids:           make([]OrderLevel, 0, len(msg.Bids)),
-		Asks:           make([]OrderLevel, 0, len(msg.Asks)),
+		Bids:           make([]OrderLevel, 0, len(bids)),
+		Asks:           make([]OrderLevel, 0, len(asks)),
 		MarketType:     marketType,
 		QuoteAsset:     quoteAsset,
 		PushIntervalMs: pushIntervalMs,
 	}
 
-	for _, bid := range msg.Bids {
+	for _, bid := range bids {
 		if len(bid) < 2 {
 			continue
 		}
@@ -136,7 +154,7 @@ func parseBinanceDepthMessage(data []byte, pair string, marketType string) (*Raw
 		ob.Bids = append(ob.Bids, OrderLevel{Price: price, Qty: qty})
 	}
 
-	for _, ask := range msg.Asks {
+	for _, ask := range asks {
 		if len(ask) < 2 {
 			continue
 		}

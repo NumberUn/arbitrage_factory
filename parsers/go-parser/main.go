@@ -493,11 +493,15 @@ func parseWebSocket(
 		return nil
 	})
 
-	// Ping goroutine: send a WebSocket ping every 20 seconds to prevent
-	// the server from closing an idle connection.
+	// Ping goroutine: send keepalive pings every 20 seconds.
+	// Some exchanges (MEXC) require application-level JSON pings like {"method":"PING"}
+	// in addition to / instead of WebSocket-level ping frames.
+	type AppPinger interface {
+		BuildPingMsg() []byte
+	}
 	pingStop := make(chan struct{})
 	go func() {
-		ticker := time.NewTicker(20 * time.Second)
+		ticker := time.NewTicker(15 * time.Second)
 		defer ticker.Stop()
 		for {
 			select {
@@ -506,12 +510,22 @@ func parseWebSocket(
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
+				// Application-level ping (e.g. MEXC)
+				if pinger, ok := parser.(AppPinger); ok {
+					if msg := pinger.BuildPingMsg(); msg != nil {
+						if err := conn.WriteMessage(websocket.TextMessage, msg); err != nil {
+							log.Debug("app ping failed", zap.Error(err))
+							return
+						}
+					}
+				}
+				// WebSocket-level ping (always)
 				if err := conn.WriteControl(
 					websocket.PingMessage,
 					nil,
 					time.Now().Add(5*time.Second),
 				); err != nil {
-					log.Debug("ping failed", zap.Error(err))
+					log.Debug("ws ping failed", zap.Error(err))
 					return
 				}
 			}
@@ -538,6 +552,15 @@ func parseWebSocket(
 
 		// Extend read deadline on every received message
 		conn.SetReadDeadline(time.Now().Add(readTimeout))
+
+		// Debug: log first few raw messages per connection for troubleshooting
+		if log.Core().Enabled(zapcore.DebugLevel) {
+			snippet := string(data)
+			if len(snippet) > 300 {
+				snippet = snippet[:300] + "..."
+			}
+			log.Debug("ws raw message", zap.String("data", snippet))
+		}
 
 		// Determine which pair this message is for (exchange-specific logic)
 		pair, rawOB, err := parseDepthMessage(data, pairs, parser, log)

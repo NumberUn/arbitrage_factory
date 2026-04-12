@@ -1,0 +1,26 @@
+# Isolated MEXC config for debugging
+# Run with: CONFIG_PATH=../../configs/exchanges-mexc-only.yaml ./scripts/local-run.sh debug
+
+min_depth_usd: 50
+max_internal_latency_us: 50000
+batch_size: 100
+flush_interval_ms: 1000
+
+exchanges:
+  - slug: mexc
+    name: MEXC
+    type: CEX
+    parser: mexc
+    rate_limit_ms: 100
+    rest_url: "https://api.mexc.com"
+    markets:
+      spot:
+        pair_selection:
+          mode: static          # static for debug: no REST call, known pairs only
+        pairs:
+          - BTC/USDT
+          - ETH/USDT
+        ws_endpoint: "wss://wbs.mexc.com/ws"
+    symbol_map:
+      BTCUSDT: BTC/USDT
+      ETHUSDT: ETH/USDT
