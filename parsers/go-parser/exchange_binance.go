@@ -159,9 +159,15 @@ func (pf *BinanceFuturesParser) GetPairSymbol(pair string) string {
 	return strings.ToLower(strings.ReplaceAll(pair, "/", ""))
 }
 
-// BuildStreamURL for futures — same combined-stream logic as spot.
+// BuildStreamURL for futures — uses @depth20@500ms (futures minimum is 500ms, not 100ms).
 func (pf *BinanceFuturesParser) BuildStreamURL(baseURL string, pairs []string) string {
-	return binanceBuildStreamURL(baseURL, pairs)
+	streams := make([]string, len(pairs))
+	for i, pair := range pairs {
+		symbol := strings.ToLower(strings.ReplaceAll(pair, "/", ""))
+		streams[i] = fmt.Sprintf("%s@depth20@500ms", symbol)
+	}
+	base := strings.TrimSuffix(baseURL, "/ws")
+	return fmt.Sprintf("%s/stream?streams=%s", base, strings.Join(streams, "/"))
 }
 
 // BuildSubscribeMsg for futures (same format as spot).
