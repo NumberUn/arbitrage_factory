@@ -176,8 +176,8 @@ func (r *TelegramHealthReporter) buildMessage(metrics map[string]*DEXProtocolMet
 
 	// Build header
 	msg := fmt.Sprintf("%s %s\nOB data gathering HealthCheck:\n", status, r.serverLoc)
-	msg += "Exchange       | Mrkts | Av.Ping\n"
-	msg += "---------------|-------|--------\n"
+	msg += "Exchange       | Mrkts | Updates | Av.Ping\n"
+	msg += "---------------|-------|---------+--------\n"
 
 	// Sort protocols for consistent output
 	protocolSlugs := make([]string, 0, len(r.config.Protocols))
@@ -210,10 +210,12 @@ func (r *TelegramHealthReporter) buildMessage(metrics map[string]*DEXProtocolMet
 			}
 		}
 
-		// Get average latency
+		// Get average latency and update count
 		var avgLatency int64
+		var updates int64
 		if m, ok := metrics[slug]; ok {
 			avgLatency = m.AvgRPCLatencyMs
+			updates = m.EventCount
 		}
 
 		// Format row
@@ -222,7 +224,7 @@ func (r *TelegramHealthReporter) buildMessage(metrics map[string]*DEXProtocolMet
 			name = name[:14]
 		}
 
-		msg += fmt.Sprintf("%-14s | %5d | %6dms\n", name, activePoolCount, avgLatency)
+		msg += fmt.Sprintf("%-14s | %5d | %7d | %6dms\n", name, activePoolCount, updates, avgLatency)
 	}
 
 	return msg

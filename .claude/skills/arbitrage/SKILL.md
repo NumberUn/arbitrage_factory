@@ -433,23 +433,24 @@ message every 5 minutes. This applies to EVERY server instance (Tokyo, Frankfurt
 ```
 🟢 Tokyo
 OB data gathering HealthCheck:
-Exchange   | Mrkts | Av.Ping
------------|-------|--------
-Binance    |     6 | 12ms
-MEXC       |     4 | 45ms
+Exchange   | Mrkts | Updates | Av.Ping
+-----------+-------+---------+--------
+Binance    |     6 |   14523 | 12ms
+MEXC       |     4 |    8401 | 45ms
 ```
 
 Or for dex-client:
 ```
 🟢 Tokyo
 OB data gathering HealthCheck:
-Exchange       | Mrkts | Av.Ping
----------------|-------|--------
-Synthetix sUSD |     1 | 340ms
+Exchange       | Mrkts | Updates | Av.Ping
+---------------|-------|---------+--------
+Synthetix sUSD |     1 |      47 | 340ms
 ```
 
 **Rules:**
 - `SERVER_LOCATION` env var determines the header (e.g. "Tokyo", "Frankfurt")
+- "Updates" = total messages/events received since service start (TotalMessages for CEX, EventCount for DEX)
 - "Mrkts" = number of pairs actively receiving data (with updates in last 60s)
 - "Av.Ping" = average latency_ms (ts_local - ts_exchange) over last 5 min.
   For DEX: use RPC call roundtrip time. If ts_exchange is zero, show "N/A"

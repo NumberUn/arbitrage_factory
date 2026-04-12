@@ -111,8 +111,8 @@ func (r *TelegramHealthReporter) buildMessage() string {
 	msg := fmt.Sprintf("%s %s\n", overallStatus, location)
 	msg += "OB data gathering HealthCheck:\n"
 	msg += "```\n"
-	msg += fmt.Sprintf("%-11s | %5s | %8s\n", "Exchange", "Mrkts", "Av.Ping")
-	msg += "-----------+-------+--------\n"
+	msg += fmt.Sprintf("%-11s | %5s | %7s | %8s\n", "Exchange", "Mrkts", "Updates", "Av.Ping")
+	msg += "-----------+-------+---------+--------\n"
 
 	// Collect metrics for each exchange in the config
 	// Sort by exchange ID to ensure consistent order
@@ -162,8 +162,14 @@ func (r *TelegramHealthReporter) buildMessage() string {
 			latencyMs = "N/A"
 		}
 
+		// Get total updates count
+		var updates int64
+		if ok {
+			updates = metrics.TotalMessages
+		}
+
 		// Format row
-		row := fmt.Sprintf("%-11s | %5d | %8s\n", exchCfg.Name, activeMarkets, latencyMs)
+		row := fmt.Sprintf("%-11s | %5d | %7d | %8s\n", exchCfg.Name, activeMarkets, updates, latencyMs)
 		msg += row
 	}
 
