@@ -3,6 +3,7 @@ RUN apk add --no-cache git ca-certificates
 WORKDIR /build
 COPY go.mod ./
 COPY *.go ./
+ENV GONOSUMDB=* GONOSUMCHECK=*
 RUN go mod tidy && go mod download
 RUN CGO_ENABLED=0 GOOS=linux \
     go build -a -installsuffix cgo -ldflags="-w -s" -o dex-client .
