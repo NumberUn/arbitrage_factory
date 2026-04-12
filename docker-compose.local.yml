@@ -1,0 +1,48 @@
+# =============================================================================
+# Local Development — DB + Redis only
+# Parser runs as native Go process (no Docker) for instant iteration:
+#   go run ./parsers/go-parser/...
+#
+# Usage:
+#   docker compose -f docker-compose.local.yml up -d
+#   ./scripts/local-run.sh          # starts parser with correct env vars
+#   ./scripts/local-run.sh debug    # starts parser with LOG_LEVEL=debug
+#
+# Ports are on localhost, same as production compose.
+# =============================================================================
+
+services:
+  postgres:
+    image: timescale/timescaledb:latest-pg16
+    container_name: arb-postgres-local
+    environment:
+      POSTGRES_USER: arb
+      POSTGRES_PASSWORD: localdev
+      POSTGRES_DB: arbdata
+    volumes:
+      - pgdata_local:/var/lib/postgresql/data
+      - ./infra/sql/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+      - ./scripts/seed-exchanges.sql:/docker-entrypoint-initdb.d/02-seed.sql:ro
+    ports:
+      - "127.0.0.1:5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U arb -d arbdata"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    container_name: arb-redis-local
+    command: redis-server --maxmemory 64mb --maxmemory-policy allkeys-lru --save ""
+    ports:
+      - "127.0.0.1:6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+volumes:
+  pgdata_local:
+    driver: local

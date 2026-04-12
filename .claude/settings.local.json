@@ -1,0 +1,16 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(aws ec2:*)",
+      "Bash(terraform apply:*)",
+      "Bash(ssh:*)",
+      "Bash(ls docker-compose*.yml)",
+      "Read(//opt/**)",
+      "Bash(docker compose:*)",
+      "Bash(ls:*)",
+      "Read(//usr/local/bin/**)",
+      "Read(//Applications/**)",
+      "Bash(mdfind \"kMDItemFSName == 'docker'\")"
+    ]
+  }
+}

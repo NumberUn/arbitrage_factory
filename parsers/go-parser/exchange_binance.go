@@ -159,15 +159,12 @@ func (pf *BinanceFuturesParser) GetPairSymbol(pair string) string {
 	return strings.ToLower(strings.ReplaceAll(pair, "/", ""))
 }
 
-// BuildStreamURL for futures — uses @depth20@500ms (futures minimum is 500ms, not 100ms).
+// BuildStreamURL for futures — uses @depth20@100ms (same as spot; 100ms is valid for futures).
+// Binance futures partial book depth supports: @depth20, @depth20@100ms, @depth20@250ms, @depth20@500ms.
+// Without suffix = 250ms default. We use @100ms for lowest latency.
+// Source: https://developers.binance.com/docs/derivatives/usds-margined-futures/websocket-market-streams/Partial-Book-Depth-Streams
 func (pf *BinanceFuturesParser) BuildStreamURL(baseURL string, pairs []string) string {
-	streams := make([]string, len(pairs))
-	for i, pair := range pairs {
-		symbol := strings.ToLower(strings.ReplaceAll(pair, "/", ""))
-		streams[i] = fmt.Sprintf("%s@depth20@250ms", symbol)
-	}
-	base := strings.TrimSuffix(baseURL, "/ws")
-	return fmt.Sprintf("%s/stream?streams=%s", base, strings.Join(streams, "/"))
+	return binanceBuildStreamURL(baseURL, pairs)
 }
 
 // BuildSubscribeMsg for futures (same format as spot).
@@ -187,6 +184,26 @@ func (pf *BinanceFuturesParser) BuildSubscribeMsg(pairs []string) ([]byte, error
 	}
 
 	return json.Marshal(msg)
+}
+
+// BuildSymbolMap for Binance spot — lowercase no-slash keys (stream format)
+// "BTC/USDT" → {"btcusdt": "BTC/USDT"}
+func (p *BinanceParser) BuildSymbolMap(pairs []string) map[string]string {
+	return binanceBuildSymbolMap(pairs)
+}
+
+// BuildSymbolMap for Binance futures — same format as spot
+func (pf *BinanceFuturesParser) BuildSymbolMap(pairs []string) map[string]string {
+	return binanceBuildSymbolMap(pairs)
+}
+
+func binanceBuildSymbolMap(pairs []string) map[string]string {
+	m := make(map[string]string, len(pairs))
+	for _, pair := range pairs {
+		native := strings.ToLower(strings.ReplaceAll(pair, "/", ""))
+		m[native] = pair
+	}
+	return m
 }
 
 // binanceBuildStreamURL is the shared implementation for spot and futures.

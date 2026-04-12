@@ -168,11 +168,6 @@ overhead that kills latency. In HFT, every nanosecond matters.
 
 Each exchange implements this interface (see `parsers/go-parser/`):
 
-> **IMPLEMENTATION NOTE:** The interface below is the TARGET spec. Currently,
-> parser methods exist directly on structs (e.g. `BinanceParser`) without a
-> formal interface definition. `GetMarketType()` does not exist yet.
-> When writing new parsers, define and implement this interface.
-
 ```go
 type ExchangeParser interface {
     BuildSubscribeMsg(pairs []string) ([]byte, error)
@@ -180,6 +175,8 @@ type ExchangeParser interface {
     GetWSURL() string
     GetPairSymbol(pair string) string
     GetMarketType() string   // "SPOT" | "PERP"
+    BuildStreamURL(baseURL string, pairs []string) string
+    BuildSymbolMap(pairs []string) map[string]string
 }
 ```
 
@@ -399,6 +396,52 @@ USDT/USDC rate and add a warning to the report when this happens.
 
 ---
 
+## Verified Exchange API Reference
+
+> These formats are verified against official documentation by Cowork (which has
+> web search access). Do NOT modify these without re-checking the docs.
+
+### Binance Spot WebSocket
+
+- Endpoint: `wss://stream.binance.com:9443/ws` (single) or `/stream?streams=...` (combined)
+- Combined stream URL: `wss://stream.binance.com:9443/stream?streams=btcusdt@depth20@100ms/ethusdt@depth20@100ms`
+- Partial book depth: `<symbol>@depth<levels>@<speed>` where levels=5|10|20, speed=100ms|1000ms
+- Combined stream response: `{"stream":"btcusdt@depth20@100ms","data":{"lastUpdateId":...,"bids":[...],"asks":[...]}}`
+- REST tickers: `GET https://api.binance.com/api/v3/ticker/24hr` → `[{"symbol":"BTCUSDT","quoteVolume":"123456.78",...}]`
+- Symbol format: lowercase no-slash (`btcusdt`) in streams, uppercase no-slash (`BTCUSDT`) in REST
+- Source: https://developers.binance.com/docs/binance-spot-api-docs/web-socket-streams
+
+### Binance USD-M Futures WebSocket
+
+- Endpoint: `wss://fstream.binance.com/ws` (single) or `/stream?streams=...` (combined)
+- Partial book depth: `<symbol>@depth<levels>` (250ms default) or `@depth<levels>@100ms|@250ms|@500ms`
+- **@100ms IS valid for futures** (previously incorrectly used @500ms)
+- REST tickers: `GET https://fapi.binance.com/fapi/v1/ticker/24hr`
+- Source: https://developers.binance.com/docs/derivatives/usds-margined-futures/websocket-market-streams/Partial-Book-Depth-Streams
+
+### MEXC Spot WebSocket
+
+- Endpoint: `wss://wbs.mexc.com/ws`
+- Subscribe format: `{"op":"sub","ch":"spot@public.limit.depth.v3.api.pb@BTCUSDT@20"}`
+- **Use `limit.depth` (full snapshot), NOT `aggre.depth` (incremental deltas)**
+  - `aggre.depth` requires local orderbook caching + REST sync = complex, error-prone
+  - `limit.depth` pushes complete top-N levels each update = exactly what we need
+- Levels: 5, 10, or 20
+- Response (JSON, despite .pb suffix):
+  ```json
+  {"channel":"spot@public.limit.depth.v3.api.pb@BTCUSDT@20",
+   "publiclimitdepths":{"asksList":[{"price":"93180.18","quantity":"0.219"},...],
+                        "bidsList":[...],"eventtype":"...","version":"..."},
+   "symbol":"BTCUSDT","sendtime":1736411838730}
+  ```
+- Note: response key is `publiclimitdepths` (NOT `data`)
+- Note: timestamp key is `sendtime` (lowercase t), NOT `sendTime`
+- REST tickers: `GET https://api.mexc.com/api/v3/ticker/24hr` → same format as Binance
+- Rate limits: 30 subscriptions per connection, 1 min timeout without activity
+- Source: https://www.mexc.com/api-docs/spot-v3/websocket-market-streams
+
+---
+
 ## Token Efficiency Rules
 
 Agents burn tokens fast. These rules keep costs under control.
@@ -476,23 +519,163 @@ SERVER_LOCATION: ${SERVER_LOCATION:-unknown}
 
 ---
 
+## Dynamic Pair Selection (MANDATORY for exchanges with subscription limits)
+
+Some exchanges limit the number of WebSocket subscriptions per connection.
+Top-tier pairs (BTC, ETH, SOL, etc.) are heavily arbitraged by HFT bots and
+rarely yield profit. Our strategy: **exclude top-N pairs by volume and randomly
+select from the tail**.
+
+### Config fields (per market in `exchanges.yaml`)
+
+```yaml
+markets:
+  spot:
+    ws_endpoint: "wss://..."
+    pair_selection:
+      mode: "dynamic"         # "static" (use pairs list) | "dynamic" (fetch from REST)
+      max_pairs: 20           # max subscriptions for this market type
+      exclude_top_n: 10       # skip top N pairs by 24h volume
+      quote_filter: "USDT"    # only pairs quoted in this asset
+      min_volume_usd: 50000   # skip dust pairs below this 24h volume
+      # pairs: field is IGNORED when mode=dynamic
+    pairs:                    # fallback: used when mode=static or REST fails
+      - BTC/USDT
+      - ETH/USDT
+```
+
+### Implementation requirements
+
+**New file:** `parsers/go-parser/pair_selector.go`
+
+```go
+// PairSelector fetches available pairs from exchange REST API,
+// filters and randomly selects N pairs excluding top volume leaders.
+type PairSelector struct {
+    restURL     string
+    parser      string   // "binance" | "mexc" — determines REST endpoint format
+    quoteFilter string
+    excludeTopN int
+    maxPairs    int
+    minVolume   float64
+}
+
+// SelectPairs fetches full pair list from exchange, sorts by 24h volume desc,
+// excludes top N, filters by quote asset and min volume, then randomly picks
+// maxPairs from the remaining pool.
+// Returns: selected pairs in canonical format (e.g. ["DOGE/USDT", "AVAX/USDT"])
+// Falls back to static pairs list on any REST error.
+func (ps *PairSelector) SelectPairs() ([]string, error)
+```
+
+**REST endpoints per exchange for pair/volume data:**
+
+| Exchange | Endpoint | Volume field |
+|----------|----------|-------------|
+| Binance  | GET /api/v3/ticker/24hr | `quoteVolume` |
+| MEXC     | GET /api/v3/ticker/24hr | `quoteVolume` |
+| Bybit    | GET /v5/market/tickers?category=spot | `turnover24h` |
+| OKX      | GET /api/v5/market/tickers?instType=SPOT | `volCcy24h` |
+| Gate.io  | GET /api/v4/spot/tickers | `quote_volume` |
+| KuCoin   | GET /api/v1/market/allTickers | `volValue` |
+| HTX      | GET /market/tickers | `vol` (quote volume) |
+
+**Flow at startup:**
+1. If `pair_selection.mode == "dynamic"`:
+   a. Call REST API to get all tickers with 24h volume
+   b. Filter by `quote_filter` (e.g. only USDT pairs)
+   c. Filter out pairs with volume < `min_volume_usd`
+   d. Sort by volume descending
+   e. Remove top `exclude_top_n` pairs
+   f. From remaining pool, randomly select `max_pairs` pairs
+   g. Build `symbol_map` dynamically for selected pairs
+   h. Log selected pairs at INFO level
+2. If REST call fails → fall back to static `pairs` list with WARN log
+3. Pair selection happens ONCE at startup (not re-shuffled during runtime)
+4. Each restart = new random selection (maximizes coverage over time)
+
+**Symbol map generation:**
+When pairs are selected dynamically, the `symbol_map` must be generated
+automatically. Each parser already knows the exchange's symbol format
+(e.g. Binance: `BTCUSDT` → `BTC/USDT`). Add a `BuildSymbolMap(pairs []string)
+map[string]string` method to the ExchangeParser interface.
+
+**Logging:**
+```
+INFO pair_selector selected 20 pairs for mexc/spot (excluded top 10, pool of 847)
+DEBUG pair_selector selected: [DOGE/USDT, AVAX/USDT, LINK/USDT, ...]
+```
+
+**Config in MarketConfig struct (types.go):**
+```go
+type PairSelectionConfig struct {
+    Mode        string  `yaml:"mode"`         // "static" | "dynamic"
+    MaxPairs    int     `yaml:"max_pairs"`
+    ExcludeTopN int     `yaml:"exclude_top_n"`
+    QuoteFilter string  `yaml:"quote_filter"`
+    MinVolumeUSD float64 `yaml:"min_volume_usd"`
+}
+
+type MarketConfig struct {
+    Pairs         []string             `yaml:"pairs"`
+    WSEndpoint    string               `yaml:"ws_endpoint"`
+    PairSelection *PairSelectionConfig `yaml:"pair_selection"` // nil = static mode
+}
+```
+
+---
+
 ## Agent Role Separation (MANDATORY)
 
-**Opus** (Cowork orchestrator) = architect, reviewer, prompt writer.
-**Sonnet** (subagents) = code writer, implementer.
+**Cowork/Opus** = architect, code author, API researcher, reviewer.
+**Claude Code (local Mac)** = deployer, server operator, error reporter.
 
-Rules:
-- Opus NEVER writes code directly. All code tasks are delegated to Sonnet agents
-  via the Agent tool with `model: sonnet`.
-- Opus reviews Sonnet's output, catches bugs, writes fix prompts if needed.
-- Opus designs architecture, writes skills, creates prompts, manages pipeline.
-- If Opus finds issues in Sonnet's code during review, it writes a NEW prompt
-  for Sonnet to fix — does NOT edit files directly.
-- Exception: trivial config edits (1-3 lines, YAML, .env, markdown status updates)
-  can be done by Opus directly.
+### Why this split
 
-This separation ensures: best use of each model's strengths, token efficiency
-(Sonnet is faster/cheaper for code), and quality (Opus catches what Sonnet misses).
+Cowork has web search access to read exchange API documentation, understands
+the full system architecture, and can write code with verified API formats.
+Claude Code has SSH access to production servers but NO access to exchange
+docs — when it writes code, it guesses API formats and often gets them wrong.
+
+### Rules
+
+**Cowork/Opus responsibilities:**
+- Research exchange API docs (WebSocket formats, REST endpoints, rate limits)
+- Write ALL Go parser code, config changes, and new files
+- Review errors returned by Claude Code and write fixes
+- Design architecture, update SKILL.md, create deployment prompts
+- Can delegate code tasks to Sonnet subagents via Agent tool
+
+**Claude Code responsibilities (deploy-only):**
+- SSH to Tokyo/Frankfurt servers
+- Run git pull, docker compose build, docker compose up
+- Read logs, collect error output
+- Return structured error reports back to user
+- NEVER write or modify Go code, parser logic, or API integration code
+- CAN make trivial fixes: typos, missing env vars, docker-compose tweaks
+
+**Claude Code prompt format for deploy tasks:**
+```
+You are a DEPLOY AGENT. You do NOT write Go code or modify parser logic.
+Your job: SSH to servers, deploy, collect errors, report back.
+
+If build fails: return the FULL error output.
+If runtime fails: return last 50 lines of docker logs.
+Do NOT attempt to fix Go compilation errors — return them as-is.
+
+[specific deploy instructions follow]
+```
+
+### Error feedback loop
+
+1. Cowork writes code + creates deploy prompt
+2. User runs Claude Code with deploy prompt
+3. Claude Code deploys, hits error → returns error report
+4. User pastes error to Cowork
+5. Cowork fixes code → creates new deploy prompt
+6. Repeat until green
+
+This loop eliminates the problem of Claude Code guessing API formats.
 
 ---
 
@@ -538,6 +721,72 @@ bootstrap → deploy. Frankfurt gets NO Telegram bot in docker-compose.
 - Internal latency alert: > 50ms (configurable)
 - USDT ≈ USDC for detection, stored separately in DB
 - Never compare SPOT against PERP spreads
+
+---
+
+## Local Development (MANDATORY for new parsers)
+
+Every new exchange parser MUST be validated locally before deploying to servers.
+Local runs connect to real exchange WebSockets but store data in a local
+TimescaleDB instance. This catches API format issues, compilation errors,
+and subscription problems without burning server resources.
+
+### Setup (one-time)
+
+```bash
+# Prerequisites: Docker Desktop + Go 1.21+ installed on Mac
+cd ~/Documents/HFTLab/code/arbitrage_factory
+
+# Start local DB + Redis (with exchange seed data)
+docker compose -f docker-compose.local.yml up -d
+```
+
+### Run parser locally
+
+```bash
+./scripts/local-run.sh          # info log level
+./scripts/local-run.sh debug    # debug log level (see all messages)
+```
+
+This runs the Go parser natively (no Docker), connected to local DB + Redis.
+Config is loaded from `configs/exchanges.yaml` via relative path fallback.
+Press Ctrl+C to stop.
+
+### Verify data is flowing
+
+```bash
+# In a separate terminal:
+docker compose -f docker-compose.local.yml exec postgres \
+  psql -U arb -d arbdata -c "
+    SELECT exchange_id, pair, COUNT(*) as cnt,
+           AVG(latency_ms)::int as avg_lat
+    FROM orderbook_snapshots
+    WHERE ts_local > NOW() - INTERVAL '2 minutes'
+    GROUP BY exchange_id, pair
+    ORDER BY exchange_id, pair;"
+```
+
+### Lifecycle
+
+1. **Cowork** writes new parser code + updates `exchanges.yaml`
+2. **User** runs `./scripts/local-run.sh debug` on Mac
+3. If errors → user pastes to Cowork → Cowork fixes → repeat
+4. Once data flows locally → deploy to servers via Claude Code
+5. On servers, only the proven Docker image is deployed
+
+### Utility commands
+
+```bash
+./scripts/local-run.sh stop     # stop local DB + Redis
+./scripts/local-run.sh reset    # nuke DB volume and start fresh
+```
+
+### Environment overrides
+
+```bash
+CONFIG_PATH=./my-test-config.yaml ./scripts/local-run.sh
+TELEGRAM_BOT_TOKEN=xxx TELEGRAM_CHAT_ID=yyy ./scripts/local-run.sh  # test Telegram too
+```
 
 ---
 

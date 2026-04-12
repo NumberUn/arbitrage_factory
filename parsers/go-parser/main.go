@@ -66,9 +66,20 @@ func main() {
 	)
 
 	// --- Load config ---
-	config, err := loadConfig("/app/configs/exchanges.yaml")
+	// Try Docker path first, then local development path
+	configPath := "/app/configs/exchanges.yaml"
+	if envPath := os.Getenv("CONFIG_PATH"); envPath != "" {
+		configPath = envPath
+	} else if _, err := os.Stat(configPath); os.IsNotExist(err) {
+		// Fallback for local dev: running from parsers/go-parser/ directory
+		configPath = "../../configs/exchanges.yaml"
+	}
+	config, err := loadConfig(configPath)
 	if err != nil {
-		logger.Fatal("failed to load config", zap.Error(err))
+		logger.Fatal("failed to load config",
+			zap.String("path", configPath),
+			zap.Error(err),
+		)
 	}
 
 	// Override from env
@@ -102,29 +113,44 @@ func main() {
 		cancel()
 	}()
 
-	// --- Database connection ---
-	dbURL := os.Getenv("DATABASE_URL")
-	if dbURL == "" {
-		logger.Fatal("DATABASE_URL not set")
+	// --- DRY_RUN mode: no DB or Redis needed ---
+	dryRun := os.Getenv("DRY_RUN") == "true"
+	if dryRun {
+		logger.Info("DRY_RUN mode enabled — no DB/Redis required, snapshots printed to stdout")
 	}
 
-	db, err := NewPGConn(ctx, dbURL, logger)
-	if err != nil {
-		logger.Fatal("failed to connect to database", zap.Error(err))
-	}
-	defer db.Close()
+	// --- Database + Redis connections (real or dry-run stubs) ---
+	var (
+		pgConn    AppDB      // interface: ExecBatch + GetExchangeID + Close
+		redisConn RedisConn
+	)
 
-	// --- Redis connection ---
-	redisURL := os.Getenv("REDIS_URL")
-	if redisURL == "" {
-		logger.Fatal("REDIS_URL not set")
-	}
+	if dryRun {
+		pgConn = &NullPGConn{slugIDs: DryRunExchangeMap(config.Exchanges)}
+		redisConn = &NullRedis{}
+	} else {
+		dbURL := os.Getenv("DATABASE_URL")
+		if dbURL == "" {
+			logger.Fatal("DATABASE_URL not set")
+		}
+		realDB, err := NewPGConn(ctx, dbURL, logger)
+		if err != nil {
+			logger.Fatal("failed to connect to database", zap.Error(err))
+		}
+		defer realDB.Close()
+		pgConn = realDB
 
-	redis, err := NewRedisConn(ctx, redisURL, logger)
-	if err != nil {
-		logger.Fatal("failed to connect to redis", zap.Error(err))
+		redisURL := os.Getenv("REDIS_URL")
+		if redisURL == "" {
+			logger.Fatal("REDIS_URL not set")
+		}
+		realRedis, err := NewRedisConn(ctx, redisURL, logger)
+		if err != nil {
+			logger.Fatal("failed to connect to redis", zap.Error(err))
+		}
+		defer realRedis.Close()
+		redisConn = realRedis
 	}
-	defer redis.Close()
 
 	// --- Batch writer ---
 	batchSize := config.BatchSize
@@ -136,11 +162,19 @@ func main() {
 		flushInterval = 1000
 	}
 
-	writer := NewBatchWriter(db, batchSize, flushInterval, config.MaxInternalLatencyUs, logger)
-	writer.Start(ctx)
+	var writer WriterConn
+	if dryRun {
+		dw := NewDryRunWriter(logger)
+		dw.Start(ctx)
+		writer = dw
+	} else {
+		bw := NewBatchWriter(pgConn, batchSize, flushInterval, config.MaxInternalLatencyUs, logger)
+		bw.Start(ctx)
+		writer = bw
+	}
 
 	// --- Health monitor ---
-	healthMon := NewHealthMonitor(redis, logger, config.MaxInternalLatencyUs)
+	healthMon := NewHealthMonitor(redisConn, logger, config.MaxInternalLatencyUs)
 	healthMon.Start(ctx)
 
 	// --- Build exchange map and start Telegram reporter ---
@@ -152,8 +186,8 @@ func main() {
 	for _, exchCfg := range config.Exchanges {
 		exchCfg := exchCfg // capture for goroutine
 
-		// Resolve exchange_id from database
-		exchangeID, err := db.GetExchangeID(ctx, exchCfg.Slug)
+		// Resolve exchange_id from database (or dry-run map)
+		exchangeID, err := pgConn.GetExchangeID(ctx, exchCfg.Slug)
 		if err != nil {
 			logger.Error("exchange not found in DB, skipping",
 				zap.String("slug", exchCfg.Slug),
@@ -205,7 +239,7 @@ func runExchangeParser(
 	exchCfg ExchangeConfig,
 	exchangeID int,
 	config *Config,
-	writer *BatchWriter,
+	writer WriterConn,
 	health *HealthMonitor,
 	logger *zap.Logger,
 ) {
@@ -266,7 +300,7 @@ func connectAndParse(
 	exchangeID int,
 	parser ExchangeParser,
 	config *Config,
-	writer *BatchWriter,
+	writer WriterConn,
 	health *HealthMonitor,
 	log *zap.Logger,
 ) error {
@@ -278,6 +312,33 @@ func connectAndParse(
 		for marketType, marketCfg := range exchCfg.Markets {
 			marketType := marketType // capture for goroutine
 			marketCfg := marketCfg
+
+			// Dynamic pair selection: fetch pairs from REST API at startup
+			if marketCfg.PairSelection != nil && marketCfg.PairSelection.Mode == "dynamic" {
+				restURL := exchCfg.RestURL
+				// Futures use a different REST endpoint
+				if (marketType == "perp" || marketType == "futures") && exchCfg.Parser == "binance" {
+					restURL = "https://fapi.binance.com"
+				}
+
+				selector := NewPairSelector(restURL, exchCfg.Parser, *marketCfg.PairSelection, log)
+				selected, err := selector.SelectPairs()
+				if err != nil {
+					log.Warn("dynamic pair selection failed, using static fallback",
+						zap.String("market", marketType),
+						zap.Error(err),
+					)
+					// keep marketCfg.Pairs as-is (static fallback)
+				} else {
+					marketCfg.Pairs = selected
+					// Rebuild symbol_map for dynamically selected pairs
+					exchCfg.SymbolMap = parser.BuildSymbolMap(selected)
+					log.Info("dynamic pairs active",
+						zap.String("market", marketType),
+						zap.Int("count", len(selected)),
+					)
+				}
+			}
 
 			wg.Add(1)
 			go func() {
@@ -325,7 +386,7 @@ func connectAndParseMarket(
 	parser ExchangeParser,
 	parserName string,
 	config *Config,
-	writer *BatchWriter,
+	writer WriterConn,
 	health *HealthMonitor,
 	log *zap.Logger,
 ) error {
@@ -360,7 +421,7 @@ func parseWebSocket(
 	pairs []string,
 	parser ExchangeParser,
 	config *Config,
-	writer *BatchWriter,
+	writer WriterConn,
 	health *HealthMonitor,
 	log *zap.Logger,
 ) error {
@@ -597,6 +658,9 @@ type ExchangeParser interface {
 	// exchange supports combined-stream URLs (e.g. Binance /stream?streams=...).
 	// Exchanges that use SUBSCRIBE messages instead return baseURL unchanged.
 	BuildStreamURL(baseURL string, pairs []string) string
+	// BuildSymbolMap generates a native_symbol→canonical_pair map for dynamically selected pairs.
+	// Used when pair_selection.mode="dynamic" to replace static symbol_map from config.
+	BuildSymbolMap(pairs []string) map[string]string
 }
 
 // loadConfig reads the YAML configuration file

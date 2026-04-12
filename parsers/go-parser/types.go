@@ -6,10 +6,20 @@ import "time"
 // Core types for orderbook parsing
 // =============================================================================
 
+// PairSelectionConfig controls dynamic pair selection at startup
+type PairSelectionConfig struct {
+	Mode         string  `yaml:"mode"`           // "static" | "dynamic"
+	MaxPairs     int     `yaml:"max_pairs"`      // max subscriptions for this market
+	ExcludeTopN  int     `yaml:"exclude_top_n"`  // skip top N pairs by 24h volume
+	QuoteFilter  string  `yaml:"quote_filter"`   // only pairs quoted in this asset (e.g. "USDT")
+	MinVolumeUSD float64 `yaml:"min_volume_usd"` // skip dust pairs below this 24h volume
+}
+
 // MarketConfig defines configuration for a specific market type (spot, perp, etc)
 type MarketConfig struct {
-	Pairs      []string `yaml:"pairs"`      // trading pairs in this market
-	WSEndpoint string   `yaml:"ws_endpoint"` // WebSocket URL for this market
+	Pairs         []string             `yaml:"pairs"`           // trading pairs (static or fallback)
+	WSEndpoint    string               `yaml:"ws_endpoint"`     // WebSocket URL for this market
+	PairSelection *PairSelectionConfig `yaml:"pair_selection"`  // nil = static mode (use Pairs as-is)
 }
 
 // ExchangeConfig — per-exchange configuration loaded from YAML

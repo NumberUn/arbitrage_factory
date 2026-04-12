@@ -8,6 +8,11 @@
 # max_internal_latency_us: max microseconds for processing one update
 #   - If exceeded, latency_alert flag is set
 #   - Sustained violations trigger optimization warnings
+#
+# pair_selection modes:
+#   static  — use hardcoded pairs list (default if pair_selection is absent)
+#   dynamic — fetch all pairs from REST API, exclude top N by volume,
+#             randomly pick max_pairs from the tail. Restarts = new selection.
 # =============================================================================
 
 min_depth_usd: 50
@@ -17,6 +22,8 @@ flush_interval_ms: 1000           # or every 1 second, whichever comes first
 
 exchanges:
   # --- Binance Spot & Futures ---
+  # Binance combined-stream has no strict per-connection sub limit,
+  # but we still use dynamic selection to focus on tail pairs
   - slug: binance
     name: Binance
     type: CEX
@@ -25,24 +32,37 @@ exchanges:
     rest_url: "https://api.binance.com"
     markets:
       spot:
-        pairs:
+        pair_selection:
+          mode: dynamic
+          max_pairs: 30
+          exclude_top_n: 10
+          quote_filter: "USDT"
+          min_volume_usd: 100000
+        pairs:    # fallback if REST fails
           - BTC/USDT
           - ETH/USDT
           - SOL/USDT
           - XRP/USDT
         ws_endpoint: "wss://stream.binance.com:9443/ws"
       perp:
+        pair_selection:
+          mode: dynamic
+          max_pairs: 20
+          exclude_top_n: 10
+          quote_filter: "USDT"
+          min_volume_usd: 500000
         pairs:
           - BTC/USDT
           - ETH/USDT
         ws_endpoint: "wss://fstream.binance.com/ws"
-    symbol_map:
+    symbol_map:    # used as fallback; dynamic mode generates this automatically
       BTCUSDT: BTC/USDT
       ETHUSDT: ETH/USDT
       SOLUSDT: SOL/USDT
       XRPUSDT: XRP/USDT
 
   # --- MEXC Spot ---
+  # MEXC has a 30 subscription limit per WS connection
   - slug: mexc
     name: MEXC
     type: CEX
@@ -51,6 +71,12 @@ exchanges:
     rest_url: "https://api.mexc.com"
     markets:
       spot:
+        pair_selection:
+          mode: dynamic
+          max_pairs: 25            # leave 5 slots buffer under 30 limit
+          exclude_top_n: 10
+          quote_filter: "USDT"
+          min_volume_usd: 50000
         pairs:
           - BTC/USDT
           - ETH/USDT
