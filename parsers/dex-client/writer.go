@@ -139,11 +139,11 @@ func (dbw *DEXBatchWriter) flush() {
 			 $%d, $%d, $%d, $%d,
 			 $%d, $%d, $%d,
 			 $%d, $%d)
-		`, valIdx, valIdx+1, valIdx+2, valIdx+3,
-			valIdx+4, valIdx+5, valIdx+6, valIdx+7,
-			valIdx+8, valIdx+9, valIdx+10, valIdx+11,
-			valIdx+12, valIdx+13, valIdx+14,
-			valIdx+15, valIdx+16)
+		`, valIdx, valIdx+1, valIdx+2,
+			valIdx+3, valIdx+4, valIdx+5, valIdx+6,
+			valIdx+7, valIdx+8, valIdx+9, valIdx+10,
+			valIdx+11, valIdx+12, valIdx+13,
+			valIdx+14, valIdx+15)
 
 		// Calculate bid and ask quantities from depth
 		bidQty := 0.0
@@ -174,7 +174,7 @@ func (dbw *DEXBatchWriter) flush() {
 			snap.MarketType,          // market_type
 		)
 
-		valIdx += 17
+		valIdx += 16
 	}
 
 	// Execute batch insert

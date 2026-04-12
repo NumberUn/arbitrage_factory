@@ -1,34 +1,18 @@
-# =============================================================================
-# Go Parser — Multi-stage build
-# Final image: ~15MB (scratch + static binary)
-# =============================================================================
-
-# --- Build stage ---
 FROM golang:1.22-alpine AS builder
-
 RUN apk add --no-cache git ca-certificates
-
 WORKDIR /build
-
-# Cache dependencies — go mod tidy generates go.sum if missing
 COPY go.mod ./
-RUN go mod tidy && go mod download
-
-# Build static binary
+RUN go get github.com/gorilla/websocket@v1.5.3 \
+    github.com/jackc/pgx/v5@v5.6.0 \
+    github.com/redis/go-redis/v9@v9.5.1 \
+    go.uber.org/zap@v1.27.0 \
+    gopkg.in/yaml.v3@v3.0.1 && \
+    go mod download
 COPY *.go ./
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
     go build -ldflags="-s -w" -o /parser .
-
-# --- Runtime stage ---
 FROM scratch
-
-# TLS certificates for WebSocket connections
 COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
-
-# Binary
 COPY --from=builder /parser /parser
-
-# Config mount point
 VOLUME ["/app/configs"]
-
 ENTRYPOINT ["/parser"]
