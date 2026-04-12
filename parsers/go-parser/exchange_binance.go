@@ -132,6 +132,18 @@ func (p *BinanceParser) GetPairSymbol(pair string) string {
 	return strings.ToLower(strings.ReplaceAll(pair, "/", ""))
 }
 
+// BuildStreamURL constructs the Binance combined-stream URL.
+// Instead of connecting to /ws and sending a SUBSCRIBE message (which delivers
+// raw depth data with no symbol field), we use the /stream?streams=... endpoint
+// which wraps every message in {"stream":"<name>","data":{...}}.  This lets
+// parseDepthMessage route messages to the correct pair via extractPairFromStream.
+//
+// Input base URL:  wss://stream.binance.com:9443/ws
+// Output example:  wss://stream.binance.com:9443/stream?streams=btcusdt@depth20@100ms/ethusdt@depth20@100ms
+func (p *BinanceParser) BuildStreamURL(baseURL string, pairs []string) string {
+	return binanceBuildStreamURL(baseURL, pairs)
+}
+
 // GetWSURL returns the WebSocket URL for Binance Futures
 func (pf *BinanceFuturesParser) GetWSURL() string {
 	return "wss://fstream.binance.com/ws"
@@ -147,7 +159,14 @@ func (pf *BinanceFuturesParser) GetPairSymbol(pair string) string {
 	return strings.ToLower(strings.ReplaceAll(pair, "/", ""))
 }
 
-// BuildSubscribeMsg for futures (same format as spot)
+// BuildStreamURL for futures — same combined-stream logic as spot.
+func (pf *BinanceFuturesParser) BuildStreamURL(baseURL string, pairs []string) string {
+	return binanceBuildStreamURL(baseURL, pairs)
+}
+
+// BuildSubscribeMsg for futures (same format as spot).
+// NOTE: this message is never sent when BuildStreamURL is used, but the method
+// must exist to satisfy the ExchangeParser interface.
 func (pf *BinanceFuturesParser) BuildSubscribeMsg(pairs []string) ([]byte, error) {
 	streams := make([]string, len(pairs))
 	for i, pair := range pairs {
@@ -162,4 +181,18 @@ func (pf *BinanceFuturesParser) BuildSubscribeMsg(pairs []string) ([]byte, error
 	}
 
 	return json.Marshal(msg)
+}
+
+// binanceBuildStreamURL is the shared implementation for spot and futures.
+// It replaces the /ws path with /stream and appends a ?streams= query string
+// containing all depth stream names joined by "/".
+func binanceBuildStreamURL(baseURL string, pairs []string) string {
+	streams := make([]string, len(pairs))
+	for i, pair := range pairs {
+		symbol := strings.ToLower(strings.ReplaceAll(pair, "/", ""))
+		streams[i] = fmt.Sprintf("%s@depth20@100ms", symbol)
+	}
+	// Replace trailing /ws with /stream; handle both with and without port.
+	base := strings.TrimSuffix(baseURL, "/ws")
+	return fmt.Sprintf("%s/stream?streams=%s", base, strings.Join(streams, "/"))
 }

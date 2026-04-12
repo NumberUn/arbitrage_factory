@@ -364,6 +364,10 @@ func parseWebSocket(
 	health *HealthMonitor,
 	log *zap.Logger,
 ) error {
+	// Let the parser embed streams into the URL if it uses combined-stream format
+	// (e.g. Binance /stream?streams=...). Other parsers return wsURL unchanged.
+	wsURL = parser.BuildStreamURL(wsURL, pairs)
+
 	// Parse URL to validate
 	u, err := url.Parse(wsURL)
 	if err != nil {
@@ -380,35 +384,71 @@ func parseWebSocket(
 	}
 	defer conn.Close()
 
-	log.Info("connected", zap.String("ws_url", u.Host))
+	log.Info("connected", zap.String("ws_url", u.Host+u.Path))
 
-	// Subscribe to pairs
-	// Some exchanges (e.g. MEXC) require separate subscription messages per pair
-	// These are newline-delimited in the BuildSubscribeMsg output
-	subMsg, err := parser.BuildSubscribeMsg(pairs)
-	if err != nil {
-		return fmt.Errorf("build subscribe msg: %w", err)
+	// Send SUBSCRIBE messages only when streams are NOT already in the URL.
+	// Binance combined-stream endpoint (/stream?streams=...) does not need a
+	// SUBSCRIBE message — the streams are baked into the URL at connect time.
+	useEmbeddedStreams := u.RawQuery != "" // combined URL has a query string
+	if !useEmbeddedStreams {
+		subMsg, err := parser.BuildSubscribeMsg(pairs)
+		if err != nil {
+			return fmt.Errorf("build subscribe msg: %w", err)
+		}
+
+		// Some exchanges (e.g. MEXC) require separate subscription messages per pair;
+		// these are newline-delimited in the BuildSubscribeMsg output.
+		subMsgs := strings.Split(string(subMsg), "\n")
+		for _, msg := range subMsgs {
+			msg = strings.TrimSpace(msg)
+			if msg == "" {
+				continue
+			}
+			if err := conn.WriteMessage(websocket.TextMessage, []byte(msg)); err != nil {
+				return fmt.Errorf("write subscribe: %w", err)
+			}
+		}
+		log.Debug("subscribed", zap.Strings("pairs", pairs))
+	} else {
+		log.Debug("using combined stream URL, skipping SUBSCRIBE", zap.Strings("pairs", pairs))
 	}
 
-	// Split by newline and send each separately
-	subMsgs := strings.Split(string(subMsg), "\n")
-	for _, msg := range subMsgs {
-		msg = strings.TrimSpace(msg)
-		if msg == "" {
-			continue
-		}
-		if err := conn.WriteMessage(websocket.TextMessage, []byte(msg)); err != nil {
-			return fmt.Errorf("write subscribe: %w", err)
-		}
-	}
-	log.Debug("subscribed", zap.Strings("pairs", pairs))
-
-	// Set read deadline and pong handler for connection health
-	conn.SetReadDeadline(time.Now().Add(60 * time.Second))
+	// Set read deadline and pong handler for connection health.
+	// The 60-second deadline is extended every time a message is received so
+	// that active streams never time out. A background goroutine also sends
+	// periodic WebSocket pings so the server keeps the connection open.
+	const readTimeout = 90 * time.Second
+	conn.SetReadDeadline(time.Now().Add(readTimeout))
 	conn.SetPongHandler(func(string) error {
-		conn.SetReadDeadline(time.Now().Add(60 * time.Second))
+		conn.SetReadDeadline(time.Now().Add(readTimeout))
 		return nil
 	})
+
+	// Ping goroutine: send a WebSocket ping every 20 seconds to prevent
+	// the server from closing an idle connection.
+	pingStop := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(20 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-pingStop:
+				return
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if err := conn.WriteControl(
+					websocket.PingMessage,
+					nil,
+					time.Now().Add(5*time.Second),
+				); err != nil {
+					log.Debug("ping failed", zap.Error(err))
+					return
+				}
+			}
+		}
+	}()
+	defer close(pingStop)
 
 	// Message processing loop
 	for {
@@ -426,6 +466,9 @@ func parseWebSocket(
 			}
 			return fmt.Errorf("read message: %w", err)
 		}
+
+		// Extend read deadline on every received message
+		conn.SetReadDeadline(time.Now().Add(readTimeout))
 
 		// Determine which pair this message is for (exchange-specific logic)
 		pair, rawOB, err := parseDepthMessage(data, pairs, parser, log)
@@ -550,6 +593,10 @@ type ExchangeParser interface {
 	GetWSURL() string
 	GetMarketType() string // "SPOT" | "PERP" | other
 	GetPairSymbol(pair string) string
+	// BuildStreamURL returns the full WS URL including embedded stream names, if the
+	// exchange supports combined-stream URLs (e.g. Binance /stream?streams=...).
+	// Exchanges that use SUBSCRIBE messages instead return baseURL unchanged.
+	BuildStreamURL(baseURL string, pairs []string) string
 }
 
 // loadConfig reads the YAML configuration file

@@ -56,7 +56,7 @@ exchanges:
           - ETH/USDT
           - SOL/USDT
           - XRP/USDT
-        ws_endpoint: "wss://wbs.mexc.com/raw"
+        ws_endpoint: "wss://wbs.mexc.com/ws"
     symbol_map:
       BTCUSDT: BTC/USDT
       ETHUSDT: ETH/USDT

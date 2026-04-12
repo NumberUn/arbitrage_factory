@@ -11,7 +11,7 @@ import (
 // =============================================================================
 // MEXC Exchange Parser
 //
-// WS Endpoint: wss://wbs.mexc.com/raw
+// WS Endpoint: wss://wbs.mexc.com/ws
 // Symbol format: BTCUSDT (uppercase, no separator) → canonical BTC/USDT:SPOT
 // Depth stream: spot@public.aggre.depth.v3.api.pb@100ms@{SYMBOL}
 // Subscribe format: JSON with "op": "sub", "ch": "spot@public.aggre.depth.v3.api.pb@100ms@SYMBOL"
@@ -165,7 +165,12 @@ func (p *MEXCParser) ParseMessage(data []byte, pair string) (*RawOrderbook, erro
 
 // GetWSURL returns the WebSocket URL for MEXC
 func (p *MEXCParser) GetWSURL() string {
-	return "wss://wbs.mexc.com/raw"
+	return "wss://wbs.mexc.com/ws"
+}
+
+// BuildStreamURL for MEXC is a no-op: MEXC uses SUBSCRIBE messages, not URL-embedded streams.
+func (p *MEXCParser) BuildStreamURL(baseURL string, pairs []string) string {
+	return baseURL
 }
 
 // GetMarketType returns the market type for MEXC (always SPOT)
