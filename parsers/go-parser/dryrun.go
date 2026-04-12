@@ -83,15 +83,16 @@ func DryRunExchangeMap(exchanges []ExchangeConfig) map[string]int {
 
 // DryRunWriter wraps BatchWriter but also prints each TOB to stdout
 type DryRunWriter struct {
-	inner  *BatchWriter
-	logger *zap.Logger
-	count  int64
+	inner    *BatchWriter
+	logger   *zap.Logger
+	count    int64
+	idToSlug map[int]string // exchange_id → slug for readable logs
 }
 
-func NewDryRunWriter(logger *zap.Logger) *DryRunWriter {
+func NewDryRunWriter(logger *zap.Logger, idToSlug map[int]string) *DryRunWriter {
 	nullDB := &NullDB{logger: logger}
 	inner := NewBatchWriter(nullDB, 100, 1000, 50000, logger)
-	return &DryRunWriter{inner: inner, logger: logger}
+	return &DryRunWriter{inner: inner, logger: logger, idToSlug: idToSlug}
 }
 
 func (dw *DryRunWriter) Start(ctx context.Context) {
@@ -102,23 +103,30 @@ func (dw *DryRunWriter) Add(tob *EffectiveTOB) {
 	dw.count++
 	dw.inner.Add(tob)
 
-	// Print every snapshot so you can see data flowing
-	var latStr string
-	if tob.LatencyMs != 0 {
-		latStr = fmt.Sprintf("%dms", tob.LatencyMs)
-	} else {
-		latStr = "N/A"
+	// Exchange name (slug) for readable output
+	exchange := dw.idToSlug[tob.ExchangeID]
+	if exchange == "" {
+		exchange = fmt.Sprintf("id=%d", tob.ExchangeID)
 	}
 
-	dw.logger.Info("snapshot",
+	// Network latency (exchange timestamp → server receive time)
+	// Binance depth stream has no exchange timestamp → show internal processing time instead
+	var latStr string
+	if tob.LatencyMs != 0 {
+		latStr = fmt.Sprintf("net=%dms", tob.LatencyMs)
+	} else {
+		latStr = fmt.Sprintf("int=%dµs", tob.InternalLatencyUs)
+	}
+
+	dw.logger.Info("◀ ob",
+		zap.String("exchange", exchange),
 		zap.String("pair", tob.Pair),
 		zap.String("market", tob.MarketType),
-		zap.Int("exchange_id", tob.ExchangeID),
 		zap.Float64("bid", tob.BidPrice),
 		zap.Float64("ask", tob.AskPrice),
 		zap.Float64("spread_bps", (tob.AskPrice-tob.BidPrice)/tob.BidPrice*10000),
-		zap.String("latency", latStr),
-		zap.Int64("total", dw.count),
+		zap.String("lat", latStr),
+		zap.Int64("n", dw.count),
 	)
 }
 

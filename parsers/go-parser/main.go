@@ -162,9 +162,17 @@ func main() {
 		flushInterval = 1000
 	}
 
+	// Build id→slug map for dry-run readable logs
+	idToSlug := make(map[int]string)
+	if dryRun {
+		for slug, id := range DryRunExchangeMap(config.Exchanges) {
+			idToSlug[id] = slug
+		}
+	}
+
 	var writer WriterConn
 	if dryRun {
-		dw := NewDryRunWriter(logger)
+		dw := NewDryRunWriter(logger, idToSlug)
 		dw.Start(ctx)
 		writer = dw
 	} else {
