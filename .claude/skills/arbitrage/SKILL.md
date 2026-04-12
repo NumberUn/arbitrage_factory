@@ -394,6 +394,23 @@ correct WS endpoint per market type, and tag snapshots accordingly.
 cross-quote arb signals become unreliable. The analyzer should check the
 USDT/USDC rate and add a warning to the report when this happens.
 
+**Latency measurement strategy per exchange:**
+
+| Exchange | Stream | Timestamp in msg? | Strategy |
+|----------|--------|-------------------|----------|
+| Binance Spot | `@depth20@100ms` | ❌ No (only `lastUpdateId`, `bids`, `asks`) | Interval estimation: track inter-arrival vs 100ms push interval. Min observed interval − 100ms = lower-bound latency. |
+| Binance Futures | `@depth20@100ms` | ✅ Yes (`T` = transaction time ms, `E` = event time ms) | Real: `ts_local − T` |
+| MEXC Spot | `limit.depth@20` | ✅ Yes (`sendtime` ms) | Real: `ts_local − sendtime` |
+
+**Interval estimation detail** (implemented in `latency.go`):
+- Known push interval P (e.g. 100ms for Binance Spot)
+- Measure rolling window of 20 inter-arrival intervals
+- `latency_estimate = min(intervals) − P`  (lower bound, one-way)
+- `jitter = stddev(intervals)` — high jitter = unstable connection
+- In logs: `~est=Xms` prefix indicates estimated (not real) latency
+- In DB: `latency_estimated=true` flag (add to schema when needed)
+- Needs ~10 messages (~1 second) before first estimate is available
+
 ---
 
 ## Verified Exchange API Reference
@@ -409,6 +426,7 @@ USDT/USDC rate and add a warning to the report when this happens.
 - Combined stream response: `{"stream":"btcusdt@depth20@100ms","data":{"lastUpdateId":...,"bids":[...],"asks":[...]}}`
 - REST tickers: `GET https://api.binance.com/api/v3/ticker/24hr` → `[{"symbol":"BTCUSDT","quoteVolume":"123456.78",...}]`
 - Symbol format: lowercase no-slash (`btcusdt`) in streams, uppercase no-slash (`BTCUSDT`) in REST
+- **Timestamp: NONE in spot @depth20 stream** — payload is only `{"lastUpdateId":N,"bids":[...],"asks":[...]}`. Use interval estimation.
 - Source: https://developers.binance.com/docs/binance-spot-api-docs/web-socket-streams
 
 ### Binance USD-M Futures WebSocket
@@ -416,6 +434,7 @@ USDT/USDC rate and add a warning to the report when this happens.
 - Endpoint: `wss://fstream.binance.com/ws` (single) or `/stream?streams=...` (combined)
 - Partial book depth: `<symbol>@depth<levels>` (250ms default) or `@depth<levels>@100ms|@250ms|@500ms`
 - **@100ms IS valid for futures** (previously incorrectly used @500ms)
+- **Timestamp: PRESENT** — futures depth messages include `T` (transaction time ms) and `E` (event time ms). Use `T` for latency: `ts_local − T`.
 - REST tickers: `GET https://fapi.binance.com/fapi/v1/ticker/24hr`
 - Source: https://developers.binance.com/docs/derivatives/usds-margined-futures/websocket-market-streams/Partial-Book-Depth-Streams
 

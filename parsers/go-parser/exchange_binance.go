@@ -14,11 +14,28 @@ import (
 // =============================================================================
 
 // BinanceDepthMsg — Binance partial book depth stream message
-// Stream: <symbol>@depth20@100ms — top 20 levels, 100ms updates
+//
+// SPOT @depth20@100ms payload:
+//   {"lastUpdateId":123,"bids":[...],"asks":[...]}
+//   NO timestamp fields — spot partial book streams have no E or T fields.
+//   Latency is estimated via inter-arrival timing (see latency.go).
+//
+// FUTURES @depth20@100ms payload wraps in combined stream and includes:
+//   {"e":"depthUpdate","E":1571889248277,"T":1571889248276,"s":"BTCUSDT",
+//    "U":390497796,"u":390497878,"b":[...],"a":[...]}
+//   T = transaction time (ms), E = event time (ms) — use T for latency.
 type BinanceDepthMsg struct {
+	// Spot partial book fields
 	LastUpdateID int64      `json:"lastUpdateId"`
-	Bids         [][]string `json:"bids"` // [[price, qty], ...]
+	Bids         [][]string `json:"bids"`
 	Asks         [][]string `json:"asks"`
+
+	// Futures diff/depth fields (also present in futures partial book)
+	EventType string `json:"e"` // "depthUpdate"
+	EventTime int64  `json:"E"` // event time ms
+	TxTime    int64  `json:"T"` // transaction time ms (use this for latency)
+	Symbol    string `json:"s"`
+	// Futures uses "b"/"a" same as spot bids/asks — already mapped above
 }
 
 // BinanceParser implements exchange-specific message parsing for spot markets
@@ -63,7 +80,7 @@ func parseBinanceDepthMessage(data []byte, pair string, marketType string) (*Raw
 	}
 
 	// Skip subscription confirmations and other non-depth messages
-	if msg.LastUpdateID == 0 && len(msg.Bids) == 0 {
+	if msg.LastUpdateID == 0 && len(msg.Bids) == 0 && len(msg.Asks) == 0 {
 		return nil, nil // not an error, just not a depth message
 	}
 
@@ -74,14 +91,34 @@ func parseBinanceDepthMessage(data []byte, pair string, marketType string) (*Raw
 		quoteAsset = parts[1]
 	}
 
+	// Timestamp strategy:
+	//   Futures: T field (transaction time ms) is present → real latency available
+	//   Spot:    no timestamp in @depth20 stream → TsExchange stays zero,
+	//            latency will be estimated via inter-arrival interval in CalcEffectiveTOB
+	var tsExchange time.Time
+	if msg.TxTime > 0 {
+		tsExchange = time.UnixMilli(msg.TxTime) // futures: use transaction time
+	} else if msg.EventTime > 0 {
+		tsExchange = time.UnixMilli(msg.EventTime) // fallback: event time
+	}
+	// else: zero value → caller uses interval-based latency estimation
+
+	// PushIntervalMs: only needed for spot where TsExchange will be zero.
+	// Futures messages carry T/E timestamps so interval estimation isn't used.
+	pushIntervalMs := 0
+	if tsExchange.IsZero() {
+		pushIntervalMs = 100 // Binance Spot @depth20@100ms
+	}
+
 	ob := &RawOrderbook{
-		Exchange:   "binance",
-		Pair:       pair,
-		TsExchange: time.Time{}, // Binance depth stream doesn't include timestamp, use zero value
-		Bids:       make([]OrderLevel, 0, len(msg.Bids)),
-		Asks:       make([]OrderLevel, 0, len(msg.Asks)),
-		MarketType: marketType,
-		QuoteAsset: quoteAsset,
+		Exchange:       "binance",
+		Pair:           pair,
+		TsExchange:     tsExchange,
+		Bids:           make([]OrderLevel, 0, len(msg.Bids)),
+		Asks:           make([]OrderLevel, 0, len(msg.Asks)),
+		MarketType:     marketType,
+		QuoteAsset:     quoteAsset,
+		PushIntervalMs: pushIntervalMs,
 	}
 
 	for _, bid := range msg.Bids {

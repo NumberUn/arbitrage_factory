@@ -76,9 +76,10 @@ type EffectiveTOB struct {
 	AskDepthUSD float64
 	AskLevels   int
 
-	LatencyMs        int   // network latency: TsLocal - TsExchange
+	LatencyMs         int   // network latency: TsLocal - TsExchange (or interval estimate)
+	LatencyEstimated  bool  // true if LatencyMs is interval-estimated, not real
 	InternalLatencyUs int64 // processing time in microseconds
-	LatencyAlert     bool  // true if InternalLatencyUs > threshold
+	LatencyAlert      bool  // true if InternalLatencyUs > threshold
 
 	QuoteAsset string // "USDT" | "USDC" | other quote asset
 	MarketType string // "SPOT" | "PERP" | other market type
@@ -93,6 +94,13 @@ type RawOrderbook struct {
 	Asks       []OrderLevel // sorted asc by price
 	MarketType string       // "SPOT" | "PERP"
 	QuoteAsset string       // "USDT" | "USDC" | etc
+
+	// PushIntervalMs: exchange's declared update frequency in ms.
+	// Set this when the exchange does NOT include a timestamp in messages.
+	// Used by CalcEffectiveTOB for inter-arrival latency estimation.
+	// Leave 0 if exchange provides TsExchange (real latency will be used).
+	// Examples: Binance Spot @depth20@100ms → 100, @depth20@250ms → 250
+	PushIntervalMs int
 }
 
 // HealthStatus — parser health metrics

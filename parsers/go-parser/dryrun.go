@@ -109,12 +109,17 @@ func (dw *DryRunWriter) Add(tob *EffectiveTOB) {
 		exchange = fmt.Sprintf("id=%d", tob.ExchangeID)
 	}
 
-	// Network latency (exchange timestamp → server receive time)
-	// Binance depth stream has no exchange timestamp → show internal processing time instead
+	// Latency display:
+	//   "net=Xms"  — real network latency from exchange timestamp
+	//   "~est=Xms" — interval-estimated latency (no exchange timestamp)
+	//   "int=Xµs"  — only internal processing time (no data yet for estimation)
 	var latStr string
-	if tob.LatencyMs != 0 {
+	switch {
+	case tob.LatencyMs != 0 && tob.LatencyEstimated:
+		latStr = fmt.Sprintf("~est=%dms", tob.LatencyMs)
+	case tob.LatencyMs != 0:
 		latStr = fmt.Sprintf("net=%dms", tob.LatencyMs)
-	} else {
+	default:
 		latStr = fmt.Sprintf("int=%dµs", tob.InternalLatencyUs)
 	}
 
