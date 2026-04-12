@@ -164,7 +164,7 @@ func (pf *BinanceFuturesParser) BuildStreamURL(baseURL string, pairs []string) s
 	streams := make([]string, len(pairs))
 	for i, pair := range pairs {
 		symbol := strings.ToLower(strings.ReplaceAll(pair, "/", ""))
-		streams[i] = fmt.Sprintf("%s@depth20@500ms", symbol)
+		streams[i] = fmt.Sprintf("%s@depth20@250ms", symbol)
 	}
 	base := strings.TrimSuffix(baseURL, "/ws")
 	return fmt.Sprintf("%s/stream?streams=%s", base, strings.Join(streams, "/"))
