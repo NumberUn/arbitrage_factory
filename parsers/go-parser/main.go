@@ -143,6 +143,9 @@ func main() {
 	healthMon := NewHealthMonitor(redis, logger, config.MaxInternalLatencyUs)
 	healthMon.Start(ctx)
 
+	// --- Build exchange map and start Telegram reporter ---
+	exchangeMap := make(map[int]ExchangeConfig)
+
 	// --- Launch per-exchange parsers ---
 	var wg sync.WaitGroup
 
@@ -159,11 +162,30 @@ func main() {
 			continue
 		}
 
+		// Add to exchange map for telegram reporter
+		exchangeMap[exchangeID] = exchCfg
+
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			runExchangeParser(ctx, exchCfg, exchangeID, config, writer, healthMon, logger)
 		}()
+	}
+
+	// --- Start Telegram health reporter ---
+	telegramToken := os.Getenv("TELEGRAM_BOT_TOKEN")
+	telegramChatID := os.Getenv("TELEGRAM_CHAT_ID")
+	if telegramToken != "" && telegramChatID != "" {
+		telegramReporter := NewTelegramHealthReporter(healthMon, exchangeMap, telegramToken, telegramChatID, logger)
+		telegramReporter.Start(ctx)
+		logger.Info("telegram health reporter started",
+			zap.String("chat_id", telegramChatID),
+		)
+	} else {
+		logger.Info("telegram health reporter disabled",
+			zap.Bool("has_token", telegramToken != ""),
+			zap.Bool("has_chat_id", telegramChatID != ""),
+		)
 	}
 
 	// --- Wait for shutdown ---

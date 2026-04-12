@@ -93,8 +93,16 @@ func main() {
 		logger.Fatal("no protocols configured")
 	}
 
+	// Create health tracker and Telegram reporter
+	healthTracker := NewDEXHealthTracker()
+	healthReporter := NewTelegramHealthReporter(healthTracker, dexConfig, logger)
+	if healthReporter != nil {
+		healthReporter.Start(ctx)
+		logger.Info("started telegram health reporter")
+	}
+
 	// Create and start pool monitor
-	monitor := NewPoolMonitor(rpcClient, pgConn, redisClient, protocols, dexConfig, writer, logger)
+	monitor := NewPoolMonitor(rpcClient, pgConn, redisClient, protocols, dexConfig, writer, logger, healthTracker)
 	if err := monitor.Start(ctx); err != nil {
 		logger.Fatal("failed to start pool monitor", zap.Error(err))
 	}

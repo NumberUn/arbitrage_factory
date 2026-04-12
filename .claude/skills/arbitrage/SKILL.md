@@ -424,6 +424,57 @@ without WHERE clause on a hypertable.
 
 ---
 
+## Telegram Health Check Reports (MANDATORY for all parser services)
+
+Every parser service (go-parser, dex-client) must send a Telegram health check
+message every 5 minutes. This applies to EVERY server instance (Tokyo, Frankfurt).
+
+**Message format (monospace):**
+```
+🟢 Tokyo
+OB data gathering HealthCheck:
+Exchange   | Mrkts | Av.Ping
+-----------|-------|--------
+Binance    |     6 | 12ms
+MEXC       |     4 | 45ms
+```
+
+Or for dex-client:
+```
+🟢 Tokyo
+OB data gathering HealthCheck:
+Exchange       | Mrkts | Av.Ping
+---------------|-------|--------
+Synthetix sUSD |     1 | 340ms
+```
+
+**Rules:**
+- `SERVER_LOCATION` env var determines the header (e.g. "Tokyo", "Frankfurt")
+- "Mrkts" = number of pairs actively receiving data (with updates in last 60s)
+- "Av.Ping" = average latency_ms (ts_local - ts_exchange) over last 5 min.
+  For DEX: use RPC call roundtrip time. If ts_exchange is zero, show "N/A"
+- Use 🟢 if all exchanges have data flowing, 🟡 if any exchange has 0 updates
+  in last 60s, 🔴 if ALL exchanges are dead
+- Send via Telegram Bot API directly (HTTP POST to api.telegram.org), NOT
+  through the telegram-bot service. Each parser is self-contained.
+- Requires env vars: TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, SERVER_LOCATION
+- If TELEGRAM_BOT_TOKEN is empty, skip sending (don't crash)
+- parse_mode: Markdown, wrap in ```monospace``` block
+
+**Implementation:** Add `telegram_health.go` to each parser service. Single
+goroutine with 5-minute ticker. Reads metrics from HealthMonitor (go-parser)
+or PoolMonitor (dex-client). Sends via `net/http` POST to:
+`https://api.telegram.org/bot<TOKEN>/sendMessage`
+
+**Docker-compose additions:** All parser services need these env vars:
+```yaml
+TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
+SERVER_LOCATION: ${SERVER_LOCATION:-unknown}
+```
+
+---
+
 ## Agent Role Separation (MANDATORY)
 
 **Opus** (Cowork orchestrator) = architect, reviewer, prompt writer.

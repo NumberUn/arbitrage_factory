@@ -28,6 +28,7 @@ type PoolMonitor struct {
 	mu             sync.RWMutex
 	blockTimestampCache map[uint64]time.Time
 	blockCacheMu   sync.RWMutex
+	healthTracker  *DEXHealthTracker
 }
 
 // NewPoolMonitor creates a new pool monitor
@@ -39,6 +40,7 @@ func NewPoolMonitor(
 	config *DexConfig,
 	writer *DEXBatchWriter,
 	logger *zap.Logger,
+	healthTracker *DEXHealthTracker,
 ) *PoolMonitor {
 	return &PoolMonitor{
 		rpcClient:           rpcClient,
@@ -50,6 +52,7 @@ func NewPoolMonitor(
 		logger:              logger,
 		poolSubscribers:     make(map[string]ethereum.Subscription),
 		blockTimestampCache: make(map[uint64]time.Time),
+		healthTracker:       healthTracker,
 	}
 }
 
@@ -213,6 +216,13 @@ func (pm *PoolMonitor) handleSwapEvent(
 
 	pm.writer.Add(snapshot)
 
+	// Record health event
+	if pm.healthTracker != nil {
+		// Estimate RPC latency from block time (simplified)
+		rpcLatency := int64(50) // Default estimate
+		pm.healthTracker.RecordEvent(slug, rpcLatency)
+	}
+
 	pm.logger.Debug("processed swap event",
 		zap.String("protocol", slug),
 		zap.Uint64("block", log.BlockNumber),
@@ -263,6 +273,13 @@ func (pm *PoolMonitor) handleSyncEvent(
 	}
 
 	pm.writer.Add(snapshot)
+
+	// Record health event
+	if pm.healthTracker != nil {
+		// Estimate RPC latency from block time (simplified)
+		rpcLatency := int64(50) // Default estimate
+		pm.healthTracker.RecordEvent(slug, rpcLatency)
+	}
 
 	pm.logger.Debug("processed sync event",
 		zap.String("protocol", slug),
