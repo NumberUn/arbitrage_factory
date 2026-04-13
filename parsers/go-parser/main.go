@@ -261,20 +261,12 @@ func main() {
 		realPG := pgConn.(*PGConn)
 		arbAnalyzer := NewArbAnalyzer(realPG.Pool(), logger)
 		go func() {
-			// Wait 5 minutes after startup for data to accumulate
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(5 * time.Minute):
-			}
-
-			// Run first report
+			// Run first report immediately on startup (DB already has data)
 			runArbReport(ctx, arbAnalyzer, telegramToken, telegramChatID, logger)
 
-			// Then every hour on the hour
-			// Calculate time until next full hour
+			// Then every hour at HH:02 (2 min past the hour to ensure full hour of data)
 			now := time.Now().UTC()
-			nextHour := now.Truncate(time.Hour).Add(time.Hour).Add(2 * time.Minute) // run at HH:02 to ensure full hour of data
+			nextHour := now.Truncate(time.Hour).Add(time.Hour).Add(2 * time.Minute)
 			initialDelay := nextHour.Sub(now)
 
 			select {
