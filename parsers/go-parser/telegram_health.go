@@ -150,9 +150,9 @@ func (r *TelegramHealthReporter) buildMessage() string {
 		// Display name: "Binance SPOT"
 		displayName := fmt.Sprintf("%s %s", exchCfg.Name, marketType)
 
-		// Count pairs for this market type
+		// Count pairs for this market type (YAML keys are lowercase: "spot"/"perp")
 		pairCount := 0
-		if marketCfg, ok := exchCfg.Markets[marketType]; ok {
+		if marketCfg, ok := exchCfg.Markets[strings.ToLower(marketType)]; ok {
 			pairCount = len(marketCfg.Pairs)
 		}
 
