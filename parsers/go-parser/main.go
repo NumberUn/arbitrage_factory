@@ -288,6 +288,41 @@ func main() {
 				}
 			}
 		}()
+
+		// Start daily arb report goroutine — runs at 00:02 UTC
+		go func() {
+			now := time.Now().UTC()
+			// Calculate next 00:02 UTC
+			nextDaily := time.Date(now.Year(), now.Month(), now.Day(), 0, 2, 0, 0, time.UTC)
+			if now.After(nextDaily) {
+				nextDaily = nextDaily.Add(24 * time.Hour)
+			}
+			initialDelay := nextDaily.Sub(now)
+			logger.Info("daily arb report scheduled",
+				zap.Duration("initial_delay", initialDelay),
+				zap.Time("next_run", nextDaily),
+			)
+
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(initialDelay):
+				runDailyArbReport(ctx, arbAnalyzer, telegramToken, telegramChatID, logger)
+			}
+
+			ticker := time.NewTicker(24 * time.Hour)
+			defer ticker.Stop()
+
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					runDailyArbReport(ctx, arbAnalyzer, telegramToken, telegramChatID, logger)
+				}
+			}
+		}()
+
 		logger.Info("hourly arb analyzer started")
 	}
 
@@ -321,6 +356,32 @@ func runArbReport(ctx context.Context, analyzer *ArbAnalyzer, botToken, chatID s
 		logger.Error("failed to send arb report to Telegram", zap.Error(err))
 	} else {
 		logger.Info("hourly arb report sent",
+			zap.Int("opportunities", len(report.Opportunities)),
+			zap.Int("quality_rows", len(report.Quality)),
+		)
+	}
+}
+
+// runDailyArbReport executes the daily arb analysis and sends to Telegram
+func runDailyArbReport(ctx context.Context, analyzer *ArbAnalyzer, botToken, chatID string, logger *zap.Logger) {
+	logger.Info("running daily arb report")
+
+	report, err := analyzer.RunDailyReport(ctx)
+	if err != nil {
+		logger.Error("failed to run daily arb report", zap.Error(err))
+		return
+	}
+
+	report.Location = os.Getenv("SERVER_LOCATION")
+	if report.Location == "" {
+		report.Location = "Unknown"
+	}
+	report.ServerLocation = report.Location
+
+	if err := SendArbReport(ctx, report, botToken, chatID, logger); err != nil {
+		logger.Error("failed to send daily arb report to Telegram", zap.Error(err))
+	} else {
+		logger.Info("daily arb report sent",
 			zap.Int("opportunities", len(report.Opportunities)),
 			zap.Int("quality_rows", len(report.Quality)),
 		)

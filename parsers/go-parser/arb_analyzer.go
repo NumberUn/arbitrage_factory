@@ -73,6 +73,7 @@ type HourlyReport struct {
 	Opportunities      []ArbOpportunity // sorted by best net spread desc
 	TotalPairsAnalyzed int
 	ServerLocation     string
+	ReportType         string // "Hourly" or "Daily"
 }
 
 // ArbAnalyzer orchestrates hourly arbitrage analysis
@@ -97,20 +98,33 @@ func NewArbAnalyzer(pool *pgxpool.Pool, logger *zap.Logger) *ArbAnalyzer {
 // Public API
 // =============================================================================
 
-// RunHourlyReport executes the complete hourly arbitrage analysis
+// RunHourlyReport executes arbitrage analysis for the last full hour
 func (a *ArbAnalyzer) RunHourlyReport(ctx context.Context) (*HourlyReport, error) {
-	// Determine analysis period: last full hour
 	now := time.Now().UTC()
 	periodEnd := now.Truncate(time.Hour)
 	periodStart := periodEnd.Add(-time.Hour)
+	return a.runReport(ctx, periodStart, periodEnd)
+}
 
-	a.logger.Info("running hourly arbitrage report",
+// RunDailyReport executes arbitrage analysis for the last full day (00:00-00:00 UTC)
+func (a *ArbAnalyzer) RunDailyReport(ctx context.Context) (*HourlyReport, error) {
+	now := time.Now().UTC()
+	periodEnd := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+	periodStart := periodEnd.Add(-24 * time.Hour)
+	return a.runReport(ctx, periodStart, periodEnd)
+}
+
+// runReport is the common implementation for hourly and daily reports
+func (a *ArbAnalyzer) runReport(ctx context.Context, periodStart, periodEnd time.Time) (*HourlyReport, error) {
+	a.logger.Info("running arbitrage report",
 		zap.Time("period_start", periodStart),
 		zap.Time("period_end", periodEnd),
 	)
 
+	periodSeconds := int(periodEnd.Sub(periodStart).Seconds())
+
 	// Query data quality metrics
-	quality, err := a.queryDataQuality(ctx, periodStart, periodEnd)
+	quality, err := a.queryDataQuality(ctx, periodStart, periodEnd, periodSeconds)
 	if err != nil {
 		return nil, fmt.Errorf("query data quality: %w", err)
 	}
@@ -128,6 +142,11 @@ func (a *ArbAnalyzer) RunHourlyReport(ctx context.Context) (*HourlyReport, error
 		return netI > netJ
 	})
 
+	reportType := "Hourly"
+	if periodSeconds > 7200 { // > 2 hours means daily
+		reportType = "Daily"
+	}
+
 	return &HourlyReport{
 		Location:           "UTC",
 		PeriodStart:        periodStart,
@@ -136,6 +155,7 @@ func (a *ArbAnalyzer) RunHourlyReport(ctx context.Context) (*HourlyReport, error
 		Opportunities:      opps,
 		TotalPairsAnalyzed: countUniquePairs(opps),
 		ServerLocation:     "UTC",
+		ReportType:         reportType,
 	}, nil
 }
 
@@ -143,14 +163,14 @@ func (a *ArbAnalyzer) RunHourlyReport(ctx context.Context) (*HourlyReport, error
 // Data Quality Query
 // =============================================================================
 
-func (a *ArbAnalyzer) queryDataQuality(ctx context.Context, start, end time.Time) ([]DataQualityRow, error) {
+func (a *ArbAnalyzer) queryDataQuality(ctx context.Context, start, end time.Time, periodSeconds int) ([]DataQualityRow, error) {
 	query := `
 		SELECT
 			e.name || ' ' || os.market_type as exchange_market,
 			os.market_type,
 			COUNT(*) as snapshots,
 			COUNT(DISTINCT os.pair) as pairs,
-			3600 - COUNT(DISTINCT time_bucket('1 second', os.ts_local))::INT as gap_seconds,
+			$3 - COUNT(DISTINCT time_bucket('1 second', os.ts_local))::INT as gap_seconds,
 			COALESCE(PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY os.latency_us)
 				FILTER (WHERE os.latency_us > 0), 0)::BIGINT as lat_p50
 		FROM orderbook_snapshots os
@@ -160,7 +180,7 @@ func (a *ArbAnalyzer) queryDataQuality(ctx context.Context, start, end time.Time
 		ORDER BY e.name, os.market_type
 	`
 
-	rows, err := a.pool.Query(ctx, query, start, end)
+	rows, err := a.pool.Query(ctx, query, start, end, periodSeconds)
 	if err != nil {
 		return nil, fmt.Errorf("query data quality: %w", err)
 	}

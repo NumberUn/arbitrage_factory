@@ -19,12 +19,24 @@ func FormatHourlyReport(report *HourlyReport) string {
 	var buf bytes.Buffer
 
 	// Header
-	buf.WriteString(fmt.Sprintf("📊 Hourly Arb Report — %s\n", report.Location))
-	buf.WriteString(fmt.Sprintf("Period: %s-%s UTC | %s\n\n",
-		report.PeriodStart.Format("15:04"),
-		report.PeriodEnd.Format("15:04"),
-		report.PeriodStart.Format("2006-01-02"),
-	))
+	reportType := report.ReportType
+	if reportType == "" {
+		reportType = "Hourly"
+	}
+	buf.WriteString(fmt.Sprintf("📊 %s Arb Report — %s\n", reportType, report.Location))
+
+	if report.ReportType == "Daily" {
+		buf.WriteString(fmt.Sprintf("Period: %s 00:00 — %s 00:00 UTC\n\n",
+			report.PeriodStart.Format("2006-01-02"),
+			report.PeriodEnd.Format("2006-01-02"),
+		))
+	} else {
+		buf.WriteString(fmt.Sprintf("Period: %s-%s UTC | %s\n\n",
+			report.PeriodStart.Format("15:04"),
+			report.PeriodEnd.Format("15:04"),
+			report.PeriodStart.Format("2006-01-02"),
+		))
+	}
 
 	// Data Quality Section
 	buf.WriteString("═══ DATA QUALITY ═══\n")
