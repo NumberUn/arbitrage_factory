@@ -318,7 +318,7 @@ func (p *DYDXParser) buildOrderbookFromState(symbol, pair string) *RawOrderbook 
 		Asks:           asks,
 		MarketType:     "PERP",
 		QuoteAsset:     quoteAsset,
-		PushIntervalMs: 0,
+		PushIntervalMs: 1000, // dYdX batched mode sends ~1s intervals
 	}
 }
 

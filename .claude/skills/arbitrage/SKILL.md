@@ -676,9 +676,13 @@ At startup, `UnifiedPairSelector` coordinates pair selection across ALL exchange
 1. **Phase 1 — Fetch**: Parallel REST calls to all exchanges for all market types
 2. **Phase 2 — Intersect**: Find common pairs available on ALL exchanges (per market type)
    - Pair must pass `min_volume_usd` filter on EVERY exchange
+   - **Quote normalization**: USD≡USDT≡USDC for intersection. `BTC/USDT` matches `BTC/USD`.
+     Each exchange keeps its native format for subscriptions.
 3. **Phase 3 — Select CORE**:
    - Sort common pairs by average volume across exchanges
-   - Exclude top N (highest `exclude_top_n` across all exchanges)
+   - Exclude top N using **minimum** `exclude_top_n` across all participants.
+     If ANY exchange has `exclude_top_n: 0`, top pairs are INCLUDED in CORE.
+     This ensures dYdX/BitMEX (which want BTC/ETH) get them via unified selection.
    - Shuffle remaining, pick `min(max_pairs)` across exchanges → CORE set
 4. **Phase 4 — EXTRA pairs** (for exchanges with higher limits):
    - Priority 1: Cross-market candidates (same exchange, other market type) — enables spot↔perp arb on one exchange

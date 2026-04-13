@@ -10,6 +10,28 @@ import (
 	"go.uber.org/zap"
 )
 
+// stableQuotes defines quote assets that are treated as equivalent for pair matching.
+// USD (fiat/USDC-settled), USDT, and USDC are all "dollar-equivalent" for arbitrage.
+var stableQuotes = map[string]bool{
+	"USD":  true,
+	"USDT": true,
+	"USDC": true,
+}
+
+// normalizeQuote returns a canonical base pair for comparison.
+// "BTC/USDT" → "BTC/$", "BTC/USD" → "BTC/$", "BTC/USDC" → "BTC/$"
+// Non-stable quotes are left unchanged: "BTC/ETH" → "BTC/ETH"
+func normalizeQuote(pair string) string {
+	parts := strings.Split(pair, "/")
+	if len(parts) != 2 {
+		return pair
+	}
+	if stableQuotes[parts[1]] {
+		return parts[0] + "/$"
+	}
+	return pair
+}
+
 // =============================================================================
 // UnifiedPairSelector — cross-exchange pair coordination
 //
@@ -113,30 +135,56 @@ func (ups *UnifiedPairSelector) ResolvePairs() (ResolvedPairs, error) {
 		}
 
 		// Phase 2b: Determine CORE size and exclusion threshold
+		// Use MIN slots across participants (everyone must fit CORE).
+		// Use MIN exclude_top_n: if ANY exchange wants top pairs (exclude=0),
+		// CORE must include them so that exchange gets them via unified selection.
+		// Exchanges that want to avoid top pairs can still benefit from CORE
+		// because cross-exchange comparison requires matching pairs.
 		minSlots := participants[0].config.MaxPairs
-		maxExcludeTop := participants[0].config.ExcludeTopN
+		minExcludeTop := participants[0].config.ExcludeTopN
 		for _, p := range participants[1:] {
 			if p.config.MaxPairs < minSlots {
 				minSlots = p.config.MaxPairs
 			}
-			if p.config.ExcludeTopN > maxExcludeTop {
-				maxExcludeTop = p.config.ExcludeTopN
+			if p.config.ExcludeTopN < minExcludeTop {
+				minExcludeTop = p.config.ExcludeTopN
 			}
 		}
 
-		// Phase 2c: Sort common pairs by AVERAGE volume across exchanges, exclude top N
+		// Phase 2c: Sort common pairs by AVERAGE volume, using normalized matching.
+		// Group common pairs by normalized form, compute volume for each normalized pair,
+		// pick the highest-volume variant as representative for sorting.
 		type commonPair struct {
 			pair   string
 			avgVol float64
 		}
-		var sortedCommon []commonPair
+
+		// Group common pairs by normalized form, pick the highest-volume variant as representative
+		normGroups := make(map[string][]string)
 		for _, pair := range commonPairs {
+			norm := normalizeQuote(pair)
+			normGroups[norm] = append(normGroups[norm], pair)
+		}
+
+		var sortedCommon []commonPair
+		for norm, variants := range normGroups {
+			_ = norm
+			// Calculate average volume across ALL participants for this normalized pair.
+			// Each participant contributes the volume of whichever variant they have.
 			totalVol := 0.0
 			for _, p := range participants {
-				totalVol += p.tickers[pair]
+				bestVol := 0.0
+				for _, v := range variants {
+					if vol, ok := p.tickers[v]; ok && vol > bestVol {
+						bestVol = vol
+					}
+				}
+				totalVol += bestVol
 			}
 			avgVol := totalVol / float64(len(participants))
-			sortedCommon = append(sortedCommon, commonPair{pair, avgVol})
+
+			// Use the first variant as representative for now
+			sortedCommon = append(sortedCommon, commonPair{pair: variants[0], avgVol: avgVol})
 		}
 
 		sort.Slice(sortedCommon, func(i, j int) bool {
@@ -144,7 +192,7 @@ func (ups *UnifiedPairSelector) ResolvePairs() (ResolvedPairs, error) {
 		})
 
 		// Exclude top N by average volume
-		excludeN := maxExcludeTop
+		excludeN := minExcludeTop
 		if excludeN >= len(sortedCommon) {
 			excludeN = len(sortedCommon) - 1
 		}
@@ -169,19 +217,37 @@ func (ups *UnifiedPairSelector) ResolvePairs() (ResolvedPairs, error) {
 			core[i] = tail[i].pair
 		}
 
-		// Phase 2e: Assign CORE to all participants, then add EXTRA for those with more slots
-		coreSet := make(map[string]bool, len(core))
+		// Phase 2e: Assign pairs to participants, using each exchange's own quote variant.
+		// Build normalized → core representative mapping to enable lookup of each participant's variant.
+		coreNormSet := make(map[string]bool, len(core))
 		for _, p := range core {
-			coreSet[p] = true
+			coreNormSet[normalizeQuote(p)] = true
 		}
 
 		for _, p := range participants {
-			final := make([]string, len(core))
-			copy(final, core)
+			// Map core pairs to this participant's own variant
+			var final []string
+			for _, corePair := range core {
+				norm := normalizeQuote(corePair)
+				// Find this participant's variant of the normalized pair
+				found := false
+				for pair := range p.tickers {
+					if normalizeQuote(pair) == norm {
+						final = append(final, pair)
+						found = true
+						break
+					}
+				}
+				if !found {
+					// Participant doesn't have this variant — shouldn't happen after intersection
+					// but be safe, use the core representative
+					final = append(final, corePair)
+				}
+			}
 
-			extraSlots := p.config.MaxPairs - len(core)
+			extraSlots := p.config.MaxPairs - len(final)
 			if extraSlots > 0 {
-				extra := ups.selectExtraPairs(p.slug, mt, p.tickers, coreSet, allTickers, extraSlots, rng)
+				extra := ups.selectExtraPairs(p.slug, mt, p.tickers, coreNormSet, allTickers, extraSlots, rng)
 				final = append(final, extra...)
 			}
 
@@ -282,30 +348,48 @@ func (ups *UnifiedPairSelector) fetchAllTickers() map[string][]tickerInfo {
 }
 
 // findCommonPairs returns pairs available on ALL participants (intersection).
-// A pair is common if it appears in every participant's ticker map.
+// Uses normalized quote matching: BTC/USDT, BTC/USD, and BTC/USDC are treated as the same pair.
+// Returns all original pair variants whose normalized form is common across all participants.
 func (ups *UnifiedPairSelector) findCommonPairs(participants []participantInfo) []string {
 	if len(participants) == 0 {
 		return nil
 	}
 
-	// Count occurrences of each pair
-	pairCount := make(map[string]int)
+	// Count how many participants have each normalized pair
+	normCount := make(map[string]int)
 	for _, p := range participants {
-		seenInThisParticipant := make(map[string]bool)
+		seenNorm := make(map[string]bool)
 		for pair := range p.tickers {
-			if !seenInThisParticipant[pair] {
-				pairCount[pair]++
-				seenInThisParticipant[pair] = true
+			norm := normalizeQuote(pair)
+			if !seenNorm[norm] {
+				normCount[norm]++
+				seenNorm[norm] = true
 			}
 		}
 	}
 
-	// Only pairs that appear on ALL participants are common
+	// A normalized pair is common if ALL participants have it
 	required := len(participants)
-	var common []string
-	for pair, count := range pairCount {
+	commonNorms := make(map[string]bool)
+	for norm, count := range normCount {
 		if count == required {
-			common = append(common, pair)
+			commonNorms[norm] = true
+		}
+	}
+
+	// Return all original pairs whose normalized form is common.
+	// This means if BTC/USDT and BTC/USD both normalize to BTC/$,
+	// and BTC/$ is common, both original pairs are returned.
+	// Each exchange will only see its own variant in the ticker map.
+	var common []string
+	seen := make(map[string]bool)
+	for _, p := range participants {
+		for pair := range p.tickers {
+			norm := normalizeQuote(pair)
+			if commonNorms[norm] && !seen[pair] {
+				common = append(common, pair)
+				seen[pair] = true
+			}
 		}
 	}
 
@@ -313,13 +397,14 @@ func (ups *UnifiedPairSelector) findCommonPairs(participants []participantInfo) 
 }
 
 // selectExtraPairs picks extra pairs for an exchange with more slots than CORE.
+// coreNormSet contains normalized forms of core pairs to exclude.
 // Priority:
 // 1. Cross-market candidates (pairs available on same exchange in other market types)
 // 2. Random from remaining volume-filtered pairs on this exchange
 func (ups *UnifiedPairSelector) selectExtraPairs(
 	slug, marketType string,
 	myTickers map[string]float64,
-	coreSet map[string]bool,
+	coreNormSet map[string]bool,
 	allTickers map[string][]tickerInfo,
 	extraSlots int,
 	rng *rand.Rand,
@@ -347,9 +432,9 @@ func (ups *UnifiedPairSelector) selectExtraPairs(
 			otherPairs[t.pair] = true
 		}
 
-		// Add pairs that are in my exchange but not in core
+		// Add pairs that are in my exchange, not in core (by normalized form), and in other market type
 		for pair := range myTickers {
-			if !coreSet[pair] && otherPairs[pair] {
+			if !coreNormSet[normalizeQuote(pair)] && otherPairs[pair] {
 				candidates = append(candidates, pair)
 			}
 		}
@@ -384,7 +469,7 @@ func (ups *UnifiedPairSelector) selectExtraPairs(
 	if len(extra) < extraSlots {
 		var remaining []string
 		for pair := range myTickers {
-			if !coreSet[pair] && !seen[pair] {
+			if !coreNormSet[normalizeQuote(pair)] && !seen[pair] {
 				remaining = append(remaining, pair)
 			}
 		}

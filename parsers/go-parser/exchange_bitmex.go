@@ -203,8 +203,17 @@ func (p *BitMEXParser) ParseMessage(data []byte, pair string) (*RawOrderbook, er
 		}
 	}
 
+	// Extract timestamp from data entries (BitMEX puts timestamp per-entry, not top-level)
+	var timestamp string
+	for _, entry := range msg.Data {
+		if entry.Symbol == symbol && entry.Timestamp != "" {
+			timestamp = entry.Timestamp
+			break
+		}
+	}
+
 	// Build the RawOrderbook from the current state
-	ob := p.buildOrderbookFromState(symbol, pair, msg.Timestamp)
+	ob := p.buildOrderbookFromState(symbol, pair, timestamp)
 	return ob, nil
 }
 
