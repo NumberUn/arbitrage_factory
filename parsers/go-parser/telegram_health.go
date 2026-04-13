@@ -88,6 +88,9 @@ func (r *TelegramHealthReporter) Start(ctx context.Context) {
 
 // sendReport builds and sends the health check message
 func (r *TelegramHealthReporter) sendReport(ctx context.Context) {
+	// Snapshot period counters before building message
+	r.healthMon.SnapshotPeriod()
+
 	msg := r.buildMessage()
 	if msg == "" {
 		return
@@ -114,14 +117,15 @@ func (r *TelegramHealthReporter) buildMessage() string {
 	msg := fmt.Sprintf("%s %s\n", overallStatus, location)
 	msg += "Parser HealthCheck:\n"
 	msg += "<pre>\n"
-	msg += fmt.Sprintf("%-15s | %5s | %7s | %6s\n", "Exchange", "Pairs", "Upd/m", "Ping")
-	msg += "----------------+-------+-------+-------\n"
+	msg += fmt.Sprintf("%-15s | %5s | %7s | %6s | %6s\n", "Exchange", "Pairs", "Upd/m", "Last5m", "Ping")
+	msg += "----------------+-------+-------+--------+-------\n"
 
 	// Collect rows for all market-type combinations
 	type Row struct {
 		displayName string
 		pairs       int
 		updPerMin   int64
+		last5m      int64
 		pingMs      string
 	}
 
@@ -174,6 +178,7 @@ func (r *TelegramHealthReporter) buildMessage() string {
 			displayName: displayName,
 			pairs:       pairCount,
 			updPerMin:   updPerMin,
+			last5m:      metrics.Last5mMessages,
 			pingMs:      pingMs,
 		})
 	}
@@ -185,7 +190,7 @@ func (r *TelegramHealthReporter) buildMessage() string {
 
 	// Format rows
 	for _, row := range rows {
-		line := fmt.Sprintf("%-15s | %5d | %7d | %6s\n", row.displayName, row.pairs, row.updPerMin, row.pingMs)
+		line := fmt.Sprintf("%-15s | %5d | %7d | %6d | %6s\n", row.displayName, row.pairs, row.updPerMin, row.last5m, row.pingMs)
 		msg += line
 	}
 

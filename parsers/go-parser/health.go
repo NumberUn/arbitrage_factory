@@ -37,6 +37,8 @@ type ExchangeMetrics struct {
 	LatencySamples   []int64   // ring buffer of last N latencies
 	sampleIdx        int
 	TotalMessages    int64
+	PrevMessages     int64     // TotalMessages at last report snapshot
+	Last5mMessages   int64     // delta since last report (updates in last period)
 	ErrorCount       int64
 	LastError        string
 	StartTime        time.Time
@@ -230,4 +232,16 @@ func (hm *HealthMonitor) calcUptime(m *ExchangeMetrics) float64 {
 		return 0
 	}
 	return 99.9 // placeholder
+}
+
+// SnapshotPeriod calculates Last5mMessages for each metric (delta since last snapshot)
+// and updates PrevMessages. Must be called under Write lock — caller is responsible.
+func (hm *HealthMonitor) SnapshotPeriod() {
+	hm.mu.Lock()
+	defer hm.mu.Unlock()
+
+	for _, m := range hm.metrics {
+		m.Last5mMessages = m.TotalMessages - m.PrevMessages
+		m.PrevMessages = m.TotalMessages
+	}
 }
