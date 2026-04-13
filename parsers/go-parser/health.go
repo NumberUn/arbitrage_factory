@@ -26,13 +26,14 @@ type HealthMonitor struct {
 	redis            RedisConn
 	logger           *zap.Logger
 	maxLatencyUs     int64
-	metrics          map[int]*ExchangeMetrics // keyed by exchange_id
+	metrics          map[string]*ExchangeMetrics // keyed by "exchangeID:marketType"
 	mu               sync.RWMutex
 	reportInterval   time.Duration
 }
 
 type ExchangeMetrics struct {
 	ExchangeID       int
+	MarketType       string
 	LatencySamples   []int64   // ring buffer of last N latencies
 	sampleIdx        int
 	TotalMessages    int64
@@ -59,7 +60,7 @@ func NewHealthMonitor(redis RedisConn, logger *zap.Logger, maxLatencyUs int64) *
 		redis:          redis,
 		logger:         logger,
 		maxLatencyUs:   maxLatencyUs,
-		metrics:        make(map[int]*ExchangeMetrics),
+		metrics:        make(map[string]*ExchangeMetrics),
 		reportInterval: 30 * time.Second,
 	}
 }
@@ -81,19 +82,21 @@ func (hm *HealthMonitor) Start(ctx context.Context) {
 	}()
 }
 
-// RecordLatency records a processing latency sample for an exchange
-func (hm *HealthMonitor) RecordLatency(exchangeID int, latencyUs int64) {
+// RecordLatency records a network latency sample for an exchange and market type
+func (hm *HealthMonitor) RecordLatency(exchangeID int, marketType string, latencyUs int64) {
 	hm.mu.Lock()
 	defer hm.mu.Unlock()
 
-	m, ok := hm.metrics[exchangeID]
+	key := fmt.Sprintf("%d:%s", exchangeID, marketType)
+	m, ok := hm.metrics[key]
 	if !ok {
 		m = &ExchangeMetrics{
 			ExchangeID:     exchangeID,
+			MarketType:     marketType,
 			LatencySamples: make([]int64, latencySampleSize),
 			StartTime:      time.Now(),
 		}
-		hm.metrics[exchangeID] = m
+		hm.metrics[key] = m
 	}
 
 	// Ring buffer
@@ -106,12 +109,13 @@ func (hm *HealthMonitor) RecordLatency(exchangeID int, latencyUs int64) {
 	if latencyUs > hm.maxLatencyUs {
 		m.ConsecutiveAlerts++
 		if m.ConsecutiveAlerts >= alertThreshold {
-			hm.logger.Error("OPTIMIZATION NEEDED: sustained high internal latency",
+			hm.logger.Error("OPTIMIZATION NEEDED: sustained high network latency",
 				zap.Int("exchange_id", exchangeID),
+				zap.String("market_type", marketType),
 				zap.Int64("current_latency_us", latencyUs),
 				zap.Int64("threshold_us", hm.maxLatencyUs),
 				zap.Int("consecutive_alerts", m.ConsecutiveAlerts),
-				zap.String("action", "Consider: increase batch size, reduce pairs, or optimize CalcEffectiveTOB"),
+				zap.String("action", "Consider: check network conditions or exchange load"),
 			)
 			// Reset after alarm to avoid spam
 			m.ConsecutiveAlerts = 0
@@ -121,19 +125,21 @@ func (hm *HealthMonitor) RecordLatency(exchangeID int, latencyUs int64) {
 	}
 }
 
-// ReportError records an error for an exchange
-func (hm *HealthMonitor) ReportError(exchangeID int, errMsg string) {
+// ReportError records an error for an exchange and market type
+func (hm *HealthMonitor) ReportError(exchangeID int, marketType string, errMsg string) {
 	hm.mu.Lock()
 	defer hm.mu.Unlock()
 
-	m, ok := hm.metrics[exchangeID]
+	key := fmt.Sprintf("%d:%s", exchangeID, marketType)
+	m, ok := hm.metrics[key]
 	if !ok {
 		m = &ExchangeMetrics{
 			ExchangeID:     exchangeID,
+			MarketType:     marketType,
 			LatencySamples: make([]int64, latencySampleSize),
 			StartTime:      time.Now(),
 		}
-		hm.metrics[exchangeID] = m
+		hm.metrics[key] = m
 	}
 
 	m.ErrorCount++
@@ -145,24 +151,24 @@ func (hm *HealthMonitor) reportAll(ctx context.Context) {
 	hm.mu.RLock()
 	defer hm.mu.RUnlock()
 
-	for id, m := range hm.metrics {
+	for key, m := range hm.metrics {
 		status := hm.calcStatus(m)
 
 		avgLatency := hm.calcAvgLatency(m)
 		msgPerSec := hm.calcMsgRate(m)
 		uptime := hm.calcUptime(m)
 
-		// Publish to Redis for Telegram bot
-		key := fmt.Sprintf("health:%d", id)
+		// Publish to Redis for Telegram bot (key is already "exchangeID:marketType")
+		redisKey := fmt.Sprintf("health:%s", key)
 		value := fmt.Sprintf(`{"status":"%s","avg_latency_us":%d,"msg_per_sec":%.2f,"errors":%d,"uptime_pct":%.1f}`,
 			status, avgLatency, msgPerSec, m.ErrorCount, uptime)
 
-		if err := hm.redis.Set(ctx, key, value, 60*time.Second); err != nil {
-			hm.logger.Error("failed to publish health", zap.Int("exchange_id", id), zap.Error(err))
+		if err := hm.redis.Set(ctx, redisKey, value, 60*time.Second); err != nil {
+			hm.logger.Error("failed to publish health", zap.String("key", key), zap.Error(err))
 		}
 
 		hm.logger.Debug("health report",
-			zap.Int("exchange_id", id),
+			zap.String("exchange_market", key),
 			zap.String("status", status),
 			zap.Int64("avg_latency_us", avgLatency),
 			zap.Float64("msg_per_sec", msgPerSec),
@@ -170,7 +176,7 @@ func (hm *HealthMonitor) reportAll(ctx context.Context) {
 		)
 
 		_ = m // suppress unused
-		_ = key
+		_ = redisKey
 	}
 }
 

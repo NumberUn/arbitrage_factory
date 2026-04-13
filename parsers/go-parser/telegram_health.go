@@ -7,6 +7,9 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -109,86 +112,98 @@ func (r *TelegramHealthReporter) buildMessage() string {
 		location = "Unknown"
 	}
 	msg := fmt.Sprintf("%s %s\n", overallStatus, location)
-	msg += "OB data gathering HealthCheck:\n"
-	msg += "```\n"
-	msg += fmt.Sprintf("%-11s | %5s | %7s | %8s\n", "Exchange", "Mrkts", "Updates", "Av.Ping")
-	msg += "-----------+-------+---------+--------\n"
+	msg += "Parser HealthCheck:\n"
+	msg += "<pre>\n"
+	msg += fmt.Sprintf("%-15s | %5s | %7s | %6s\n", "Exchange", "Pairs", "Upd/m", "Ping")
+	msg += "----------------+-------+-------+-------\n"
 
-	// Collect metrics for each exchange in the config
-	// Sort by exchange ID to ensure consistent order
-	exchangeIDs := make([]int, 0, len(r.exchangeMap))
-	for id := range r.exchangeMap {
-		exchangeIDs = append(exchangeIDs, id)
-	}
-	// Simple sort for consistent ordering
-	for i := 0; i < len(exchangeIDs); i++ {
-		for j := i + 1; j < len(exchangeIDs); j++ {
-			if exchangeIDs[j] < exchangeIDs[i] {
-				exchangeIDs[i], exchangeIDs[j] = exchangeIDs[j], exchangeIDs[i]
-			}
-		}
+	// Collect rows for all market-type combinations
+	type Row struct {
+		displayName string
+		pairs       int
+		updPerMin   int64
+		pingMs      string
 	}
 
-	for _, exchangeID := range exchangeIDs {
-		exchCfg := r.exchangeMap[exchangeID]
-		metrics, ok := r.healthMon.metrics[exchangeID]
+	var rows []Row
 
-		// Count markets: sum all pairs across all market types
-		marketCount := 0
-		for _, marketCfg := range exchCfg.Markets {
-			marketCount += len(marketCfg.Pairs)
-		}
-		// Fall back to legacy Pairs if no Markets
-		if marketCount == 0 && len(exchCfg.Pairs) > 0 {
-			marketCount = len(exchCfg.Pairs)
+	// Iterate over healthMon.metrics (keyed by "exchangeID:marketType")
+	for key, metrics := range r.healthMon.metrics {
+		// Parse composite key
+		parts := strings.SplitN(key, ":", 2)
+		if len(parts) != 2 {
+			continue
 		}
 
-		// Determine if exchange is active (recent data within 60s)
-		activeMarkets := 0
-		if ok && time.Since(metrics.LastMessageTime) <= 60*time.Second {
-			activeMarkets = marketCount
+		exchangeID, err := strconv.Atoi(parts[0])
+		if err != nil {
+			continue
+		}
+		marketType := parts[1]
+
+		// Look up exchange name from exchangeMap
+		exchCfg, ok := r.exchangeMap[exchangeID]
+		if !ok {
+			continue
 		}
 
-		// Calculate average latency in ms
-		latencyMs := ""
-		if ok {
-			avgLatency := r.healthMon.calcAvgLatency(metrics)
-			if avgLatency > 0 {
-				latencyMs = fmt.Sprintf("%dms", avgLatency/1000) // convert us to ms
-			} else {
-				latencyMs = "N/A"
-			}
-		} else {
-			latencyMs = "N/A"
+		// Display name: "Binance SPOT"
+		displayName := fmt.Sprintf("%s %s", exchCfg.Name, marketType)
+
+		// Count pairs for this market type
+		pairCount := 0
+		if marketCfg, ok := exchCfg.Markets[marketType]; ok {
+			pairCount = len(marketCfg.Pairs)
 		}
 
-		// Get total updates count
-		var updates int64
-		if ok {
-			updates = metrics.TotalMessages
+		// Updates per minute
+		uptimeMinutes := time.Since(metrics.StartTime).Minutes()
+		if uptimeMinutes < 1 {
+			uptimeMinutes = 1
+		}
+		updPerMin := int64(float64(metrics.TotalMessages) / uptimeMinutes)
+
+		// Ping: average latency in ms
+		pingMs := "-"
+		avgLatency := r.healthMon.calcAvgLatency(metrics)
+		if avgLatency > 0 {
+			pingMs = fmt.Sprintf("%dms", avgLatency/1000) // convert us to ms
 		}
 
-		// Format row
-		row := fmt.Sprintf("%-11s | %5d | %7d | %8s\n", exchCfg.Name, activeMarkets, updates, latencyMs)
-		msg += row
+		rows = append(rows, Row{
+			displayName: displayName,
+			pairs:       pairCount,
+			updPerMin:   updPerMin,
+			pingMs:      pingMs,
+		})
 	}
 
-	msg += "```"
+	// Sort rows alphabetically by display name for consistent ordering
+	sort.Slice(rows, func(i, j int) bool {
+		return rows[i].displayName < rows[j].displayName
+	})
+
+	// Format rows
+	for _, row := range rows {
+		line := fmt.Sprintf("%-15s | %5d | %7d | %6s\n", row.displayName, row.pairs, row.updPerMin, row.pingMs)
+		msg += line
+	}
+
+	msg += "</pre>"
 	return msg
 }
 
-// calcOverallStatus determines the emoji based on all exchanges
+// calcOverallStatus determines the emoji based on all exchanges and market types
 func (r *TelegramHealthReporter) calcOverallStatus() string {
-	if len(r.exchangeMap) == 0 {
+	if len(r.healthMon.metrics) == 0 {
 		return "🟡"
 	}
 
 	allDead := true
 	anyDead := false
 
-	for _, exchangeID := range r.getExchangeIDs() {
-		metrics, ok := r.healthMon.metrics[exchangeID]
-		if !ok || time.Since(metrics.LastMessageTime) > 60*time.Second {
+	for _, metrics := range r.healthMon.metrics {
+		if time.Since(metrics.LastMessageTime) > 60*time.Second {
 			anyDead = true
 		} else {
 			allDead = false
@@ -204,23 +219,6 @@ func (r *TelegramHealthReporter) calcOverallStatus() string {
 	return "🟢" // All healthy
 }
 
-// getExchangeIDs returns sorted list of exchange IDs
-func (r *TelegramHealthReporter) getExchangeIDs() []int {
-	ids := make([]int, 0, len(r.exchangeMap))
-	for id := range r.exchangeMap {
-		ids = append(ids, id)
-	}
-	// Sort for consistency
-	for i := 0; i < len(ids); i++ {
-		for j := i + 1; j < len(ids); j++ {
-			if ids[j] < ids[i] {
-				ids[i], ids[j] = ids[j], ids[i]
-			}
-		}
-	}
-	return ids
-}
-
 // sendTelegram sends the message via Telegram Bot API
 func (r *TelegramHealthReporter) sendTelegram(ctx context.Context, message string) error {
 	url := fmt.Sprintf("https://api.telegram.org/bot%s/sendMessage", r.botToken)
@@ -228,7 +226,7 @@ func (r *TelegramHealthReporter) sendTelegram(ctx context.Context, message strin
 	payload := map[string]interface{}{
 		"chat_id":    r.chatID,
 		"text":       message,
-		"parse_mode": "Markdown",
+		"parse_mode": "HTML",
 	}
 
 	body, err := json.Marshal(payload)

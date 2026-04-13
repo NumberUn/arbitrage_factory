@@ -317,7 +317,7 @@ func runExchangeParser(
 		err := connectAndParse(ctx, exchCfg, exchangeID, parser, config, writer, health, log)
 		if err != nil {
 			log.Error("parser disconnected", zap.Error(err))
-			health.ReportError(exchangeID, err.Error())
+			health.ReportError(exchangeID, "", err.Error())
 		}
 
 		// Exponential backoff on reconnect
@@ -643,7 +643,7 @@ func parseWebSocket(
 
 		// Record in writer and health monitor
 		writer.Add(tob)
-		health.RecordLatency(exchangeID, tob.InternalLatencyUs)
+		health.RecordLatency(exchangeID, tob.MarketType, tob.LatencyUs)
 	}
 }
 
