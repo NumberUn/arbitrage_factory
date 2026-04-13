@@ -294,7 +294,7 @@ func runExchangeParser(
 	case "mexc_futures":
 		parser = &MEXCFuturesParser{}
 	case "dydx":
-		parser = &DYDXParser{}
+		parser = NewDYDXParser()
 	case "bitmex":
 		parser = NewBitMEXParser()
 	default:

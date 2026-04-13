@@ -545,6 +545,12 @@ USDT/USDC rate and add a warning to the report when this happens.
 - MarketType: PERP only (no spot)
 - QuoteAsset: USD (USDC-settled, but labeled USD)
 - **exclude_top_n: 0** — we WANT top pairs (BTC, ETH) for dYdX since user has proven arbitrage experience there
+- **STATEFUL parser** — dYdX sends DELTAS (not full snapshots). Parser maintains local book per symbol.
+  - `"subscribed"` = full snapshot → clear and rebuild book
+  - `"channel_data"` / `"channel_batch_data"` = incremental deltas → upsert by price, size="0" = delete
+  - batch: apply ALL deltas sequentially, not just last
+- `DYDXParser` struct holds `sync.Mutex`-protected `books map[string]*dydxBook` (price→size maps)
+- Use `NewDYDXParser()` constructor (NOT `&DYDXParser{}` — maps need init)
 - Parser: `exchange_dydx.go`, pair routing via `"id"` field in messages
 - Source: https://dydx.trade/indexer/api
 
@@ -833,6 +839,10 @@ Claude Code has SSH access to production servers but NO access to exchange
 docs — when it writes code, it guesses API formats and often gets them wrong.
 
 ### Rules
+
+**Language rule:** ALL prompts for subagents (Sonnet agents, Claude Code) MUST be
+written in English, regardless of the language the user communicates in. This avoids
+meaning loss during language conversion. User-facing responses follow the user's language.
 
 **Cowork/Opus responsibilities:**
 - Research exchange API docs (WebSocket formats, REST endpoints, rate limits)

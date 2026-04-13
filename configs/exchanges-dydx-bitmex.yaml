@@ -1,0 +1,43 @@
+min_depth_usd: 50
+max_internal_latency_us: 50000
+batch_size: 100
+flush_interval_ms: 1000
+
+exchanges:
+  # --- dYdX v4 Perpetuals ---
+  - slug: dydx
+    name: dYdX
+    type: DEX
+    parser: dydx
+    rate_limit_ms: 100
+    rest_url: "https://indexer.dydx.trade"
+    markets:
+      perp:
+        pair_selection:
+          mode: static
+        pairs:
+          - BTC/USD
+          - ETH/USD
+        ws_endpoint: "wss://indexer.dydx.trade/v4/ws"
+    symbol_map:
+      BTC-USD: BTC/USD
+      ETH-USD: ETH/USD
+
+  # --- BitMEX Perpetuals ---
+  - slug: bitmex
+    name: BitMEX
+    type: CEX
+    parser: bitmex
+    rate_limit_ms: 100
+    rest_url: "https://www.bitmex.com"
+    markets:
+      perp:
+        pair_selection:
+          mode: static
+        pairs:
+          - BTC/USD
+          - ETH/USD
+        ws_endpoint: "wss://ws.bitmex.com/realtime"
+    symbol_map:
+      XBTUSD: BTC/USD
+      ETHUSD: ETH/USD
