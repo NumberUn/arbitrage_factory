@@ -435,7 +435,7 @@ USDT/USDC rate and add a warning to the report when this happens.
 **Interval estimation detail** (implemented in `latency.go`):
 - Known push interval P (e.g. 100ms for Binance Spot)
 - Measure rolling window of 20 inter-arrival intervals
-- `latency_estimate = min(intervals) − P`  (lower bound, one-way)
+- `latency_estimate = median(intervals) − P`  (robust to jitter; min-based was broken — returned 0 when jitter made some intervals < P)
 - `jitter = stddev(intervals)` — high jitter = unstable connection
 - In logs: `~est=Xms` prefix indicates estimated (not real) latency
 - In DB: `latency_estimated=true` flag

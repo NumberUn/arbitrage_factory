@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"sort"
 	"sync"
 	"time"
 )
@@ -84,20 +85,31 @@ func (t *IntervalLatencyTracker) Record(now time.Time) int64 {
 		return -1
 	}
 
-	// Estimate latency: how much slower than the push interval are we?
-	// A perfect connection at 0µs latency would give exactly pushIntervalUs.
-	// Extra time = network latency + jitter. We take the minimum as the
-	// best-case one-way latency estimate.
-	minInterval := t.intervals[0]
-	for i := 1; i < filled; i++ {
-		if t.intervals[i] > 0 && t.intervals[i] < minInterval {
-			minInterval = t.intervals[i]
+	// Estimate latency using MEDIAN of inter-arrival intervals.
+	//
+	// Why median, not min?
+	// min(intervals) fails when jitter makes some intervals < pushInterval:
+	//   min=99800µs, push=100000µs → latency = -200µs → clamped to 0.
+	// This caused Binance Spot to always show latency_us=0 from low-latency servers.
+	//
+	// Median is robust to jitter in both directions:
+	//   intervals ≈ [99800, 100200, 100500, 99900, 100800, ...]
+	//   median ≈ 100300µs → latency ≈ 300µs ✓
+	//
+	// latency ≈ median(intervals) - push_interval
+	sorted := make([]int64, 0, filled)
+	for i := 0; i < filled; i++ {
+		if t.intervals[i] > 0 {
+			sorted = append(sorted, t.intervals[i])
 		}
 	}
+	if len(sorted) == 0 {
+		return -1
+	}
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
+	median := sorted[len(sorted)/2]
 
-	// latency ≈ min_observed_interval - push_interval
-	// This is a lower bound: the actual latency is at least this much.
-	latency := minInterval - t.pushIntervalUs
+	latency := median - t.pushIntervalUs
 	if latency < 0 {
 		latency = 0 // can't have negative latency
 	}
