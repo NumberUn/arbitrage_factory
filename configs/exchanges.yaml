@@ -116,7 +116,7 @@ exchanges:
           max_pairs: 20
           exclude_top_n: 0
           quote_filter: "USD"
-          min_volume_usd: 100000
+          min_volume_usd: 10000
         pairs:
           - BTC/USD
           - ETH/USD
