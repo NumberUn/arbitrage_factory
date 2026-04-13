@@ -419,6 +419,8 @@ func runExchangeParser(
 		parser = NewDYDXParser()
 	case "bitmex":
 		parser = NewBitMEXParser()
+	case "hyperliquid":
+		parser = &HyperliquidPerpParser{}
 	default:
 		log.Error("unknown parser type", zap.String("parser", exchCfg.Parser))
 		return
@@ -439,7 +441,6 @@ func runExchangeParser(
 		err := connectAndParse(ctx, exchCfg, exchangeID, parser, config, writer, health, log)
 		if err != nil {
 			log.Error("parser disconnected", zap.Error(err))
-			health.ReportError(exchangeID, "", err.Error())
 		}
 
 		// Exponential backoff on reconnect
@@ -580,7 +581,14 @@ func connectAndParseMarket(
 			// dYdX is perp-only, main parser is already correct
 		case "bitmex":
 			// BitMEX is perp-only, main parser is already correct
+		case "hyperliquid":
+			// Hyperliquid perp uses default parser, spot swapped below
 		}
+	}
+
+	// For Hyperliquid spot market, swap to spot-specific parser
+	if marketType == "spot" && parserName == "hyperliquid" {
+		marketParser = NewHyperliquidSpotParser(nil)
 	}
 
 	wsURL := marketCfg.WSEndpoint

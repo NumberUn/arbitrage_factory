@@ -149,3 +149,41 @@ exchanges:
     symbol_map:
       XBTUSD: BTC/USD
       ETHUSD: ETH/USD
+
+  # --- Hyperliquid Spot & Perp ---
+  # Hyperliquid is a DEX with CEX-like WS API. l2Book full snapshots ~0.5s.
+  # Perp: coin = base asset ("BTC"), Spot: coin = "@{index}" from spotMeta
+  # USDH is the native stablecoin, but pairs are quoted in USDC
+  # 1000 WS subscription limit per IP
+  - slug: hyperliquid
+    name: Hyperliquid
+    type: DEX
+    parser: hyperliquid
+    rate_limit_ms: 100
+    rest_url: "https://api.hyperliquid.xyz"
+    markets:
+      perp:
+        pair_selection:
+          mode: dynamic
+          max_pairs: 30
+          exclude_top_n: 0
+          quote_filter: "USDC"
+          min_volume_usd: 100000
+        pairs:
+          - BTC/USDC
+          - ETH/USDC
+        ws_endpoint: "wss://api.hyperliquid.xyz/ws"
+      spot:
+        pair_selection:
+          mode: dynamic
+          max_pairs: 20
+          exclude_top_n: 0
+          quote_filter: "USDC"
+          min_volume_usd: 10000
+        pairs:
+          - HYPE/USDC
+          - PURR/USDC
+        ws_endpoint: "wss://api.hyperliquid.xyz/ws"
+    symbol_map:
+      BTC: BTC/USDC
+      ETH: ETH/USDC
