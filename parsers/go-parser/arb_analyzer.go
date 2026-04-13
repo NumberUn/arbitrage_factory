@@ -146,7 +146,7 @@ func (a *ArbAnalyzer) RunHourlyReport(ctx context.Context) (*HourlyReport, error
 func (a *ArbAnalyzer) queryDataQuality(ctx context.Context, start, end time.Time) ([]DataQualityRow, error) {
 	query := `
 		SELECT
-			e.name,
+			e.name || ' ' || os.market_type as exchange_market,
 			os.market_type,
 			COUNT(*) as snapshots,
 			COUNT(DISTINCT os.pair) as pairs,
@@ -219,27 +219,31 @@ func (a *ArbAnalyzer) countStalePairs(ctx context.Context, exchName, marketType 
 		return 0, err
 	}
 
-	// Total distinct pairs in the period
+	// Compute timestamps in Go (pgx doesn't support $1 - INTERVAL arithmetic)
+	windowStart := periodEnd.Add(-60 * time.Second)
+	recentStart := periodEnd.Add(-1 * time.Second)
+
+	// Total distinct pairs in last 60 seconds of the period
 	var totalPairs int
 	err = a.pool.QueryRow(ctx,
 		`SELECT COUNT(DISTINCT pair)
 		 FROM orderbook_snapshots
 		 WHERE exchange_id = $1 AND market_type = $2
-		   AND ts_local >= ($3 - INTERVAL '60 seconds') AND ts_local < $3`,
-		exchID, marketType, periodEnd,
+		   AND ts_local >= $3 AND ts_local < $4`,
+		exchID, marketType, windowStart, periodEnd,
 	).Scan(&totalPairs)
 	if err != nil {
 		return 0, err
 	}
 
-	// Pairs with recent update
+	// Pairs with update in the last 1 second of the period
 	var recentPairs int
 	err = a.pool.QueryRow(ctx,
 		`SELECT COUNT(DISTINCT pair)
 		 FROM orderbook_snapshots
 		 WHERE exchange_id = $1 AND market_type = $2
-		   AND ts_local >= ($3 - INTERVAL '1 second') AND ts_local < $3`,
-		exchID, marketType, periodEnd,
+		   AND ts_local >= $3 AND ts_local < $4`,
+		exchID, marketType, recentStart, periodEnd,
 	).Scan(&recentPairs)
 	if err != nil {
 		return 0, err
@@ -454,6 +458,8 @@ func (a *ArbAnalyzer) analyzeSpreadPair(
 			JOIN snaps_b b ON a.bucket = b.bucket
 			WHERE a.bid_price > 0 AND a.ask_price > 0
 			  AND b.bid_price > 0 AND b.ask_price > 0
+			  -- Price sanity: reject if prices differ by >2x (different denomination/token)
+			  AND a.bid_price / NULLIF(b.bid_price, 0) BETWEEN 0.5 AND 2.0
 		)
 		SELECT
 			COALESCE(AVG(spread_ab), 0),
@@ -497,6 +503,18 @@ func (a *ArbAnalyzer) analyzeSpreadPair(
 
 	netAB := spreadABMean - feeA - feeB
 	netBA := spreadBAMean - feeA - feeB
+
+	// Sanity cap: spreads > 500 bps (5%) are almost certainly data errors
+	// (different denomination, stale price, or broken parser)
+	if spreadABMean > 500 || spreadBAMean > 500 || spreadABMean < -500 || spreadBAMean < -500 {
+		a.logger.Debug("rejecting anomalous spread",
+			zap.String("pair_a", pairA),
+			zap.String("pair_b", pairB),
+			zap.Float64("spread_ab", spreadABMean),
+			zap.Float64("spread_ba", spreadBAMean),
+		)
+		return nil, nil
+	}
 
 	// Filter: include if net > 0 in at least one direction OR max > 5 in at least one direction
 	if netAB <= 0 && netBA <= 0 && spreadABMax <= 5 && spreadBAMax <= 5 {
