@@ -61,7 +61,7 @@ exchanges:
       SOLUSDT: SOL/USDT
       XRPUSDT: XRP/USDT
 
-  # --- MEXC Spot ---
+  # --- MEXC Spot & Futures ---
   # MEXC has a 30 subscription limit per WS connection
   - slug: mexc
     name: MEXC
@@ -82,7 +82,18 @@ exchanges:
           - ETH/USDT
           - SOL/USDT
           - XRP/USDT
-        ws_endpoint: "wss://wbs.mexc.com/ws"
+        ws_endpoint: "wss://wbs-api.mexc.com/ws"
+      perp:
+        pair_selection:
+          mode: dynamic
+          max_pairs: 20
+          exclude_top_n: 10
+          quote_filter: "USDT"
+          min_volume_usd: 100000
+        pairs:
+          - BTC/USDT
+          - ETH/USDT
+        ws_endpoint: "wss://contract.mexc.com/edge"
     symbol_map:
       BTCUSDT: BTC/USDT
       ETHUSDT: ETH/USDT

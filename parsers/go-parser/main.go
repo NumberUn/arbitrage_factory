@@ -265,6 +265,8 @@ func runExchangeParser(
 		parser = &BinanceFuturesParser{}
 	case "mexc":
 		parser = &MEXCParser{}
+	case "mexc_futures":
+		parser = &MEXCFuturesParser{}
 	default:
 		log.Error("unknown parser type", zap.String("parser", exchCfg.Parser))
 		return
@@ -410,6 +412,8 @@ func connectAndParseMarket(
 		switch parserName {
 		case "binance":
 			marketParser = &BinanceFuturesParser{}
+		case "mexc":
+			marketParser = &MEXCFuturesParser{}
 		}
 	}
 

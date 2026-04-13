@@ -425,7 +425,8 @@ USDT/USDC rate and add a warning to the report when this happens.
 |----------|--------|-------------------|----------|
 | Binance Spot | `@depth20@100ms` | ❌ No (only `lastUpdateId`, `bids`, `asks`) | Interval estimation: track inter-arrival vs 100ms push interval. Min observed interval − 100ms = lower-bound latency. |
 | Binance Futures | `@depth20@100ms` | ✅ Yes (`T` = transaction time ms, `E` = event time ms) | Real: `ts_local − T` |
-| MEXC Spot | `limit.depth@20` | ✅ Yes (`sendtime` ms) | Real: `ts_local − sendtime` |
+| MEXC Spot | `aggre.depth@100ms` | ✅ Yes (`sendtime` ms) | Real: `ts_local − sendtime` |
+| MEXC Futures | `push.depth` | ✅ Yes (`ts` ms) | Real: `ts_local − ts` |
 
 **Interval estimation detail** (implemented in `latency.go`):
 - Known push interval P (e.g. 100ms for Binance Spot)
@@ -465,30 +466,61 @@ USDT/USDC rate and add a warning to the report when this happens.
 
 ### MEXC Spot WebSocket
 
-- Endpoint: `wss://wbs.mexc.com/ws`
-- **Subscribe format (V3):** `{"method":"SUBSCRIPTION","params":["spot@public.limit.depth.v3.api@BTCUSDT@20"]}`
+- Endpoint: `wss://wbs-api.mexc.com/ws` (UPDATED: wbs.mexc.com deprecated Aug 2025)
+- **Subscribe format (V3):** `{"method":"SUBSCRIPTION","params":["spot@public.aggre.depth.v3.api.pb@100ms@BTCUSDT"]}`
   - ⚠️ NOT `{"op":"sub","ch":"..."}` — that's the OLD format
-  - ⚠️ limit.depth uses `.api` suffix, NOT `.api.pb` (that's aggre.depth)
+  - aggre.depth uses `.api.pb` suffix (NOT `.api` — that's limit.depth)
+- **⚠️ Data encoding: PROTOBUF (binary), NOT JSON** — the `.pb` suffix means Protocol Buffers
+  - MEXC officially publishes proto schemas at https://github.com/mexcdevelop/websocket-proto
+  - Our parser uses manual varint decoding (no protoc/codegen needed)
+  - Wire format: PushDataV3ApiWrapper → channel(1), body(2), symbol(3), sendTime(6)
+  - Body = PublicAggreDepthsV3Api → repeated asks(1), repeated bids(2), eventtype(3), fromVersion(4), toVersion(5)
+  - Each ask/bid = PriceQuantity → price(1:string), quantity(2:string)
+  - Parser falls back to JSON for non-depth messages (subscription acks, pong responses)
   - Multiple channels in one message: `"params":["ch1","ch2",...]`
-- **Use `limit.depth` (full snapshot), NOT `aggre.depth` (incremental deltas)**
-  - `aggre.depth` requires local orderbook caching + REST sync = complex, error-prone
-  - `limit.depth` pushes complete top-N levels each update = exactly what we need
-- Levels: 5, 10, or 20
+  - Channel order: speed@SYMBOL (NOT SYMBOL@levels)
+- **Uses `aggre.depth` (incremental deltas) with 100ms push frequency**
+  - Note: aggre.depth sends incremental updates, not full snapshots
+  - For complete orderbook: need REST snapshot init + incremental apply (future TODO)
+  - Current parser treats each update as standalone — adequate for TOB monitoring
+- Speed options: 100ms or 10ms (we use 100ms)
 - **Keepalive:** Must send `{"method":"PING"}` every 15 seconds. Server responds `{"msg":"PONG"}`.
   Without this, MEXC closes connection after 30 seconds (code 1005).
   Standard WebSocket ping frames are NOT sufficient — must use application-level JSON ping.
 - Response format:
   ```json
-  {"channel":"spot@public.limit.depth.v3.api@BTCUSDT@20",
-   "data":{"asksList":[{"price":"93180.18","quantity":"0.219"},...],
-           "bidsList":[...],"eventtype":"...","version":"..."},
+  {"channel":"spot@public.aggre.depth.v3.api.pb@100ms@BTCUSDT",
+   "publicincreasedepths":{"asksList":[{"price":"93180.18","quantity":"0.219"},...],
+                           "bidsList":[...],"eventtype":"...","fromVersion":"...","toVersion":"..."},
    "symbol":"BTCUSDT","sendtime":1736411838730}
   ```
-- Note: response key may be `"data"` or `"publiclimitdepths"` — parser tries both
+- Note: response key is `"publicincreasedepths"` for aggre.depth (NOT `"data"` or `"publiclimitdepths"`)
+- Note: parser also checks `"data"` as fallback key for compatibility
 - Note: timestamp key is `sendtime` (lowercase t), NOT `sendTime`
 - REST tickers: `GET https://api.mexc.com/api/v3/ticker/24hr` → same format as Binance
 - Rate limits: 30 subscriptions per connection
 - Source: https://www.mexc.com/api-docs/spot-v3/websocket-market-streams
+
+### MEXC Futures WebSocket
+
+- Endpoint: `wss://contract.mexc.com/edge`
+- Symbol format: `BTC_USDT` (underscore separator, uppercase)
+- **Subscribe format:** Per-symbol subscription, NOT batch:
+  `{"method":"sub.depth","param":{"symbol":"BTC_USDT"}}`
+  - Each pair requires a separate subscription message
+- Response format:
+  ```json
+  {"channel":"push.depth",
+   "data":{"asks":[[6859.5, 3251, 1]], "bids":[[6859.0, 1000, 5]], "version":96801927},
+   "symbol":"BTC_USDT","ts":1587442022003}
+  ```
+- Order level format: `[price, order_count, quantity]` — we use index 0 (price) and index 2 (qty)
+- **Keepalive:** Send `{"method":"ping"}` every 15 seconds. Server responds `{"pong":"..."}`
+- Depth update frequency: ~200ms incremental updates
+- **Trading API status:** Futures trading via API was disabled July 2022, reopened March 31, 2026
+  - REST endpoint for tickers: `GET https://contract.mexc.com/api/v1/contract/ticker`
+  - Fees: maker 0.00%, taker 0.01% (among lowest in industry)
+- MarketType: PERP (perpetual futures)
 
 ---
 
@@ -691,10 +723,19 @@ docs — when it writes code, it guesses API formats and often gets them wrong.
 
 **Cowork/Opus responsibilities:**
 - Research exchange API docs (WebSocket formats, REST endpoints, rate limits)
-- Write ALL Go parser code, config changes, and new files
-- Review errors returned by Claude Code and write fixes
-- Design architecture, update SKILL.md, create deployment prompts
-- Can delegate code tasks to Sonnet subagents via Agent tool
+- Architect solutions, design interfaces, write specs
+- Review errors returned by Claude Code and design fixes
+- Update SKILL.md, create deployment prompts
+- **DELEGATE all code writing to Sonnet subagents via Agent tool**
+  - Opus writes the prompt with full spec (API format, struct names, function signatures)
+  - Sonnet writes the actual code in the repo
+  - Opus reviews the result
+- **PARALLELIZE when possible**: if tasks are independent (e.g. spot parser +
+  futures parser + config update), launch multiple Sonnet agents simultaneously
+- **API documentation**: when exchange docs are unreachable via WebFetch (blocked
+  domains), use WebSearch to find cached/mirrored content, GitHub issues, or
+  third-party SDK source code that documents the actual API format. Always verify
+  formats against multiple sources before writing specs.
 
 **Claude Code responsibilities (deploy-only):**
 - SSH to Tokyo/Frankfurt servers

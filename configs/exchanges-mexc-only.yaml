@@ -20,7 +20,14 @@ exchanges:
         pairs:
           - BTC/USDT
           - ETH/USDT
-        ws_endpoint: "wss://wbs.mexc.com/ws"
+        ws_endpoint: "wss://wbs-api.mexc.com/ws"
+      perp:
+        pair_selection:
+          mode: static
+        pairs:
+          - BTC/USDT
+          - ETH/USDT
+        ws_endpoint: "wss://contract.mexc.com/edge"
     symbol_map:
       BTCUSDT: BTC/USDT
       ETHUSDT: ETH/USDT
