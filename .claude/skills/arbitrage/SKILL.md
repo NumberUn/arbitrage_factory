@@ -429,7 +429,7 @@ USDT/USDC rate and add a warning to the report when this happens.
 | Binance Futures | `@depth20@100ms` | ✅ Yes (`T` = transaction time ms, `E` = event time ms) | Real: `ts_local − T` |
 | MEXC Spot | `aggre.depth@100ms` | ✅ Yes (`sendtime` ms) | Real: `ts_local − sendtime` |
 | MEXC Futures | `push.depth` | ✅ Yes (`ts` ms) | Real: `ts_local − ts` |
-| dYdX v4 | `v4_orderbook` | ❌ No | No timestamps in WS messages. Use interval estimation or leave unset. |
+| dYdX v4 | `v4_orderbook` | ❌ No | DEX on Cosmos — no timestamps, only `message_id`. No estimation: `latency_us=0`. Rely on `ts_local` for cross-exchange comparison. |
 | BitMEX | `orderBookL2_25` | ✅ Yes (`timestamp` ISO 8601) | Real: `ts_local − timestamp` |
 
 **Interval estimation detail** (implemented in `latency.go`):
@@ -438,7 +438,16 @@ USDT/USDC rate and add a warning to the report when this happens.
 - `latency_estimate = min(intervals) − P`  (lower bound, one-way)
 - `jitter = stddev(intervals)` — high jitter = unstable connection
 - In logs: `~est=Xms` prefix indicates estimated (not real) latency
-- In DB: `latency_estimated=true` flag (add to schema when needed)
+- In DB: `latency_estimated=true` flag
+
+**Microsecond precision** (all latency tracking uses µs internally):
+- `latency_us BIGINT` — primary latency field, microsecond precision
+- `latency_ms INT` — backward-compat field, `= latency_us / 1000`
+- Both are written to DB on every snapshot
+- For Binance Spot from Tokyo: ~200-800µs (shows as 0ms in latency_ms, but
+  visible in latency_us)
+- `IntervalLatencyTracker` stores intervals in µs, returns estimates in µs
+- Exchanges without any timestamp (dYdX): `latency_us=0`, rely on `ts_local`
 - Needs ~10 messages (~1 second) before first estimate is available
 
 ---

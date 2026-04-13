@@ -76,7 +76,8 @@ type EffectiveTOB struct {
 	AskDepthUSD float64
 	AskLevels   int
 
-	LatencyMs         int   // network latency: TsLocal - TsExchange (or interval estimate)
+	LatencyMs         int   // network latency in milliseconds (ms precision, backward compat)
+	LatencyUs         int64 // network latency in microseconds (µs precision)
 	LatencyEstimated  bool  // true if LatencyMs is interval-estimated, not real
 	InternalLatencyUs int64 // processing time in microseconds
 	LatencyAlert      bool  // true if InternalLatencyUs > threshold

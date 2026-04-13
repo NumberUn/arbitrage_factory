@@ -109,18 +109,24 @@ func (dw *DryRunWriter) Add(tob *EffectiveTOB) {
 		exchange = fmt.Sprintf("id=%d", tob.ExchangeID)
 	}
 
-	// Latency in seconds (e.g. 0.038 = 38ms, 0.000021 = 21µs)
-	var latSec float64
+	// Latency display: show µs when latency is small (< 1ms), else show ms
+	var latencyStr string
 	var latType string
 	switch {
+	case tob.LatencyUs > 0 && tob.LatencyUs < 1000 && tob.LatencyEstimated:
+		latencyStr = fmt.Sprintf("%.0fµs", float64(tob.LatencyUs))
+		latType = "~est"
+	case tob.LatencyUs > 0 && tob.LatencyUs < 1000:
+		latencyStr = fmt.Sprintf("%.0fµs", float64(tob.LatencyUs))
+		latType = "net"
 	case tob.LatencyMs != 0 && tob.LatencyEstimated:
-		latSec = float64(tob.LatencyMs) / 1000.0
+		latencyStr = fmt.Sprintf("%.1fms", float64(tob.LatencyMs))
 		latType = "~est"
 	case tob.LatencyMs != 0:
-		latSec = float64(tob.LatencyMs) / 1000.0
+		latencyStr = fmt.Sprintf("%.1fms", float64(tob.LatencyMs))
 		latType = "net"
 	default:
-		latSec = float64(tob.InternalLatencyUs) / 1_000_000.0
+		latencyStr = fmt.Sprintf("%.0fµs", float64(tob.InternalLatencyUs))
 		latType = "int"
 	}
 
@@ -131,7 +137,7 @@ func (dw *DryRunWriter) Add(tob *EffectiveTOB) {
 		zap.Float64("bid", tob.BidPrice),
 		zap.Float64("ask", tob.AskPrice),
 		zap.Float64("spread_bps", (tob.AskPrice-tob.BidPrice)/tob.BidPrice*10000),
-		zap.Float64("lat_sec", latSec),
+		zap.String("latency", latencyStr),
 		zap.String("lat_type", latType),
 		zap.Int64("n", dw.count),
 	)

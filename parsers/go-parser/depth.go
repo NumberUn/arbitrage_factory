@@ -48,20 +48,21 @@ func CalcEffectiveTOB(
 	// --- Latency calculations ---
 	if !raw.TsExchange.IsZero() {
 		// Exchange provided a timestamp → calculate real network latency
-		tob.LatencyMs = int(tob.TsLocal.Sub(raw.TsExchange).Milliseconds())
-		if tob.LatencyMs < 0 {
-			tob.LatencyMs = 0 // clamp clock-skew artifacts
+		tob.LatencyUs = tob.TsLocal.Sub(raw.TsExchange).Microseconds()
+		if tob.LatencyUs < 0 {
+			tob.LatencyUs = 0 // clamp clock-skew artifacts
 		}
+		tob.LatencyMs = int(tob.LatencyUs / 1000) // backward compat
 	} else if raw.PushIntervalMs > 0 {
-		// No exchange timestamp (e.g. Binance Spot @depth20) →
-		// estimate latency from inter-arrival timing against known push interval.
+		// No exchange timestamp → estimate from inter-arrival timing
 		tracker := LatencyRegistry.Get(exchangeID, raw.Pair, int64(raw.PushIntervalMs))
-		estimatedMs := tracker.Record(tob.TsLocal)
-		if estimatedMs >= 0 {
-			tob.LatencyMs = int(estimatedMs)
-			tob.LatencyEstimated = true // flag: this is an estimate, not real
+		estimatedUs := tracker.Record(tob.TsLocal)
+		if estimatedUs >= 0 {
+			tob.LatencyUs = estimatedUs
+			tob.LatencyMs = int(estimatedUs / 1000)
+			tob.LatencyEstimated = true
 		}
-		// -1 means not enough data yet → LatencyMs stays 0
+		// -1 means not enough data yet → stays 0
 	}
 
 	elapsed := time.Since(startTime)

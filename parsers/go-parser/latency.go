@@ -32,25 +32,26 @@ import (
 // for exchanges that don't provide server-side timestamps.
 type IntervalLatencyTracker struct {
 	mu              sync.Mutex
-	pushIntervalMs  int64     // expected push interval (e.g. 100 for Binance)
+	pushIntervalUs  int64     // expected push interval (µs precision)
 	lastArrival     time.Time // time we received the previous message
-	intervals       []int64   // ring buffer of measured inter-arrival intervals (ms)
+	intervals       []int64   // ring buffer of measured inter-arrival intervals (µs)
 	idx             int
 	windowSize      int
 }
 
 // NewIntervalLatencyTracker creates a tracker for a given push interval.
 // pushIntervalMs: the exchange's declared update frequency (e.g. 100 for @100ms streams).
+// Internally stores in microseconds for precision.
 func NewIntervalLatencyTracker(pushIntervalMs int64) *IntervalLatencyTracker {
 	const window = 20 // rolling window of last N intervals
 	return &IntervalLatencyTracker{
-		pushIntervalMs: pushIntervalMs,
+		pushIntervalUs: pushIntervalMs * 1000, // convert ms to µs
 		intervals:      make([]int64, window),
 		windowSize:     window,
 	}
 }
 
-// Record records arrival of a new message and returns estimated latency in ms.
+// Record records arrival of a new message and returns estimated latency in µs.
 // Returns -1 if not enough data yet (first message or interval out of range).
 func (t *IntervalLatencyTracker) Record(now time.Time) int64 {
 	t.mu.Lock()
@@ -61,17 +62,17 @@ func (t *IntervalLatencyTracker) Record(now time.Time) int64 {
 		return -1
 	}
 
-	intervalMs := now.Sub(t.lastArrival).Milliseconds()
+	intervalUs := now.Sub(t.lastArrival).Microseconds()
 	t.lastArrival = now
 
 	// Ignore intervals that are clearly anomalous (e.g. reconnections, long gaps)
 	// Only count intervals within 5x of the expected push interval
-	if intervalMs <= 0 || intervalMs > t.pushIntervalMs*5 {
+	if intervalUs <= 0 || intervalUs > t.pushIntervalUs*5 {
 		return -1
 	}
 
 	// Store in ring buffer
-	t.intervals[t.idx%t.windowSize] = intervalMs
+	t.intervals[t.idx%t.windowSize] = intervalUs
 	t.idx++
 
 	// Need at least half the window filled before estimating
@@ -84,7 +85,7 @@ func (t *IntervalLatencyTracker) Record(now time.Time) int64 {
 	}
 
 	// Estimate latency: how much slower than the push interval are we?
-	// A perfect connection at 0ms latency would give exactly pushIntervalMs.
+	// A perfect connection at 0µs latency would give exactly pushIntervalUs.
 	// Extra time = network latency + jitter. We take the minimum as the
 	// best-case one-way latency estimate.
 	minInterval := t.intervals[0]
@@ -96,7 +97,7 @@ func (t *IntervalLatencyTracker) Record(now time.Time) int64 {
 
 	// latency ≈ min_observed_interval - push_interval
 	// This is a lower bound: the actual latency is at least this much.
-	latency := minInterval - t.pushIntervalMs
+	latency := minInterval - t.pushIntervalUs
 	if latency < 0 {
 		latency = 0 // can't have negative latency
 	}
@@ -104,7 +105,7 @@ func (t *IntervalLatencyTracker) Record(now time.Time) int64 {
 	return latency
 }
 
-// Jitter returns the standard deviation of recent intervals in ms.
+// Jitter returns the standard deviation of recent intervals in µs.
 // High jitter = unstable connection.
 func (t *IntervalLatencyTracker) Jitter() int64 {
 	t.mu.Lock()
