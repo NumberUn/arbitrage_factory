@@ -132,6 +132,10 @@ func (ps *PairSelector) fetchTickers() ([]tickerInfo, error) {
 		return ps.fetchBinanceTickers()
 	case "mexc":
 		return ps.fetchMEXCTickers()
+	case "dydx":
+		return ps.fetchDYDXTickers()
+	case "bitmex":
+		return ps.fetchBitMEXTickers()
 	default:
 		return nil, fmt.Errorf("unsupported exchange for dynamic selection: %s", ps.parserSlug)
 	}
@@ -225,6 +229,102 @@ func (ps *PairSelector) symbolToCanonical(symbol string) string {
 	}
 
 	return base + "/" + quote
+}
+
+// fetchDYDXTickers fetches from dYdX v4 indexer /v4/perpetualMarkets
+func (ps *PairSelector) fetchDYDXTickers() ([]tickerInfo, error) {
+	endpoint := ps.restURL + "/v4/perpetualMarkets"
+
+	body, err := ps.httpGet(endpoint)
+	if err != nil {
+		return nil, err
+	}
+
+	var resp struct {
+		Markets map[string]struct {
+			Ticker    string `json:"ticker"`
+			Volume24H string `json:"volume24H"`
+		} `json:"markets"`
+	}
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return nil, fmt.Errorf("unmarshal dydx markets: %w", err)
+	}
+
+	result := make([]tickerInfo, 0, len(resp.Markets))
+	for _, m := range resp.Markets {
+		vol, err := strconv.ParseFloat(m.Volume24H, 64)
+		if err != nil {
+			continue
+		}
+		// dYdX ticker format: "BTC-USD" → canonical "BTC/USD"
+		pair := strings.ReplaceAll(m.Ticker, "-", "/")
+		result = append(result, tickerInfo{pair: pair, quoteVolume: vol})
+	}
+	return result, nil
+}
+
+// fetchBitMEXTickers fetches from BitMEX /api/v1/instrument?columns=symbol,volume24h,state&count=500
+func (ps *PairSelector) fetchBitMEXTickers() ([]tickerInfo, error) {
+	endpoint := ps.restURL + "/api/v1/instrument?columns=symbol,volume24h,turnover24h,state,typ&count=500&reverse=false"
+
+	body, err := ps.httpGet(endpoint)
+	if err != nil {
+		return nil, err
+	}
+
+	var instruments []struct {
+		Symbol      string  `json:"symbol"`
+		Volume24h   float64 `json:"volume24h"`
+		Turnover24h float64 `json:"turnover24h"`
+		State       string  `json:"state"`
+		Typ         string  `json:"typ"`
+	}
+	if err := json.Unmarshal(body, &instruments); err != nil {
+		return nil, fmt.Errorf("unmarshal bitmex instruments: %w", err)
+	}
+
+	result := make([]tickerInfo, 0, len(instruments))
+	for _, inst := range instruments {
+		if inst.State != "Open" {
+			continue
+		}
+		// Only perpetual swaps
+		if inst.Typ != "FFWCSX" && inst.Typ != "FFCCSX" {
+			continue // FFWCSX = perpetual swap (XBT-settled), FFCCSX = USDT-settled
+		}
+
+		pair := ps.bitmexSymbolToCanonical(inst.Symbol)
+		if pair == "" {
+			continue
+		}
+
+		// Use turnover24h as USD volume (it's in XBT for inverse, but good enough for ranking)
+		vol := inst.Turnover24h
+		if vol == 0 {
+			vol = inst.Volume24h
+		}
+		result = append(result, tickerInfo{pair: pair, quoteVolume: vol})
+	}
+	return result, nil
+}
+
+// bitmexSymbolToCanonical converts BitMEX symbol to canonical pair
+// "XBTUSD" → "BTC/USD", "ETHUSD" → "ETH/USD", "SOLUSD" → "SOL/USD"
+func (ps *PairSelector) bitmexSymbolToCanonical(symbol string) string {
+	// Replace XBT → BTC
+	symbol = strings.Replace(symbol, "XBT", "BTC", 1)
+
+	// Try common quote suffixes
+	for _, quote := range []string{"USDT", "USD"} {
+		if strings.HasSuffix(symbol, quote) {
+			base := strings.TrimSuffix(symbol, quote)
+			if base == "" {
+				continue
+			}
+			return base + "/" + quote
+		}
+	}
+	return ""
 }
 
 // httpGet performs an HTTP GET with timeout

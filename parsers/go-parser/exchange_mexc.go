@@ -3,7 +3,6 @@ package main
 import (
 	"encoding/json"
 	"fmt"
-	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -163,12 +162,6 @@ func decodeMEXCProto(data []byte) (*MEXCDepthMsg, error) {
 		return nil, nil // Too short to be a valid proto message
 	}
 
-	// DEBUG 1: hex dump first 60 bytes to understand wire format
-	if len(data) > 2 && data[0] == 0x0a {
-		n := 60
-		if len(data) < n { n = len(data) }
-		fmt.Fprintf(os.Stderr, "MEXC_PROTO_HEX[%d]: %x\n", len(data), data[:n])
-	}
 
 	msg := &MEXCDepthMsg{
 		PublicIncreaseDepths: MEXCDepthData{
@@ -198,7 +191,7 @@ func decodeMEXCProto(data []byte) (*MEXCDepthMsg, error) {
 				pos = newPos
 				msg.Channel = val
 			}
-		case 2: // body (length-delimited message containing asks and bids)
+		case 2, 313: // body — field 2 or field 313 (MEXC uses oneof with high field numbers for different message types; aggre.depth = 313)
 			if wireType == 2 {
 				bodyLen, newPos, err := decodeVarint(data, pos)
 				if err != nil {
@@ -209,9 +202,6 @@ func decodeMEXCProto(data []byte) (*MEXCDepthMsg, error) {
 				if bodyEnd > len(data) {
 					return nil, nil
 				}
-
-				// DEBUG 3: print body length and position
-				fmt.Fprintf(os.Stderr, "MEXC_BODY: len=%d pos=%d\n", bodyLen, pos)
 
 				// Parse PublicAggreDepthsV3Api from body — field by field
 				bodyPos := pos
@@ -253,15 +243,11 @@ func decodeMEXCProto(data []byte) (*MEXCDepthMsg, error) {
 						price, qty := decodeSinglePriceQty(data, bodyPos, itemEnd)
 						if price != "" && qty != "" {
 							msg.PublicIncreaseDepths.AsksList = append(msg.PublicIncreaseDepths.AsksList, MEXCPriceLevel{Price: price, Quantity: qty})
-							// DEBUG 4: print each ask decoded
-							fmt.Fprintf(os.Stderr, "  ASK: price=%q qty=%q\n", price, qty)
 						}
 					case 2: // one repeated bid (PriceQuantity)
 						price, qty := decodeSinglePriceQty(data, bodyPos, itemEnd)
 						if price != "" && qty != "" {
 							msg.PublicIncreaseDepths.BidsList = append(msg.PublicIncreaseDepths.BidsList, MEXCPriceLevel{Price: price, Quantity: qty})
-							// DEBUG 4: print each bid decoded
-							fmt.Fprintf(os.Stderr, "  BID: price=%q qty=%q\n", price, qty)
 						}
 					case 3: // eventtype string
 						if s, newPos, err := decodeString(data, bodyPos); err == nil {
@@ -304,8 +290,6 @@ func decodeMEXCProto(data []byte) (*MEXCDepthMsg, error) {
 			}
 		default:
 			// Unknown field, skip based on wire type
-			// DEBUG 5: print unknown fields being skipped
-			fmt.Fprintf(os.Stderr, "MEXC_SKIP_FIELD: field=%d wire=%d pos=%d\n", fieldNum, wireType, pos)
 			if wireType == 0 { // varint
 				_, newPos, err := decodeVarint(data, pos)
 				if err != nil {
@@ -324,10 +308,6 @@ func decodeMEXCProto(data []byte) (*MEXCDepthMsg, error) {
 			}
 		}
 	}
-
-	// DEBUG 2: print what was found before the final check
-	fmt.Fprintf(os.Stderr, "MEXC_PROTO_RESULT: channel=%q symbol=%q sendtime=%d asks=%d bids=%d\n",
-		msg.Channel, msg.Symbol, msg.SendTime, len(msg.PublicIncreaseDepths.AsksList), len(msg.PublicIncreaseDepths.BidsList))
 
 	// Return the decoded message only if it contains depth data
 	if len(msg.PublicIncreaseDepths.AsksList) > 0 || len(msg.PublicIncreaseDepths.BidsList) > 0 {

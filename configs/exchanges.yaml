@@ -99,3 +99,53 @@ exchanges:
       ETHUSDT: ETH/USDT
       SOLUSDT: SOL/USDT
       XRPUSDT: XRP/USDT
+
+  # --- dYdX v4 Perpetuals ---
+  # dYdX uses USD (USDC-settled) pairs, ~32 sub limit
+  # exclude_top_n: 0 — we WANT top pairs (BTC, ETH) for dYdX arbitrage
+  - slug: dydx
+    name: dYdX
+    type: DEX
+    parser: dydx
+    rate_limit_ms: 100
+    rest_url: "https://indexer.dydx.trade"
+    markets:
+      perp:
+        pair_selection:
+          mode: dynamic
+          max_pairs: 20
+          exclude_top_n: 0
+          quote_filter: "USD"
+          min_volume_usd: 100000
+        pairs:
+          - BTC/USD
+          - ETH/USD
+        ws_endpoint: "wss://indexer.dydx.trade/v4/ws"
+    symbol_map:
+      BTC-USD: BTC/USD
+      ETH-USD: ETH/USD
+
+  # --- BitMEX Perpetuals ---
+  # BitMEX uses XBT instead of BTC. Inverse (USD) + Linear (USDT) perps.
+  # exclude_top_n: 0 — we WANT top pairs for BitMEX arbitrage
+  - slug: bitmex
+    name: BitMEX
+    type: CEX
+    parser: bitmex
+    rate_limit_ms: 100
+    rest_url: "https://www.bitmex.com"
+    markets:
+      perp:
+        pair_selection:
+          mode: dynamic
+          max_pairs: 15
+          exclude_top_n: 0
+          quote_filter: "USD"
+          min_volume_usd: 500000
+        pairs:
+          - BTC/USD
+          - ETH/USD
+        ws_endpoint: "wss://ws.bitmex.com/realtime"
+    symbol_map:
+      XBTUSD: BTC/USD
+      ETHUSD: ETH/USD

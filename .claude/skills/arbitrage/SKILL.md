@@ -103,6 +103,8 @@ Gate.io     | BTC_USDT (futures)    | BTC/USDT:PERP
 KuCoin      | BTC-USDT              | BTC/USDT:SPOT
 MEXC        | BTCUSDT               | BTC/USDT:SPOT
 dYdX        | BTC-USD               | BTC/USD:PERP
+BitMEX      | XBTUSD                | BTC/USD:PERP
+BitMEX      | ETHUSD                | ETH/USD:PERP
 Hyperliquid | BTC                   | BTC/USDC:PERP
 ```
 
@@ -427,6 +429,8 @@ USDT/USDC rate and add a warning to the report when this happens.
 | Binance Futures | `@depth20@100ms` | ✅ Yes (`T` = transaction time ms, `E` = event time ms) | Real: `ts_local − T` |
 | MEXC Spot | `aggre.depth@100ms` | ✅ Yes (`sendtime` ms) | Real: `ts_local − sendtime` |
 | MEXC Futures | `push.depth` | ✅ Yes (`ts` ms) | Real: `ts_local − ts` |
+| dYdX v4 | `v4_orderbook` | ❌ No | No timestamps in WS messages. Use interval estimation or leave unset. |
+| BitMEX | `orderBookL2_25` | ✅ Yes (`timestamp` ISO 8601) | Real: `ts_local − timestamp` |
 
 **Interval estimation detail** (implemented in `latency.go`):
 - Known push interval P (e.g. 100ms for Binance Spot)
@@ -473,7 +477,7 @@ USDT/USDC rate and add a warning to the report when this happens.
 - **⚠️ Data encoding: PROTOBUF (binary), NOT JSON** — the `.pb` suffix means Protocol Buffers
   - MEXC officially publishes proto schemas at https://github.com/mexcdevelop/websocket-proto
   - Our parser uses manual varint decoding (no protoc/codegen needed)
-  - Wire format: PushDataV3ApiWrapper → channel(1), body(2), symbol(3), sendTime(6)
+  - Wire format: PushDataV3ApiWrapper → channel(1), body(**313** for aggre.depth, oneof with high field numbers), symbol(3), sendTime(6)
   - Body = PublicAggreDepthsV3Api → repeated asks(1), repeated bids(2), eventtype(3), fromVersion(4), toVersion(5)
   - Each ask/bid = PriceQuantity → price(1:string), quantity(2:string)
   - Parser falls back to JSON for non-depth messages (subscription acks, pong responses)
@@ -521,6 +525,56 @@ USDT/USDC rate and add a warning to the report when this happens.
   - REST endpoint for tickers: `GET https://contract.mexc.com/api/v1/contract/ticker`
   - Fees: maker 0.00%, taker 0.01% (among lowest in industry)
 - MarketType: PERP (perpetual futures)
+
+### dYdX v4 Perpetuals WebSocket
+
+- Endpoint: `wss://indexer.dydx.trade/v4/ws`
+- Symbol format: `BTC-USD` (dash separator, USD quote = USDC-settled)
+- **Subscribe format:** Per-pair JSON messages:
+  `{"type":"subscribe","channel":"v4_orderbook","id":"BTC-USD","batched":true}`
+  - Each pair requires a separate subscription message (newline-delimited in BuildSubscribeMsg)
+- Response types:
+  1. `"subscribed"` — initial snapshot: `{"type":"subscribed","channel":"v4_orderbook","id":"BTC-USD","contents":{"bids":[{"price":"...","size":"..."}],"asks":[...]}}`
+  2. `"channel_data"` — incremental: `{"type":"channel_data","channel":"v4_orderbook","id":"BTC-USD","contents":{"bids":[["price","qty"]],"asks":[...]}}`
+  3. `"channel_batch_data"` — batched: `contents` is array, use last entry
+- **Two different level formats:** subscribed uses `{"price":"...","size":"..."}` objects, channel_data uses `["price","qty"]` arrays
+- **Keepalive:** Send `{"type":"ping"}` every 15 seconds. Server also sends WebSocket-level pings.
+- REST tickers: `GET https://indexer.dydx.trade/v4/perpetualMarkets` → `{"markets":{"BTC-USD":{"ticker":"BTC-USD","volume24H":"123.45",...}}}`
+- **Timestamp: NONE in WS messages** — no timestamp field in any response type
+- Subscription limit: ~32 per connection
+- MarketType: PERP only (no spot)
+- QuoteAsset: USD (USDC-settled, but labeled USD)
+- **exclude_top_n: 0** — we WANT top pairs (BTC, ETH) for dYdX since user has proven arbitrage experience there
+- Parser: `exchange_dydx.go`, pair routing via `"id"` field in messages
+- Source: https://dydx.trade/indexer/api
+
+### BitMEX Perpetuals WebSocket
+
+- Endpoint: `wss://ws.bitmex.com/realtime`
+- Symbol format: `XBTUSD`, `ETHUSD` — **uses XBT instead of BTC**
+  - `BTC/USD` → `XBTUSD`, `ETH/USD` → `ETHUSD`, `SOL/USD` → `SOLUSD`
+  - USDT perps: `BTC/USDT` → `XBTUDT` (if applicable)
+- **Subscribe format:** Single message with all symbols:
+  `{"op":"subscribe","args":["orderBookL2_25:XBTUSD","orderBookL2_25:ETHUSD"]}`
+- **STATEFUL parser** — BitMEX sends incremental updates, parser maintains local order book per symbol
+- Response actions:
+  - `"partial"` — full snapshot, rebuild entire book
+  - `"insert"` — new level(s) added
+  - `"update"` — level size changed (matched by `id` field)
+  - `"delete"` — level(s) removed (matched by `id` field)
+- Data format: `{"table":"orderBookL2_25","action":"...","data":[{"symbol":"XBTUSD","id":8799000200,"side":"Buy","price":45100.5,"size":500}]}`
+- **Timestamp: PRESENT** — ISO 8601 in `"timestamp"` field, use for latency calculation
+- **Keepalive:** Send plain text `"ping"` message. Server responds with `"pong"`.
+- REST instruments: `GET https://www.bitmex.com/api/v1/instrument?columns=symbol,volume24h,turnover24h,state,typ&count=500`
+  - Filter: `state == "Open"`, `typ in ["FFWCSX", "FFCCSX"]` (perpetual swaps)
+  - FFWCSX = XBT-settled (inverse), FFCCSX = USDT-settled (linear)
+- Update throttle: ~50ms per symbol
+- MarketType: PERP only (no spot)
+- QuoteAsset: USD (inverse perps) or USDT (linear perps)
+- **exclude_top_n: 0** — we WANT top pairs for BitMEX (user has proven arbitrage experience there)
+- Parser: `exchange_bitmex.go`, pair routing via `data[0].symbol` field
+- `BitMEXParser` struct holds `sync.Mutex`-protected `books map[string]*bitmexBook` for stateful order book management
+- Source: https://www.bitmex.com/app/wsAPI
 
 ---
 
@@ -601,12 +655,31 @@ SERVER_LOCATION: ${SERVER_LOCATION:-unknown}
 
 ---
 
-## Dynamic Pair Selection (MANDATORY for exchanges with subscription limits)
+## Unified Pair Selection (MANDATORY for exchanges with subscription limits)
 
 Some exchanges limit the number of WebSocket subscriptions per connection.
 Top-tier pairs (BTC, ETH, SOL, etc.) are heavily arbitraged by HFT bots and
-rarely yield profit. Our strategy: **exclude top-N pairs by volume and randomly
-select from the tail**.
+rarely yield profit. The unified system solves this by **coordinating pair
+selection across ALL exchanges simultaneously**, finding common profitable
+pairs available on every exchange, and intelligently distributing them.
+
+### Unified Pair Selection
+
+At startup, `UnifiedPairSelector` coordinates pair selection across ALL exchanges:
+
+1. **Phase 1 — Fetch**: Parallel REST calls to all exchanges for all market types
+2. **Phase 2 — Intersect**: Find common pairs available on ALL exchanges (per market type)
+   - Pair must pass `min_volume_usd` filter on EVERY exchange
+3. **Phase 3 — Select CORE**:
+   - Sort common pairs by average volume across exchanges
+   - Exclude top N (highest `exclude_top_n` across all exchanges)
+   - Shuffle remaining, pick `min(max_pairs)` across exchanges → CORE set
+4. **Phase 4 — EXTRA pairs** (for exchanges with higher limits):
+   - Priority 1: Cross-market candidates (same exchange, other market type) — enables spot↔perp arb on one exchange
+   - Priority 2: Random volume-filtered pairs
+5. **Phase 5 — Apply**: Set resolved pairs in config, mode="resolved"
+
+Fallback: if unified selection fails, each exchange falls back to independent `PairSelector.SelectPairs()`.
 
 ### Config fields (per market in `exchanges.yaml`)
 
@@ -615,24 +688,56 @@ markets:
   spot:
     ws_endpoint: "wss://..."
     pair_selection:
-      mode: "dynamic"         # "static" (use pairs list) | "dynamic" (fetch from REST)
+      mode: "dynamic"         # "dynamic" (unified selection at startup) | "static" (hardcoded pairs) | "resolved" (set by unified selector)
       max_pairs: 20           # max subscriptions for this market type
       exclude_top_n: 10       # skip top N pairs by 24h volume
       quote_filter: "USDT"    # only pairs quoted in this asset
       min_volume_usd: 50000   # skip dust pairs below this 24h volume
-      # pairs: field is IGNORED when mode=dynamic
-    pairs:                    # fallback: used when mode=static or REST fails
+      # pairs: field is IGNORED when mode=dynamic or resolved
+    pairs:                    # fallback: used when mode=static or unified selection fails
       - BTC/USDT
       - ETH/USDT
 ```
 
-### Implementation requirements
+### Config modes
 
-**New file:** `parsers/go-parser/pair_selector.go`
+- `mode: dynamic` → unified selection at startup (or independent fallback if unified fails)
+- `mode: static` → hardcoded pairs, no REST calls
+- `mode: resolved` → internal state: pairs set by unified selector (never in YAML)
+
+### Implementation files
+
+**New file:** `parsers/go-parser/unified_pair_selector.go`
 
 ```go
-// PairSelector fetches available pairs from exchange REST API,
-// filters and randomly selects N pairs excluding top volume leaders.
+// UnifiedPairSelector coordinates pair selection across ALL exchanges.
+// Fetches market data from all exchanges in parallel, finds common pairs,
+// and intelligently distributes them across exchanges.
+type UnifiedPairSelector struct {
+    exchanges []*ExchangeConfig
+    logger    *log.Logger
+}
+
+// SelectPairs performs unified selection across all exchanges:
+// Phase 1: Fetch all pairs from all exchanges
+// Phase 2: Intersect to find common pairs (available on ALL exchanges)
+// Phase 3: Select CORE pairs (common, sorted by avg volume, excluding top N)
+// Phase 4: Fill EXTRA pairs per exchange (cross-market or random)
+// Phase 5: Apply resolved pairs to config
+func (usp *UnifiedPairSelector) SelectPairs() (ResolvedPairs, error)
+
+// ResolvedPairs maps exchange → market type → selected pairs
+type ResolvedPairs struct {
+    CORE  map[string][]string // common pairs selected once
+    EXTRA map[string]map[string][]string // exchange → market type → extra pairs
+}
+```
+
+**Existing file (fallback):** `parsers/go-parser/pair_selector.go`
+
+```go
+// PairSelector performs independent pair selection for a single exchange.
+// Used as fallback when unified selection fails.
 type PairSelector struct {
     restURL     string
     parser      string   // "binance" | "mexc" — determines REST endpoint format
@@ -645,8 +750,6 @@ type PairSelector struct {
 // SelectPairs fetches full pair list from exchange, sorts by 24h volume desc,
 // excludes top N, filters by quote asset and min volume, then randomly picks
 // maxPairs from the remaining pool.
-// Returns: selected pairs in canonical format (e.g. ["DOGE/USDT", "AVAX/USDT"])
-// Falls back to static pairs list on any REST error.
 func (ps *PairSelector) SelectPairs() ([]string, error)
 ```
 
@@ -664,34 +767,44 @@ func (ps *PairSelector) SelectPairs() ([]string, error)
 
 **Flow at startup:**
 1. If `pair_selection.mode == "dynamic"`:
-   a. Call REST API to get all tickers with 24h volume
+   a. Run unified selection: fetch from all exchanges in parallel
+   b. Intersect to find common pairs
+   c. Select CORE set (sorted by avg volume, excluding top N, shuffled)
+   d. Add EXTRA pairs per exchange (cross-market or random)
+   e. Apply resolved pairs to all exchange configs
+   f. Log selected pairs at INFO level
+   g. Mark all configs as `mode="resolved"`
+2. If unified selection fails → each exchange falls back independently:
+   a. Call own REST API to get tickers with 24h volume
    b. Filter by `quote_filter` (e.g. only USDT pairs)
    c. Filter out pairs with volume < `min_volume_usd`
    d. Sort by volume descending
    e. Remove top `exclude_top_n` pairs
    f. From remaining pool, randomly select `max_pairs` pairs
-   g. Build `symbol_map` dynamically for selected pairs
-   h. Log selected pairs at INFO level
-2. If REST call fails → fall back to static `pairs` list with WARN log
+   g. Log selected pairs at WARN level
 3. Pair selection happens ONCE at startup (not re-shuffled during runtime)
-4. Each restart = new random selection (maximizes coverage over time)
+4. Each restart = new selection (maximizes coverage over time)
 
 **Symbol map generation:**
-When pairs are selected dynamically, the `symbol_map` must be generated
-automatically. Each parser already knows the exchange's symbol format
-(e.g. Binance: `BTCUSDT` → `BTC/USDT`). Add a `BuildSymbolMap(pairs []string)
+When pairs are selected, the `symbol_map` must be generated automatically.
+Each parser already knows the exchange's symbol format (e.g. Binance:
+`BTCUSDT` → `BTC/USDT`). Add a `BuildSymbolMap(pairs []string)
 map[string]string` method to the ExchangeParser interface.
 
 **Logging:**
 ```
-INFO pair_selector selected 20 pairs for mexc/spot (excluded top 10, pool of 847)
+INFO unified_pair_selector: Phase 1 fetching from 7 exchanges...
+INFO unified_pair_selector: Phase 2 intersect: 250 common pairs (spot), 180 (perp)
+INFO unified_pair_selector: Phase 3 CORE selected: 20 pairs for all exchanges
+INFO unified_pair_selector: Phase 4 EXTRA selected: binance +5, mexc +3
+INFO pair_selector selected 20 pairs for mexc/spot (excluded top 10, pool of 847) [fallback mode]
 DEBUG pair_selector selected: [DOGE/USDT, AVAX/USDT, LINK/USDT, ...]
 ```
 
 **Config in MarketConfig struct (types.go):**
 ```go
 type PairSelectionConfig struct {
-    Mode        string  `yaml:"mode"`         // "static" | "dynamic"
+    Mode        string  `yaml:"mode"`         // "static" | "dynamic" | "resolved"
     MaxPairs    int     `yaml:"max_pairs"`
     ExcludeTopN int     `yaml:"exclude_top_n"`
     QuoteFilter string  `yaml:"quote_filter"`

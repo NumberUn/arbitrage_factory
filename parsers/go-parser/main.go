@@ -185,6 +185,32 @@ func main() {
 	healthMon := NewHealthMonitor(redisConn, logger, config.MaxInternalLatencyUs)
 	healthMon.Start(ctx)
 
+	// --- Unified pair selection ---
+	// Resolve pairs across ALL exchanges before connecting to WebSockets.
+	// Ensures common CORE pairs for cross-exchange arbitrage comparison.
+	unified := NewUnifiedPairSelector(config, logger)
+	resolvedPairs, err := unified.ResolvePairs()
+	if err != nil {
+		logger.Warn("unified pair selection failed, exchanges will use independent selection", zap.Error(err))
+	} else {
+		logger.Info("unified pair selection complete")
+		// Apply resolved pairs to config
+		for i, exchCfg := range config.Exchanges {
+			if slugPairs, ok := resolvedPairs[exchCfg.Slug]; ok {
+				for mt, pairs := range slugPairs {
+					if mktCfg, ok := exchCfg.Markets[mt]; ok {
+						mktCfg.Pairs = pairs
+						// Switch to resolved mode so connectAndParse won't re-select
+						if mktCfg.PairSelection != nil {
+							mktCfg.PairSelection.Mode = "resolved"
+						}
+						config.Exchanges[i].Markets[mt] = mktCfg
+					}
+				}
+			}
+		}
+	}
+
 	// --- Build exchange map and start Telegram reporter ---
 	exchangeMap := make(map[int]ExchangeConfig)
 
@@ -267,6 +293,10 @@ func runExchangeParser(
 		parser = &MEXCParser{}
 	case "mexc_futures":
 		parser = &MEXCFuturesParser{}
+	case "dydx":
+		parser = &DYDXParser{}
+	case "bitmex":
+		parser = NewBitMEXParser()
 	default:
 		log.Error("unknown parser type", zap.String("parser", exchCfg.Parser))
 		return
@@ -323,7 +353,17 @@ func connectAndParse(
 			marketType := marketType // capture for goroutine
 			marketCfg := marketCfg
 
+			// If pairs were resolved by unified selector, rebuild symbol map
+			if marketCfg.PairSelection != nil && marketCfg.PairSelection.Mode == "resolved" {
+				exchCfg.SymbolMap = parser.BuildSymbolMap(marketCfg.Pairs)
+				log.Info("unified pairs active",
+					zap.String("market", marketType),
+					zap.Int("count", len(marketCfg.Pairs)),
+				)
+			}
+
 			// Dynamic pair selection: fetch pairs from REST API at startup
+			// Note: "resolved" mode means UnifiedPairSelector already set pairs — skip independent selection
 			if marketCfg.PairSelection != nil && marketCfg.PairSelection.Mode == "dynamic" {
 				restURL := exchCfg.RestURL
 				// Futures use a different REST endpoint
@@ -414,6 +454,10 @@ func connectAndParseMarket(
 			marketParser = &BinanceFuturesParser{}
 		case "mexc":
 			marketParser = &MEXCFuturesParser{}
+		case "dydx":
+			// dYdX is perp-only, main parser is already correct
+		case "bitmex":
+			// BitMEX is perp-only, main parser is already correct
 		}
 	}
 
@@ -649,7 +693,41 @@ func parseDepthMessage(
 		return pair, rawOB, err
 	}
 
-	// Step 3: Fallback — direct parse with first pair (single-pair connections)
+	// Step 3: Try dYdX-style format: {"type":"channel_data","id":"BTC-USD",...}
+	var dydxMsg struct {
+		Type string `json:"type"`
+		ID   string `json:"id"` // dYdX: "BTC-USD"
+	}
+	if err := json.Unmarshal(data, &dydxMsg); err == nil && dydxMsg.ID != "" {
+		// Map native symbol (e.g. "BTC-USD") to canonical pair (e.g. "BTC/USD")
+		for _, p := range pairs {
+			if parser.GetPairSymbol(p) == dydxMsg.ID {
+				rawOB, err := parser.ParseMessage(data, p)
+				return p, rawOB, err
+			}
+		}
+		// Unknown symbol — might be a subscription ack for a valid pair
+		// Fall through to step 5 to let parser handle it
+	}
+
+	// Step 4: Try BitMEX-style format: {"table":"orderBookL2_25","data":[{"symbol":"XBTUSD",...}]}
+	var bitmexMsg struct {
+		Table string `json:"table"`
+		Data  []struct {
+			Symbol string `json:"symbol"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(data, &bitmexMsg); err == nil && bitmexMsg.Table != "" && len(bitmexMsg.Data) > 0 {
+		nativeSymbol := bitmexMsg.Data[0].Symbol
+		for _, p := range pairs {
+			if parser.GetPairSymbol(p) == nativeSymbol {
+				rawOB, err := parser.ParseMessage(data, p)
+				return p, rawOB, err
+			}
+		}
+	}
+
+	// Step 5: Fallback — direct parse with first pair (single-pair connections or non-depth messages)
 	if len(pairs) > 0 {
 		rawOB, err := parser.ParseMessage(data, pairs[0])
 		return pairs[0], rawOB, err

@@ -10,7 +10,9 @@
       "Bash(ls:*)",
       "Read(//usr/local/bin/**)",
       "Read(//Applications/**)",
-      "Bash(mdfind \"kMDItemFSName == 'docker'\")"
+      "Bash(mdfind \"kMDItemFSName == 'docker'\")",
+      "Bash(CONFIG_PATH=../../configs/exchanges-mexc-only.yaml DRY_RUN=true LOG_LEVEL=info timeout 20 go run .)",
+      "Bash(CONFIG_PATH=../../configs/exchanges.yaml DRY_RUN=true LOG_LEVEL=info timeout 20 go run .)"
     ]
   }
 }
