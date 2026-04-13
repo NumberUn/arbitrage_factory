@@ -136,6 +136,8 @@ func (ps *PairSelector) fetchTickers() ([]tickerInfo, error) {
 		return ps.fetchDYDXTickers()
 	case "bitmex":
 		return ps.fetchBitMEXTickers()
+	case "hyperliquid":
+		return ps.fetchHyperliquidTickers()
 	default:
 		return nil, fmt.Errorf("unsupported exchange for dynamic selection: %s", ps.parserSlug)
 	}
@@ -327,6 +329,137 @@ func (ps *PairSelector) bitmexSymbolToCanonical(symbol string) string {
 	return ""
 }
 
+// fetchHyperliquidTickers fetches from Hyperliquid info API
+// Perp: POST /info with {"type": "metaAndAssetCtxs"}
+// Spot: POST /info with {"type": "spotMetaAndAssetCtxs"}
+func (ps *PairSelector) fetchHyperliquidTickers() ([]tickerInfo, error) {
+	// Try perp meta first (most common use case)
+	perpTickers, perpErr := ps.fetchHyperliquidPerpTickers()
+	spotTickers, spotErr := ps.fetchHyperliquidSpotTickers()
+
+	var result []tickerInfo
+	if perpErr == nil {
+		result = append(result, perpTickers...)
+	}
+	if spotErr == nil {
+		result = append(result, spotTickers...)
+	}
+
+	if len(result) == 0 {
+		if perpErr != nil {
+			return nil, fmt.Errorf("hyperliquid perp: %w", perpErr)
+		}
+		return nil, fmt.Errorf("hyperliquid spot: %w", spotErr)
+	}
+
+	return result, nil
+}
+
+// fetchHyperliquidPerpTickers fetches perpetual market metadata and volumes
+func (ps *PairSelector) fetchHyperliquidPerpTickers() ([]tickerInfo, error) {
+	// POST to /info with {"type": "metaAndAssetCtxs"}
+	// Response: [{"universe": [{"name": "BTC", "szDecimals": 5, ...}]}, [{"dayNtlVlm": "123456.78", ...}]]
+	body, err := ps.httpPost(ps.restURL+"/info", `{"type":"metaAndAssetCtxs"}`)
+	if err != nil {
+		return nil, err
+	}
+
+	// Response is a JSON array: [meta, assetCtxs]
+	var resp []json.RawMessage
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return nil, fmt.Errorf("unmarshal hyperliquid perp meta: %w", err)
+	}
+	if len(resp) < 2 {
+		return nil, fmt.Errorf("hyperliquid perp meta: expected 2 elements, got %d", len(resp))
+	}
+
+	// Parse meta (universe)
+	var meta struct {
+		Universe []struct {
+			Name string `json:"name"` // "BTC", "ETH"
+		} `json:"universe"`
+	}
+	if err := json.Unmarshal(resp[0], &meta); err != nil {
+		return nil, fmt.Errorf("unmarshal hyperliquid perp universe: %w", err)
+	}
+
+	// Parse asset contexts (volumes)
+	var assetCtxs []struct {
+		DayNtlVlm string `json:"dayNtlVlm"` // 24h notional volume USD
+	}
+	if err := json.Unmarshal(resp[1], &assetCtxs); err != nil {
+		return nil, fmt.Errorf("unmarshal hyperliquid perp asset ctxs: %w", err)
+	}
+
+	result := make([]tickerInfo, 0, len(meta.Universe))
+	for i, asset := range meta.Universe {
+		if i >= len(assetCtxs) {
+			break
+		}
+		vol, err := strconv.ParseFloat(assetCtxs[i].DayNtlVlm, 64)
+		if err != nil {
+			continue
+		}
+		// Hyperliquid perps: "BTC" → "BTC/USDC"
+		pair := asset.Name + "/USDC"
+		result = append(result, tickerInfo{pair: pair, quoteVolume: vol})
+	}
+
+	return result, nil
+}
+
+// fetchHyperliquidSpotTickers fetches spot market metadata and volumes
+func (ps *PairSelector) fetchHyperliquidSpotTickers() ([]tickerInfo, error) {
+	// POST to /info with {"type": "spotMetaAndAssetCtxs"}
+	body, err := ps.httpPost(ps.restURL+"/info", `{"type":"spotMetaAndAssetCtxs"}`)
+	if err != nil {
+		return nil, err
+	}
+
+	// Response: [{"tokens": [...], "universe": [{"name": "PURR/USDC", "tokens": [1,0], "index": 0}]}, [{...asset ctxs...}]]
+	var resp []json.RawMessage
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return nil, fmt.Errorf("unmarshal hyperliquid spot meta: %w", err)
+	}
+	if len(resp) < 2 {
+		return nil, fmt.Errorf("hyperliquid spot meta: expected 2 elements, got %d", len(resp))
+	}
+
+	// Parse spot meta (universe)
+	var spotMeta struct {
+		Universe []struct {
+			Name   string `json:"name"`  // "PURR/USDC", "HYPE/USDC"
+			Index  int    `json:"index"` // 0, 1, 2...
+		} `json:"universe"`
+	}
+	if err := json.Unmarshal(resp[0], &spotMeta); err != nil {
+		return nil, fmt.Errorf("unmarshal hyperliquid spot universe: %w", err)
+	}
+
+	// Parse asset contexts
+	var assetCtxs []struct {
+		DayNtlVlm string `json:"dayNtlVlm"`
+	}
+	if err := json.Unmarshal(resp[1], &assetCtxs); err != nil {
+		return nil, fmt.Errorf("unmarshal hyperliquid spot asset ctxs: %w", err)
+	}
+
+	result := make([]tickerInfo, 0, len(spotMeta.Universe))
+	for i, asset := range spotMeta.Universe {
+		if i >= len(assetCtxs) {
+			break
+		}
+		vol, err := strconv.ParseFloat(assetCtxs[i].DayNtlVlm, 64)
+		if err != nil {
+			continue
+		}
+		// Spot pair names are already canonical: "PURR/USDC", "HYPE/USDC"
+		result = append(result, tickerInfo{pair: asset.Name, quoteVolume: vol})
+	}
+
+	return result, nil
+}
+
 // httpGet performs an HTTP GET with timeout
 func (ps *PairSelector) httpGet(url string) ([]byte, error) {
 	client := &http.Client{Timeout: 10 * time.Second}
@@ -338,6 +471,27 @@ func (ps *PairSelector) httpGet(url string) ([]byte, error) {
 
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("http get %s: status %d", url, resp.StatusCode)
+	}
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("read body %s: %w", url, err)
+	}
+
+	return body, nil
+}
+
+// httpPost performs an HTTP POST with JSON body and timeout
+func (ps *PairSelector) httpPost(url string, jsonBody string) ([]byte, error) {
+	client := &http.Client{Timeout: 10 * time.Second}
+	resp, err := client.Post(url, "application/json", strings.NewReader(jsonBody))
+	if err != nil {
+		return nil, fmt.Errorf("http post %s: %w", url, err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("http post %s: status %d", url, resp.StatusCode)
 	}
 
 	body, err := io.ReadAll(resp.Body)

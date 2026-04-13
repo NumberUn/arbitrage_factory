@@ -516,7 +516,7 @@ func connectAndParse(
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				err := connectAndParseMarket(ctx, exchangeID, marketType, marketCfg, parser, exchCfg.Parser, config, writer, health, log)
+				err := connectAndParseMarket(ctx, exchangeID, marketType, marketCfg, parser, exchCfg.Parser, exchCfg.RestURL, config, writer, health, log)
 				if err != nil {
 					errChan <- err
 				}
@@ -558,6 +558,7 @@ func connectAndParseMarket(
 	marketCfg MarketConfig,
 	parser ExchangeParser,
 	parserName string,
+	restURL string,
 	config *Config,
 	writer WriterConn,
 	health *HealthMonitor,
@@ -588,7 +589,7 @@ func connectAndParseMarket(
 
 	// For Hyperliquid spot market, swap to spot-specific parser
 	if marketType == "spot" && parserName == "hyperliquid" {
-		marketParser = NewHyperliquidSpotParser(nil)
+		marketParser = NewHyperliquidSpotParserWithFetch(restURL, log)
 	}
 
 	wsURL := marketCfg.WSEndpoint

@@ -3,9 +3,13 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
 	"strconv"
 	"strings"
 	"time"
+
+	"go.uber.org/zap"
 )
 
 // =============================================================================
@@ -82,6 +86,53 @@ func NewHyperliquidSpotParser(spotIndexMap map[string]int) *HyperliquidSpotParse
 	return &HyperliquidSpotParser{
 		spotIndexMap: spotIndexMap,
 	}
+}
+
+// NewHyperliquidSpotParserWithFetch creates a spot parser by fetching spotMeta from the Hyperliquid API.
+// Falls back to empty map on error (pairs will use name as-is).
+func NewHyperliquidSpotParserWithFetch(restURL string, logger *zap.Logger) *HyperliquidSpotParser {
+	indexMap := make(map[string]int)
+
+	client := &http.Client{Timeout: 10 * time.Second}
+	resp, err := client.Post(restURL+"/info", "application/json", strings.NewReader(`{"type":"spotMeta"}`))
+	if err != nil {
+		if logger != nil {
+			logger.Warn("failed to fetch Hyperliquid spotMeta", zap.Error(err))
+		}
+		return &HyperliquidSpotParser{spotIndexMap: indexMap}
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		if logger != nil {
+			logger.Warn("failed to read Hyperliquid spotMeta response", zap.Error(err))
+		}
+		return &HyperliquidSpotParser{spotIndexMap: indexMap}
+	}
+
+	var spotMeta struct {
+		Universe []struct {
+			Name  string `json:"name"`  // "PURR/USDC"
+			Index int    `json:"index"` // 0, 1, 2...
+		} `json:"universe"`
+	}
+	if err := json.Unmarshal(body, &spotMeta); err != nil {
+		if logger != nil {
+			logger.Warn("failed to parse Hyperliquid spotMeta", zap.Error(err))
+		}
+		return &HyperliquidSpotParser{spotIndexMap: indexMap}
+	}
+
+	for _, pair := range spotMeta.Universe {
+		indexMap[pair.Name] = pair.Index
+	}
+
+	if logger != nil {
+		logger.Info("Hyperliquid spot index map built", zap.Int("pairs", len(indexMap)))
+	}
+
+	return &HyperliquidSpotParser{spotIndexMap: indexMap}
 }
 
 // ============================================================================
