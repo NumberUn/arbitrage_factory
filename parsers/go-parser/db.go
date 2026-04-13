@@ -37,6 +37,11 @@ func NewPGConn(ctx context.Context, connStr string, logger *zap.Logger) (*PGConn
 	return &PGConn{pool: pool, logger: logger}, nil
 }
 
+// Pool returns the underlying pgxpool.Pool for direct query access
+func (pg *PGConn) Pool() *pgxpool.Pool {
+	return pg.pool
+}
+
 func (pg *PGConn) ExecBatch(ctx context.Context, query string, args [][]interface{}) error {
 	// Flatten args for single Exec call
 	flatArgs := make([]interface{}, 0)

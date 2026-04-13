@@ -256,6 +256,49 @@ func main() {
 		)
 	}
 
+	// --- Start hourly arb analyzer ---
+	if telegramToken != "" && telegramChatID != "" && !dryRun {
+		realPG := pgConn.(*PGConn)
+		arbAnalyzer := NewArbAnalyzer(realPG.Pool(), logger)
+		go func() {
+			// Wait 5 minutes after startup for data to accumulate
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(5 * time.Minute):
+			}
+
+			// Run first report
+			runArbReport(ctx, arbAnalyzer, telegramToken, telegramChatID, logger)
+
+			// Then every hour on the hour
+			// Calculate time until next full hour
+			now := time.Now().UTC()
+			nextHour := now.Truncate(time.Hour).Add(time.Hour).Add(2 * time.Minute) // run at HH:02 to ensure full hour of data
+			initialDelay := nextHour.Sub(now)
+
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(initialDelay):
+				runArbReport(ctx, arbAnalyzer, telegramToken, telegramChatID, logger)
+			}
+
+			ticker := time.NewTicker(time.Hour)
+			defer ticker.Stop()
+
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					runArbReport(ctx, arbAnalyzer, telegramToken, telegramChatID, logger)
+				}
+			}
+		}()
+		logger.Info("hourly arb analyzer started")
+	}
+
 	// --- Wait for shutdown ---
 	<-ctx.Done()
 	logger.Info("waiting for parsers to finish...")
@@ -264,6 +307,32 @@ func main() {
 	logger.Info("parser shutdown complete",
 		zap.Any("writer_stats", writer.GetStats()),
 	)
+}
+
+// runArbReport executes the hourly arb analysis and sends to Telegram
+func runArbReport(ctx context.Context, analyzer *ArbAnalyzer, botToken, chatID string, logger *zap.Logger) {
+	logger.Info("running hourly arb report")
+
+	report, err := analyzer.RunHourlyReport(ctx)
+	if err != nil {
+		logger.Error("failed to run arb report", zap.Error(err))
+		return
+	}
+
+	report.Location = os.Getenv("SERVER_LOCATION")
+	if report.Location == "" {
+		report.Location = "Unknown"
+	}
+	report.ServerLocation = report.Location
+
+	if err := SendArbReport(ctx, report, botToken, chatID, logger); err != nil {
+		logger.Error("failed to send arb report to Telegram", zap.Error(err))
+	} else {
+		logger.Info("hourly arb report sent",
+			zap.Int("opportunities", len(report.Opportunities)),
+			zap.Int("quality_rows", len(report.Quality)),
+		)
+	}
 }
 
 // runExchangeParser — main loop for a single exchange

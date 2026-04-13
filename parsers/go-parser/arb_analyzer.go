@@ -1,0 +1,602 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"go.uber.org/zap"
+)
+
+// =============================================================================
+// Data Structures for Arbitrage Analysis
+// =============================================================================
+
+// DataQualityRow represents metrics for a single exchange+market_type
+type DataQualityRow struct {
+	ExchangeName string
+	MarketType   string
+	Snapshots    int64
+	Pairs        int
+	GapSeconds   int   // seconds with no data out of 3600
+	StalePairs   int   // pairs with no update in last 60s
+	LatencyP50Us int64 // 0 means no real latency data
+}
+
+// ArbOpportunity represents a cross-exchange arbitrage opportunity
+type ArbOpportunity struct {
+	NormPair       string  // "BTC/$"
+	ExchAName      string
+	ExchAMarket    string  // "SPOT" or "PERP"
+	ExchAPair      string  // original pair "BTC/USDT"
+	ExchAFee       float64 // taker fee bps
+	ExchBName      string
+	ExchBMarket    string
+	ExchBPair      string  // original pair "BTC/USD"
+	ExchBFee       float64
+
+	// A→B direction (sell A bid, buy B ask)
+	SpreadABMean   float64 // gross spread bps
+	SpreadABMax    float64
+	SpreadABCount  int // how many seconds had this spread > 0
+	NetAB          float64 // after fees
+
+	// B→A direction
+	SpreadBAMean   float64
+	SpreadBAMax    float64
+	SpreadBACount  int
+	NetBA          float64
+
+	// Depth
+	AvgDepthAUSD   float64
+	AvgDepthBUSD   float64
+	MinDepthUSD    float64 // min(avg_depth_a, avg_depth_b)
+
+	// Flags
+	TotalMatched   int    // total 1-second buckets with data from both
+	Bidirectional  bool   // net > 0 in BOTH directions
+	QuoteMismatch  bool   // different quote assets (USDT vs USD)
+	HedgeType      string // "PERP↔PERP" | "SPOT↔PERP" | "SPOT↔SPOT ⚠️"
+}
+
+// HourlyReport is the complete arbitrage analysis report
+type HourlyReport struct {
+	Location           string
+	PeriodStart        time.Time
+	PeriodEnd          time.Time
+	Quality            []DataQualityRow
+	Opportunities      []ArbOpportunity // sorted by best net spread desc
+	TotalPairsAnalyzed int
+	ServerLocation     string
+}
+
+// ArbAnalyzer orchestrates hourly arbitrage analysis
+type ArbAnalyzer struct {
+	pool   *pgxpool.Pool
+	logger *zap.Logger
+}
+
+// =============================================================================
+// Constructor
+// =============================================================================
+
+// NewArbAnalyzer creates a new arbitrage analyzer
+func NewArbAnalyzer(pool *pgxpool.Pool, logger *zap.Logger) *ArbAnalyzer {
+	return &ArbAnalyzer{
+		pool:   pool,
+		logger: logger,
+	}
+}
+
+// =============================================================================
+// Public API
+// =============================================================================
+
+// RunHourlyReport executes the complete hourly arbitrage analysis
+func (a *ArbAnalyzer) RunHourlyReport(ctx context.Context) (*HourlyReport, error) {
+	// Determine analysis period: last full hour
+	now := time.Now().UTC()
+	periodEnd := now.Truncate(time.Hour)
+	periodStart := periodEnd.Add(-time.Hour)
+
+	a.logger.Info("running hourly arbitrage report",
+		zap.Time("period_start", periodStart),
+		zap.Time("period_end", periodEnd),
+	)
+
+	// Query data quality metrics
+	quality, err := a.queryDataQuality(ctx, periodStart, periodEnd)
+	if err != nil {
+		return nil, fmt.Errorf("query data quality: %w", err)
+	}
+
+	// Query arbitrage opportunities
+	opps, err := a.queryArbOpportunities(ctx, periodStart, periodEnd)
+	if err != nil {
+		return nil, fmt.Errorf("query arb opportunities: %w", err)
+	}
+
+	// Sort opportunities by best net spread (max of AB/BA) descending
+	sort.Slice(opps, func(i, j int) bool {
+		netI := maxFloat64(opps[i].NetAB, opps[i].NetBA)
+		netJ := maxFloat64(opps[j].NetAB, opps[j].NetBA)
+		return netI > netJ
+	})
+
+	return &HourlyReport{
+		Location:           "UTC",
+		PeriodStart:        periodStart,
+		PeriodEnd:          periodEnd,
+		Quality:            quality,
+		Opportunities:      opps,
+		TotalPairsAnalyzed: countUniquePairs(opps),
+		ServerLocation:     "UTC",
+	}, nil
+}
+
+// =============================================================================
+// Data Quality Query
+// =============================================================================
+
+func (a *ArbAnalyzer) queryDataQuality(ctx context.Context, start, end time.Time) ([]DataQualityRow, error) {
+	query := `
+		SELECT
+			e.name,
+			os.market_type,
+			COUNT(*) as snapshots,
+			COUNT(DISTINCT os.pair) as pairs,
+			3600 - COUNT(DISTINCT time_bucket('1 second', os.ts_local))::INT as gap_seconds,
+			COALESCE(PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY os.latency_us)
+				FILTER (WHERE os.latency_us > 0), 0)::BIGINT as lat_p50
+		FROM orderbook_snapshots os
+		JOIN exchanges e ON e.id = os.exchange_id
+		WHERE os.ts_local >= $1 AND os.ts_local < $2
+		GROUP BY e.name, os.market_type
+		ORDER BY e.name, os.market_type
+	`
+
+	rows, err := a.pool.Query(ctx, query, start, end)
+	if err != nil {
+		return nil, fmt.Errorf("query data quality: %w", err)
+	}
+	defer rows.Close()
+
+	var results []DataQualityRow
+	exchangeMetrics := make(map[string]*DataQualityRow)
+
+	for rows.Next() {
+		var dq DataQualityRow
+		if err := rows.Scan(
+			&dq.ExchangeName,
+			&dq.MarketType,
+			&dq.Snapshots,
+			&dq.Pairs,
+			&dq.GapSeconds,
+			&dq.LatencyP50Us,
+		); err != nil {
+			return nil, fmt.Errorf("scan data quality row: %w", err)
+		}
+
+		key := dq.ExchangeName + "|" + dq.MarketType
+		exchangeMetrics[key] = &dq
+		results = append(results, dq)
+	}
+
+	if err = rows.Err(); err != nil {
+		return nil, fmt.Errorf("rows error: %w", err)
+	}
+
+	// For each exchange+market, count stale pairs
+	for _, dq := range results {
+		stalePairs, err := a.countStalePairs(ctx, dq.ExchangeName, dq.MarketType, end)
+		if err != nil {
+			a.logger.Warn("failed to count stale pairs",
+				zap.String("exchange", dq.ExchangeName),
+				zap.String("market_type", dq.MarketType),
+				zap.Error(err),
+			)
+		}
+		dq.StalePairs = stalePairs
+	}
+
+	return results, nil
+}
+
+// countStalePairs returns the number of pairs with no update in last 60 seconds
+func (a *ArbAnalyzer) countStalePairs(ctx context.Context, exchName, marketType string, periodEnd time.Time) (int, error) {
+	// Get exchange ID
+	var exchID int
+	err := a.pool.QueryRow(ctx,
+		"SELECT id FROM exchanges WHERE name = $1",
+		exchName,
+	).Scan(&exchID)
+	if err != nil {
+		return 0, err
+	}
+
+	// Total distinct pairs in the period
+	var totalPairs int
+	err = a.pool.QueryRow(ctx,
+		`SELECT COUNT(DISTINCT pair)
+		 FROM orderbook_snapshots
+		 WHERE exchange_id = $1 AND market_type = $2
+		   AND ts_local >= ($3 - INTERVAL '60 seconds') AND ts_local < $3`,
+		exchID, marketType, periodEnd,
+	).Scan(&totalPairs)
+	if err != nil {
+		return 0, err
+	}
+
+	// Pairs with recent update
+	var recentPairs int
+	err = a.pool.QueryRow(ctx,
+		`SELECT COUNT(DISTINCT pair)
+		 FROM orderbook_snapshots
+		 WHERE exchange_id = $1 AND market_type = $2
+		   AND ts_local >= ($3 - INTERVAL '1 second') AND ts_local < $3`,
+		exchID, marketType, periodEnd,
+	).Scan(&recentPairs)
+	if err != nil {
+		return 0, err
+	}
+
+	return totalPairs - recentPairs, nil
+}
+
+// =============================================================================
+// Arbitrage Opportunities Query
+// =============================================================================
+
+func (a *ArbAnalyzer) queryArbOpportunities(ctx context.Context, start, end time.Time) ([]ArbOpportunity, error) {
+	// Step 1: Get all exchange+pair+market combinations with data
+	pairs, err := a.getActivePairs(ctx, start, end)
+	if err != nil {
+		return nil, fmt.Errorf("get active pairs: %w", err)
+	}
+
+	// Step 2: Normalize pairs and group by exchange
+	normPairMap := a.groupPairsByNormalized(pairs)
+
+	// Step 3: Get exchange fee map
+	feeMap, err := a.getExchangeFees(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("get exchange fees: %w", err)
+	}
+
+	// Step 4: Analyze cross-exchange opportunities
+	var opportunities []ArbOpportunity
+
+	for normPair, pairsByExch := range normPairMap {
+		// Only analyze if pair exists on 2+ exchanges
+		if len(pairsByExch) < 2 {
+			continue
+		}
+
+		// Compare each pair of exchanges
+		exchanges := make([]string, 0, len(pairsByExch))
+		for exchName := range pairsByExch {
+			exchanges = append(exchanges, exchName)
+		}
+		sort.Strings(exchanges)
+
+		for i := 0; i < len(exchanges); i++ {
+			for j := i + 1; j < len(exchanges); j++ {
+				exchAName := exchanges[i]
+				exchBName := exchanges[j]
+
+				for _, pairA := range pairsByExch[exchAName] {
+					for _, pairB := range pairsByExch[exchBName] {
+						opp, err := a.analyzeSpreadPair(ctx,
+							exchAName, pairA.ExchID, pairA.Pair, pairA.MarketType,
+							exchBName, pairB.ExchID, pairB.Pair, pairB.MarketType,
+							normPair,
+							feeMap,
+							start, end,
+						)
+						if err != nil {
+							a.logger.Warn("failed to analyze spread pair",
+								zap.String("exch_a", exchAName),
+								zap.String("pair_a", pairA.Pair),
+								zap.String("exch_b", exchBName),
+								zap.String("pair_b", pairB.Pair),
+								zap.Error(err),
+							)
+							continue
+						}
+
+						if opp != nil {
+							opportunities = append(opportunities, *opp)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	return opportunities, nil
+}
+
+// getActivePairs retrieves all exchange+pair+market combinations with data in the period
+func (a *ArbAnalyzer) getActivePairs(ctx context.Context, start, end time.Time) ([]activePair, error) {
+	query := `
+		SELECT DISTINCT
+			e.id,
+			e.name,
+			os.pair,
+			os.market_type
+		FROM orderbook_snapshots os
+		JOIN exchanges e ON e.id = os.exchange_id
+		WHERE os.ts_local >= $1 AND os.ts_local < $2
+		ORDER BY e.name, os.pair, os.market_type
+	`
+
+	rows, err := a.pool.Query(ctx, query, start, end)
+	if err != nil {
+		return nil, fmt.Errorf("query active pairs: %w", err)
+	}
+	defer rows.Close()
+
+	var pairs []activePair
+	for rows.Next() {
+		var p activePair
+		if err := rows.Scan(&p.ExchID, &p.ExchName, &p.Pair, &p.MarketType); err != nil {
+			return nil, fmt.Errorf("scan active pair: %w", err)
+		}
+		pairs = append(pairs, p)
+	}
+
+	return pairs, rows.Err()
+}
+
+// activePair is an internal struct for grouping
+type activePair struct {
+	ExchID     int
+	ExchName   string
+	Pair       string
+	MarketType string
+}
+
+// groupPairsByNormalized maps normalized pairs to their exchange variants
+func (a *ArbAnalyzer) groupPairsByNormalized(pairs []activePair) map[string]map[string][]activePair {
+	result := make(map[string]map[string][]activePair)
+
+	for _, p := range pairs {
+		norm := normalizeQuoteArb(p.Pair)
+		if result[norm] == nil {
+			result[norm] = make(map[string][]activePair)
+		}
+		result[norm][p.ExchName] = append(result[norm][p.ExchName], p)
+	}
+
+	return result
+}
+
+// getExchangeFees retrieves taker fees for all exchanges
+func (a *ArbAnalyzer) getExchangeFees(ctx context.Context) (map[int]float64, error) {
+	query := `
+		SELECT id, COALESCE(taker_fee_bps, 10) as taker_fee_bps
+		FROM exchanges
+	`
+
+	rows, err := a.pool.Query(ctx, query)
+	if err != nil {
+		return nil, fmt.Errorf("query exchange fees: %w", err)
+	}
+	defer rows.Close()
+
+	feeMap := make(map[int]float64)
+	for rows.Next() {
+		var id int
+		var fee float64
+		if err := rows.Scan(&id, &fee); err != nil {
+			return nil, fmt.Errorf("scan fee row: %w", err)
+		}
+		feeMap[id] = fee
+	}
+
+	return feeMap, rows.Err()
+}
+
+// analyzeSpreadPair analyzes spread between two exchange pairs
+func (a *ArbAnalyzer) analyzeSpreadPair(
+	ctx context.Context,
+	exchAName string, exchAID int, pairA, marketA string,
+	exchBName string, exchBID int, pairB, marketB string,
+	normPair string,
+	feeMap map[int]float64,
+	start, end time.Time,
+) (*ArbOpportunity, error) {
+	// Never compare same exchange with itself
+	if exchAID == exchBID {
+		return nil, nil
+	}
+
+	query := `
+		WITH
+		snaps_a AS (
+			SELECT
+				time_bucket('1 second', ts_local) AS bucket,
+				AVG(bid_price) as bid_price,
+				AVG(ask_price) as ask_price,
+				AVG(bid_depth_usd) as bid_depth_usd,
+				AVG(ask_depth_usd) as ask_depth_usd
+			FROM orderbook_snapshots
+			WHERE exchange_id = $1 AND pair = $2
+			  AND ts_local >= $5 AND ts_local < $6
+			  AND bid_price > 0 AND ask_price > 0
+			GROUP BY bucket
+		),
+		snaps_b AS (
+			SELECT
+				time_bucket('1 second', ts_local) AS bucket,
+				AVG(bid_price) as bid_price,
+				AVG(ask_price) as ask_price,
+				AVG(bid_depth_usd) as bid_depth_usd,
+				AVG(ask_depth_usd) as ask_depth_usd
+			FROM orderbook_snapshots
+			WHERE exchange_id = $3 AND pair = $4
+			  AND ts_local >= $5 AND ts_local < $6
+			  AND bid_price > 0 AND ask_price > 0
+			GROUP BY bucket
+		),
+		matched AS (
+			SELECT
+				(a.bid_price - b.ask_price) / NULLIF(b.ask_price, 0) * 10000 AS spread_ab,
+				(b.bid_price - a.ask_price) / NULLIF(a.ask_price, 0) * 10000 AS spread_ba,
+				a.bid_depth_usd AS depth_a,
+				b.bid_depth_usd AS depth_b
+			FROM snaps_a a
+			JOIN snaps_b b ON a.bucket = b.bucket
+			WHERE a.bid_price > 0 AND a.ask_price > 0
+			  AND b.bid_price > 0 AND b.ask_price > 0
+		)
+		SELECT
+			COALESCE(AVG(spread_ab), 0),
+			COALESCE(MAX(spread_ab), 0),
+			COUNT(*) FILTER (WHERE spread_ab > 0),
+			COALESCE(AVG(spread_ba), 0),
+			COALESCE(MAX(spread_ba), 0),
+			COUNT(*) FILTER (WHERE spread_ba > 0),
+			COALESCE(AVG(depth_a), 0),
+			COALESCE(AVG(depth_b), 0),
+			COUNT(*)
+		FROM matched
+	`
+
+	var spreadABMean, spreadABMax, spreadBAMean, spreadBAMax float64
+	var avgDepthA, avgDepthB float64
+	var spreadABCount, spreadBACount, totalMatched int64
+
+	err := a.pool.QueryRow(ctx, query,
+		exchAID, pairA,
+		exchBID, pairB,
+		start, end,
+	).Scan(
+		&spreadABMean, &spreadABMax, &spreadABCount,
+		&spreadBAMean, &spreadBAMax, &spreadBACount,
+		&avgDepthA, &avgDepthB,
+		&totalMatched,
+	)
+
+	if err != nil && err != pgx.ErrNoRows {
+		return nil, fmt.Errorf("query spread: %w", err)
+	}
+
+	if totalMatched == 0 {
+		return nil, nil // No matching data
+	}
+
+	// Calculate net spreads (after fees)
+	feeA := feeMap[exchAID]
+	feeB := feeMap[exchBID]
+
+	netAB := spreadABMean - feeA - feeB
+	netBA := spreadBAMean - feeA - feeB
+
+	// Filter: include if net > 0 in at least one direction OR max > 5 in at least one direction
+	if netAB <= 0 && netBA <= 0 && spreadABMax <= 5 && spreadBAMax <= 5 {
+		return nil, nil
+	}
+
+	minDepth := minFloat64(avgDepthA, avgDepthB)
+
+	opp := &ArbOpportunity{
+		NormPair:      normPair,
+		ExchAName:     exchAName,
+		ExchAMarket:   marketA,
+		ExchAPair:     pairA,
+		ExchAFee:      feeA,
+		ExchBName:     exchBName,
+		ExchBMarket:   marketB,
+		ExchBPair:     pairB,
+		ExchBFee:      feeB,
+		SpreadABMean:  spreadABMean,
+		SpreadABMax:   spreadABMax,
+		SpreadABCount: int(spreadABCount),
+		NetAB:         netAB,
+		SpreadBAMean:  spreadBAMean,
+		SpreadBAMax:   spreadBAMax,
+		SpreadBACount: int(spreadBACount),
+		NetBA:         netBA,
+		AvgDepthAUSD:  avgDepthA,
+		AvgDepthBUSD:  avgDepthB,
+		MinDepthUSD:   minDepth,
+		TotalMatched:  int(totalMatched),
+		Bidirectional: netAB > 0 && netBA > 0,
+		QuoteMismatch: isQuoteMismatch(pairA, pairB),
+		HedgeType:     hedgeType(marketA, marketB),
+	}
+
+	return opp, nil
+}
+
+// =============================================================================
+// Helper Functions
+// =============================================================================
+
+// normalizeQuoteArb converts pair quotes to normalized form for arb comparison.
+// "BTC/USDT", "BTC/USD", "BTC/USDC" -> "BTC/$"
+// "ETH/BTC" -> "ETH/BTC" (non-stablecoin quote)
+// Note: normalizeQuote() exists in unified_pair_selector.go — this is arb-specific.
+func normalizeQuoteArb(pair string) string {
+	re := regexp.MustCompile(`/(USDT|USDC|USD)$`)
+	return re.ReplaceAllString(pair, "/$")
+}
+
+// hedgeType determines the type of hedge
+func hedgeType(marketA, marketB string) string {
+	if marketA == "PERP" && marketB == "PERP" {
+		return "PERP↔PERP"
+	}
+	if marketA != marketB {
+		return "SPOT↔PERP"
+	}
+	return "SPOT↔SPOT ⚠️"
+}
+
+// isQuoteMismatch checks if two pairs have different quote assets
+func isQuoteMismatch(pairA, pairB string) bool {
+	parts := strings.Split(pairA, "/")
+	if len(parts) != 2 {
+		return false
+	}
+	quoteA := parts[1]
+
+	parts = strings.Split(pairB, "/")
+	if len(parts) != 2 {
+		return false
+	}
+	quoteB := parts[1]
+
+	return quoteA != quoteB
+}
+
+// maxFloat64 returns the maximum of two float64 values
+func maxFloat64(a, b float64) float64 {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+// minFloat64 returns the minimum of two float64 values
+func minFloat64(a, b float64) float64 {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+// countUniquePairs returns the number of unique normalized pairs analyzed
+func countUniquePairs(opps []ArbOpportunity) int {
+	pairSet := make(map[string]bool)
+	for _, opp := range opps {
+		pairSet[opp.NormPair] = true
+	}
+	return len(pairSet)
+}
