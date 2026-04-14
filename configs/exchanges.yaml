@@ -320,5 +320,194 @@ exchanges:
       BTC-USDT: BTC/USDT
       ETH-USDT: ETH/USDT
 
+  # --- AscendEX Spot & Perp ---
+  # AscendEX (formerly BitMax) — weak exchange with poor API docs.
+  # WS uses JSON messages with "m":"depth" format.
+  # Perpetual symbols use "-PERP" suffix: "BTC-PERP"
+  - slug: ascendex
+    name: AscendEX
+    type: CEX
+    parser: ascendex
+    rate_limit_ms: 100
+    rest_url: "https://ascendex.com"
+    markets:
+      spot:
+        pair_selection:
+          mode: dynamic
+          max_pairs: 20
+          exclude_top_n: 5
+          quote_filter: "USDT"
+          min_volume_usd: 10000
+        pairs:
+          - BTC/USDT
+          - ETH/USDT
+        ws_endpoint: "wss://ascendex.com/1/api/pro/v1/stream"
+      perp:
+        pair_selection:
+          mode: dynamic
+          max_pairs: 15
+          exclude_top_n: 0
+          quote_filter: "USDT"
+          min_volume_usd: 10000
+        pairs:
+          - BTC/USDT
+          - ETH/USDT
+        ws_endpoint: "wss://ascendex.com/1/api/pro/v2/stream"
+    symbol_map:
+      BTC/USDT: BTC/USDT
+      ETH/USDT: ETH/USDT
+
+  # --- Toobit Spot & Perp ---
+  # Toobit — small exchange, Binance-like API.
+  # WS uses depth topic with snapshot/delta.
+  # Same WS endpoint for spot and perp.
+  - slug: toobit
+    name: Toobit
+    type: CEX
+    parser: toobit
+    rate_limit_ms: 100
+    rest_url: "https://api.toobit.com"
+    markets:
+      spot:
+        pair_selection:
+          mode: dynamic
+          max_pairs: 20
+          exclude_top_n: 5
+          quote_filter: "USDT"
+          min_volume_usd: 10000
+        pairs:
+          - BTC/USDT
+          - ETH/USDT
+        ws_endpoint: "wss://stream.toobit.com/quote/ws/v1"
+      perp:
+        pair_selection:
+          mode: dynamic
+          max_pairs: 15
+          exclude_top_n: 0
+          quote_filter: "USDT"
+          min_volume_usd: 10000
+        pairs:
+          - BTC/USDT
+          - ETH/USDT
+        ws_endpoint: "wss://stream.toobit.com/quote/ws/v1"
+    symbol_map:
+      BTCUSDT: BTC/USDT
+      ETHUSDT: ETH/USDT
+
+  # --- Pionex Spot ---
+  # Pionex — grid trading platform, spot only.
+  # WS uses DEPTH topic with SNAPSHOT/UPDATE types.
+  - slug: pionex
+    name: Pionex
+    type: CEX
+    parser: pionex
+    rate_limit_ms: 100
+    rest_url: "https://api.pionex.com"
+    markets:
+      spot:
+        pair_selection:
+          mode: dynamic
+          max_pairs: 20
+          exclude_top_n: 5
+          quote_filter: "USDT"
+          min_volume_usd: 10000
+        pairs:
+          - BTC/USDT
+          - ETH/USDT
+        ws_endpoint: "wss://ws.pionex.com/wsPub"
+    symbol_map:
+      BTC_USDT: BTC/USDT
+      ETH_USDT: ETH/USDT
+
+  # --- EXMO Spot ---
+  # EXMO — Eastern European exchange (CIS markets).
+  # WS uses topic-based format with snapshots and updates channels.
+  # Spot only — no perpetuals.
+  - slug: exmo
+    name: EXMO
+    type: CEX
+    parser: exmo
+    rate_limit_ms: 100
+    rest_url: "https://api.exmo.com"
+    markets:
+      spot:
+        pair_selection:
+          mode: dynamic
+          max_pairs: 20
+          exclude_top_n: 5
+          quote_filter: "USDT"
+          min_volume_usd: 5000
+        pairs:
+          - BTC/USDT
+          - ETH/USDT
+        ws_endpoint: "wss://ws-api.exmo.com:443/v1/public"
+    symbol_map:
+      BTC_USDT: BTC/USDT
+      ETH_USDT: ETH/USDT
+
+  # --- BTSE Spot & Perp ---
+  # BTSE — mid-tier exchange with spot + futures.
+  # WS uses orderBookL2Api topic. Perp symbols have "_0" suffix.
+  - slug: btse
+    name: BTSE
+    type: CEX
+    parser: btse
+    rate_limit_ms: 100
+    rest_url: "https://api.btse.com"
+    markets:
+      spot:
+        pair_selection:
+          mode: dynamic
+          max_pairs: 20
+          exclude_top_n: 5
+          quote_filter: "USDT"
+          min_volume_usd: 10000
+        pairs:
+          - BTC/USDT
+          - ETH/USDT
+        ws_endpoint: "wss://ws.btse.com/ws/oss/spot"
+      perp:
+        pair_selection:
+          mode: dynamic
+          max_pairs: 15
+          exclude_top_n: 0
+          quote_filter: "USD"
+          min_volume_usd: 10000
+        pairs:
+          - BTC/USD
+          - ETH/USD
+        ws_endpoint: "wss://ws.btse.com/ws/oss/futures"
+    symbol_map:
+      BTC-USDT: BTC/USDT
+      ETH-USDT: ETH/USDT
+
+  # --- Drift Protocol Perp ---
+  # Drift — Solana DEX with perpetual markets.
+  # WS uses DLOB (Decentralized Limit Order Book) WebSocket.
+  # Perp only — no traditional spot book.
+  - slug: drift
+    name: Drift
+    type: DEX
+    parser: drift
+    rate_limit_ms: 100
+    rest_url: "https://dlob.drift.trade"
+    markets:
+      perp:
+        pair_selection:
+          mode: dynamic
+          max_pairs: 15
+          exclude_top_n: 0
+          quote_filter: "USD"
+          min_volume_usd: 10000
+        pairs:
+          - SOL/USD
+          - BTC/USD
+          - ETH/USD
+        ws_endpoint: "wss://dlob.drift.trade/ws"
+    symbol_map:
+      SOL-PERP: SOL/USD
+      BTC-PERP: BTC/USD
+      ETH-PERP: ETH/USD
+
   # --- Arkham — DISABLED (zero volume on all pairs) ---
   # - slug: arkham

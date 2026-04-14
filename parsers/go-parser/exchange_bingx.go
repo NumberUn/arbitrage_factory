@@ -119,6 +119,13 @@ func (p *BingXSpotParser) ParseMessage(data []byte, pair string) (*RawOrderbook,
 		return nil, fmt.Errorf("bingx spot decompress: %w", err)
 	}
 
+	// Log decompressed message for debugging
+	preview := string(decompressed)
+	if len(preview) > 300 {
+		preview = preview[:300]
+	}
+	fmt.Printf("BINGX_SPOT_MSG: pair=%s len=%d content=%s\n", pair, len(decompressed), preview)
+
 	// Parse the decompressed JSON
 	var msg BingXWsMessage
 	if err := json.Unmarshal(decompressed, &msg); err != nil {
@@ -319,13 +326,23 @@ func (p *BingXPerpParser) ParseMessage(data []byte, pair string) (*RawOrderbook,
 	if len(preview) > 300 {
 		preview = preview[:300]
 	}
-	fmt.Printf("BINGX_PERP_MSG: %s\n", preview)
+	fmt.Printf("BINGX_PERP_MSG: pair=%s len=%d content=%s\n", pair, len(decompressed), preview)
 
 	// Parse the decompressed JSON (swap format)
 	var msg BingXSwapWsMessage
 	if err := json.Unmarshal(decompressed, &msg); err != nil {
+		// Try to parse as generic message to see what we're dealing with
+		var genericMsg map[string]interface{}
+		if genericErr := json.Unmarshal(decompressed, &genericMsg); genericErr == nil {
+			fmt.Printf("BINGX_PERP_GENERIC: failed to unmarshal as BingXSwapWsMessage, keys=%v\n", getMapKeys(genericMsg))
+		} else {
+			fmt.Printf("BINGX_PERP_UNMARSHAL: failed to parse as JSON, err=%v\n", err)
+		}
 		return nil, fmt.Errorf("bingx perp unmarshal: %w", err)
 	}
+
+	// Log DataType value for debugging
+	fmt.Printf("BINGX_PERP_DATATYPE: value=%s code=%d\n", msg.DataType, msg.Code)
 
 	// Only process market.depth messages
 	if !strings.Contains(msg.DataType, "market.depth.") {
@@ -337,6 +354,8 @@ func (p *BingXPerpParser) ParseMessage(data []byte, pair string) (*RawOrderbook,
 				return p.parseSpotStyleDepth(&spotDepth, pair)
 			}
 		}
+		// Not a depth message (likely subscription ack or error response)
+		fmt.Printf("BINGX_PERP_NOT_DEPTH: dataType=%s is not market.depth message\n", msg.DataType)
 		return nil, nil
 	}
 
@@ -466,6 +485,15 @@ func parseSwapFloat(v interface{}) float64 {
 	default:
 		return 0
 	}
+}
+
+// getMapKeys extracts keys from a map[string]interface{} for logging
+func getMapKeys(m map[string]interface{}) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	return keys
 }
 
 // GetWSURL returns the WebSocket URL for BingX perpetuals

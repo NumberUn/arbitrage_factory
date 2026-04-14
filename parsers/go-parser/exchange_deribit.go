@@ -312,16 +312,26 @@ func parseDeribitEntry(entry []interface{}) (string, string, float64, bool) {
 
 // buildRawOrderbook converts the internal deribitBook state to a RawOrderbook.
 // Sorts bids (descending) and asks (ascending).
+//
+// IMPORTANT: Deribit inverse perpetuals (BTC-PERPETUAL, ETH-PERPETUAL, etc.)
+// report the "amount" field in USD, NOT in coins/contracts.
+// Example: amount=224770 means $224,770 USD, not 224770 BTC.
+// We convert USD amount → coin quantity here so that calcWeightedSide's
+// formula (price × qty = depthUSD) produces correct results.
+// Without this conversion: 85000 × 224770 = $19.1B (absurdly wrong).
+// With conversion: qty = 224770/85000 = 2.644 BTC, depth = 85000 × 2.644 = $224,770 (correct).
 func (p *DeribitPerpParser) buildRawOrderbook(book *deribitBook, pair string, tsMs int64) *RawOrderbook {
 	// Build bids slice and sort by price descending
 	bids := make([]OrderLevel, 0, len(book.bids))
-	for priceStr, qty := range book.bids {
+	for priceStr, usdQty := range book.bids {
 		price, err := strconv.ParseFloat(priceStr, 64)
-		if err != nil {
+		if err != nil || price <= 0 {
 			continue
 		}
-		if qty > 0 {
-			bids = append(bids, OrderLevel{Price: price, Qty: qty})
+		if usdQty > 0 {
+			// Convert USD amount to coin quantity: coinQty = usdAmount / price
+			coinQty := usdQty / price
+			bids = append(bids, OrderLevel{Price: price, Qty: coinQty})
 		}
 	}
 	sort.Slice(bids, func(i, j int) bool {
@@ -330,13 +340,15 @@ func (p *DeribitPerpParser) buildRawOrderbook(book *deribitBook, pair string, ts
 
 	// Build asks slice and sort by price ascending
 	asks := make([]OrderLevel, 0, len(book.asks))
-	for priceStr, qty := range book.asks {
+	for priceStr, usdQty := range book.asks {
 		price, err := strconv.ParseFloat(priceStr, 64)
-		if err != nil {
+		if err != nil || price <= 0 {
 			continue
 		}
-		if qty > 0 {
-			asks = append(asks, OrderLevel{Price: price, Qty: qty})
+		if usdQty > 0 {
+			// Convert USD amount to coin quantity: coinQty = usdAmount / price
+			coinQty := usdQty / price
+			asks = append(asks, OrderLevel{Price: price, Qty: coinQty})
 		}
 	}
 	sort.Slice(asks, func(i, j int) bool {

@@ -432,6 +432,18 @@ func runExchangeParser(
 		parser = &CoinExSpotParser{}
 	case "whitebit":
 		parser = NewWhiteBITSpotParser()
+	case "pionex":
+		parser = NewPionexSpotParser()
+	case "ascendex":
+		parser = NewAscendEXSpotParser()
+	case "btse":
+		parser = NewBTSESpotParser()
+	case "toobit":
+		parser = NewToobitSpotParser()
+	case "exmo":
+		parser = NewEXMOSpotParser()
+	case "drift":
+		parser = NewDriftPerpParser()
 	case "bingx":
 		parser = &BingXSpotParser{}
 	case "arkham":
@@ -502,6 +514,12 @@ func connectAndParse(
 					marketParser = &CoinExFuturesParser{}
 				case "whitebit":
 					marketParser = NewWhiteBITPerpParser()
+				case "ascendex":
+					marketParser = NewAscendEXPerpParser()
+				case "btse":
+					marketParser = NewBTSEPerpParser()
+				case "toobit":
+					marketParser = NewToobitPerpParser()
 				}
 			}
 
@@ -634,6 +652,15 @@ func connectAndParseMarket(
 			marketParser = NewWhiteBITPerpParser()
 		case "deribit":
 			// Deribit default parser is already perp, no swap needed
+			marketParser = parser
+		case "ascendex":
+			marketParser = NewAscendEXPerpParser()
+		case "btse":
+			marketParser = NewBTSEPerpParser()
+		case "toobit":
+			marketParser = NewToobitPerpParser()
+		case "drift":
+			// Drift is perp-only, main parser is already correct
 			marketParser = parser
 		case "arkham":
 			// Arkham uses HTTP polling for perps
@@ -1436,6 +1463,16 @@ func parseDepthMessage(
 			decompressed, readErr := io.ReadAll(gzReader)
 			gzReader.Close()
 			if readErr == nil && len(decompressed) > 0 {
+				// Log decompressed content for BingX to diagnose routing issues
+				switch parser.(type) {
+				case *BingXSpotParser, *BingXPerpParser:
+					preview := string(decompressed)
+					if len(preview) > 300 {
+						preview = preview[:300]
+					}
+					fmt.Printf("BINGX_GZIP_DECOMPRESSED: len=%d content=%s\n", len(decompressed), preview)
+				}
+
 				// BingX sends gzip-compressed "Ping" text — respond with "Pong"
 				if trimmed := bytes.TrimSpace(decompressed); string(trimmed) == "Ping" {
 					select {
@@ -1450,7 +1487,18 @@ func parseDepthMessage(
 					DataType string `json:"dataType"`
 				}
 				if err := json.Unmarshal(decompressed, &bingxMsg); err == nil {
-					if strings.Contains(bingxMsg.DataType, "@depth") {
+					if bingxMsg.DataType == "" {
+						// DataType is empty — might be subscription ack or other control message
+						switch parser.(type) {
+						case *BingXSpotParser, *BingXPerpParser:
+							// Try to extract any available info for logging
+							var allFields map[string]interface{}
+							if jsonErr := json.Unmarshal(decompressed, &allFields); jsonErr == nil {
+								fmt.Printf("BINGX_EMPTY_DATATYPE: has_keys=%d first_key_sample=%s\n",
+									len(allFields), fmt.Sprintf("%v", allFields))
+							}
+						}
+					} else if strings.Contains(bingxMsg.DataType, "@depth") {
 						// Spot format: "BTC-USDT@depth" → extract "BTC-USDT"
 						symbol := strings.Split(bingxMsg.DataType, "@")[0]
 						for _, p := range pairs {
@@ -1464,13 +1512,42 @@ func parseDepthMessage(
 						parts := strings.Split(bingxMsg.DataType, ".")
 						if len(parts) >= 3 {
 							symbol := parts[2] // "BTC-USDT"
+							// Log symbol matching for BingX perp
+							switch parser.(type) {
+							case *BingXPerpParser:
+								fmt.Printf("BINGX_SWAP_SYMBOL: extracted=%s from_datatype=%s pairs_sample=%v\n",
+									symbol, bingxMsg.DataType, firstN(pairs, 3))
+							}
 							for _, p := range pairs {
 								if parser.GetPairSymbol(p) == symbol {
 									rawOB, err := parser.ParseMessage(data, p)
 									return p, rawOB, err
 								}
 							}
+							// Symbol extracted but no matching pair found
+							switch parser.(type) {
+							case *BingXPerpParser:
+								fmt.Printf("BINGX_SWAP_NO_MATCH: symbol=%s not found in subscribed pairs\n", symbol)
+							}
+						} else {
+							// market.depth found but parts split doesn't have 3+ elements
+							switch parser.(type) {
+							case *BingXPerpParser:
+								fmt.Printf("BINGX_SWAP_PARSE_FAIL: datatype=%s split_len=%d\n", bingxMsg.DataType, len(parts))
+							}
 						}
+					} else {
+						// DataType doesn't match any known format
+						switch parser.(type) {
+						case *BingXSpotParser, *BingXPerpParser:
+							fmt.Printf("BINGX_UNKNOWN_TYPE: datatype=%s\n", bingxMsg.DataType)
+						}
+					}
+				} else {
+					// JSON unmarshal failed
+					switch parser.(type) {
+					case *BingXSpotParser, *BingXPerpParser:
+						fmt.Printf("BINGX_UNMARSHAL_ERR: failed to parse decompressed as BingXMsg, err=%v\n", err)
 					}
 				}
 				return "", nil, nil
@@ -1489,6 +1566,104 @@ func parseDepthMessage(
 			if parser.GetPairSymbol(p) == arkhamMsg.Symbol {
 				rawOB, err := parser.ParseMessage(data, p)
 				return p, rawOB, err
+			}
+		}
+		return "", nil, nil
+	}
+
+	// Step 3h: BTSE format: {"topic":"orderBookL2Api:BTC-USDT","data":{"symbol":"BTC-USDT",...}}
+	// BTSE embeds the symbol inside data.symbol (not at top level).
+	var btseMsg struct {
+		Topic string `json:"topic"`
+		Data  struct {
+			Symbol string `json:"symbol"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(data, &btseMsg); err == nil && strings.Contains(btseMsg.Topic, "orderBook") && btseMsg.Data.Symbol != "" {
+		for _, p := range pairs {
+			if parser.GetPairSymbol(p) == btseMsg.Data.Symbol {
+				rawOB, err := parser.ParseMessage(data, p)
+				return p, rawOB, err
+			}
+		}
+		return "", nil, nil
+	}
+
+	// Step 3i: Toobit format: {"topic":"depth","symbol":"BTCUSDT","data":[...],"f":true}
+	var toobitMsg struct {
+		Topic  string `json:"topic"`
+		Symbol string `json:"symbol"`
+	}
+	if err := json.Unmarshal(data, &toobitMsg); err == nil && toobitMsg.Topic == "depth" && toobitMsg.Symbol != "" {
+		for _, p := range pairs {
+			if parser.GetPairSymbol(p) == toobitMsg.Symbol {
+				rawOB, err := parser.ParseMessage(data, p)
+				return p, rawOB, err
+			}
+		}
+		return "", nil, nil
+	}
+
+	// Step 3j: Pionex format: {"topic":"DEPTH","symbol":"BTC_USDT","type":"SNAPSHOT",...}
+	var pionexMsg struct {
+		Topic  string `json:"topic"`
+		Symbol string `json:"symbol"`
+	}
+	if err := json.Unmarshal(data, &pionexMsg); err == nil && pionexMsg.Topic == "DEPTH" && pionexMsg.Symbol != "" {
+		for _, p := range pairs {
+			if parser.GetPairSymbol(p) == pionexMsg.Symbol {
+				rawOB, err := parser.ParseMessage(data, p)
+				return p, rawOB, err
+			}
+		}
+		return "", nil, nil
+	}
+
+	// Step 3k: Drift format: {"type":"orderbook","channel":"orderbook","market":"SOL-PERP",...}
+	var driftMsg struct {
+		Type    string `json:"type"`
+		Channel string `json:"channel"`
+		Market  string `json:"market"`
+	}
+	if err := json.Unmarshal(data, &driftMsg); err == nil && driftMsg.Type == "orderbook" && driftMsg.Channel == "orderbook" && driftMsg.Market != "" {
+		for _, p := range pairs {
+			if parser.GetPairSymbol(p) == driftMsg.Market {
+				rawOB, err := parser.ParseMessage(data, p)
+				return p, rawOB, err
+			}
+		}
+		return "", nil, nil
+	}
+
+	// Step 3k: AscendEX format: {"m":"depth","symbol":"BTC/USDT","data":{...}}
+	var ascendexMsg struct {
+		M      string `json:"m"`
+		Symbol string `json:"symbol"`
+	}
+	if err := json.Unmarshal(data, &ascendexMsg); err == nil && ascendexMsg.M == "depth" && ascendexMsg.Symbol != "" {
+		for _, p := range pairs {
+			if parser.GetPairSymbol(p) == ascendexMsg.Symbol {
+				rawOB, err := parser.ParseMessage(data, p)
+				return p, rawOB, err
+			}
+		}
+		return "", nil, nil
+	}
+
+	// Step 3l: EXMO format: {"topic":"spot/order_book_snapshots:BTC_USDT","event":"update",...}
+	// EXMO embeds the symbol in the topic string after a colon separator.
+	var exmoMsg struct {
+		Topic string `json:"topic"`
+		Event string `json:"event"`
+	}
+	if err := json.Unmarshal(data, &exmoMsg); err == nil && exmoMsg.Event == "update" && strings.Contains(exmoMsg.Topic, "order_book") {
+		if parts := strings.Split(exmoMsg.Topic, ":"); len(parts) >= 2 {
+			symbol := parts[1]
+			for _, p := range pairs {
+				if parser.GetPairSymbol(p) == symbol {
+					rawOB, err := parser.ParseMessage(data, p)
+					return p, rawOB, err
+				}
 			}
 		}
 		return "", nil, nil
