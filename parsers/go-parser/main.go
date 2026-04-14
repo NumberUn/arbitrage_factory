@@ -1450,41 +1450,77 @@ func parseDepthMessage(
 		return "", nil, nil
 	}
 
-	// Step 3f-zlib: CoinEx v2 sends zlib-compressed (deflate) messages.
-	// Zlib header: 0x78 (CMF) followed by 0x01/0x5E/0x9C/0xDA (FLG).
-	// After decompression, re-run parseDepthMessage on the JSON result.
-	if len(data) > 2 && data[0] == 0x78 && (data[1] == 0x01 || data[1] == 0x5e || data[1] == 0x9c || data[1] == 0xda) {
-		zlibReader, zlibErr := zlib.NewReader(bytes.NewReader(data))
-		if zlibErr == nil {
-			decompressed, readErr := io.ReadAll(zlibReader)
-			zlibReader.Close()
-			if readErr == nil && len(decompressed) > 0 {
-				fmt.Printf("COINEX_ZLIB: decompressed %d→%d bytes: %.200s\n", len(data), len(decompressed), string(decompressed))
-				return parseDepthMessage(decompressed, pairs, parser, log, writeBack)
+	// Step 3f-coinex: CoinEx v2 binary message decompression.
+	// CoinEx docs say RFC7692 deflate but server may not negotiate the extension,
+	// sending app-level compressed data instead. Try ALL methods in order:
+	// 1. zlib (0x78 header)
+	// 2. gzip (0x1f 0x8b header)
+	// 3. raw deflate (any binary)
+	// Only for binary data that isn't already JSON.
+	if len(data) > 2 && data[0] != '{' && data[0] != '[' {
+		var decompressed []byte
+		var method string
+
+		// Try 1: zlib (0x78 header)
+		if data[0] == 0x78 {
+			zlibReader, zlibErr := zlib.NewReader(bytes.NewReader(data))
+			if zlibErr == nil {
+				d, readErr := io.ReadAll(zlibReader)
+				zlibReader.Close()
+				if readErr == nil && len(d) > 0 {
+					decompressed = d
+					method = "zlib"
+				}
 			}
 		}
-	}
 
-	// Step 3f-deflate: Raw deflate (no zlib/gzip header).
-	// CoinEx v2 may send raw deflate data when permessage-deflate is not negotiated.
-	// Try raw deflate on any binary data that isn't JSON, gzip, or zlib.
-	if len(data) > 2 && data[0] != '{' && data[0] != '[' && !(data[0] == 0x1f && data[1] == 0x8b) && !(data[0] == 0x78) {
-		deflateReader := flate.NewReader(bytes.NewReader(data))
-		decompressed, readErr := io.ReadAll(deflateReader)
-		deflateReader.Close()
-		if readErr == nil && len(decompressed) > 2 && (decompressed[0] == '{' || decompressed[0] == '[') {
-			fmt.Printf("COINEX_DEFLATE: raw deflate %d→%d bytes: %.200s\n", len(data), len(decompressed), string(decompressed))
+		// Try 2: gzip (0x1f 0x8b header) — CoinEx may use gzip at app level
+		if decompressed == nil && len(data) > 2 && data[0] == 0x1f && data[1] == 0x8b {
+			gzReader, gzErr := gzip.NewReader(bytes.NewReader(data))
+			if gzErr == nil {
+				d, readErr := io.ReadAll(gzReader)
+				gzReader.Close()
+				if readErr == nil && len(d) > 0 {
+					decompressed = d
+					method = "gzip"
+				}
+			}
+		}
+
+		// Try 3: raw deflate (no header)
+		if decompressed == nil {
+			deflateReader := flate.NewReader(bytes.NewReader(data))
+			d, readErr := io.ReadAll(deflateReader)
+			deflateReader.Close()
+			if readErr == nil && len(d) > 2 && (d[0] == '{' || d[0] == '[') {
+				decompressed = d
+				method = "raw-deflate"
+			}
+		}
+
+		if decompressed != nil && len(decompressed) > 0 && (decompressed[0] == '{' || decompressed[0] == '[') {
+			switch parser.(type) {
+			case *CoinExSpotParser, *CoinExFuturesParser:
+				fmt.Printf("COINEX_%s: decompressed %d→%d bytes: %.200s\n",
+					strings.ToUpper(method), len(data), len(decompressed), string(decompressed))
+			}
 			return parseDepthMessage(decompressed, pairs, parser, log, writeBack)
 		}
-		// If raw deflate failed, log the first bytes for diagnosis
+
+		// None of the decompression methods worked — log hex dump for diagnosis
 		switch parser.(type) {
 		case *CoinExSpotParser, *CoinExFuturesParser:
 			hexPreview := ""
-			for i := 0; i < len(data) && i < 16; i++ {
+			for i := 0; i < len(data) && i < 32; i++ {
 				hexPreview += fmt.Sprintf("%02x ", data[i])
 			}
-			fmt.Printf("COINEX_BINARY: len=%d hex=[%s] deflate_err=%v deflate_len=%d\n",
-				len(data), hexPreview, readErr, len(decompressed))
+			// Also try interpreting as text (maybe it's a pong or error in text form)
+			textPreview := string(data)
+			if len(textPreview) > 200 {
+				textPreview = textPreview[:200]
+			}
+			fmt.Printf("COINEX_BINARY_UNKNOWN: len=%d hex=[%s] text=[%s]\n",
+				len(data), hexPreview, textPreview)
 		}
 	}
 

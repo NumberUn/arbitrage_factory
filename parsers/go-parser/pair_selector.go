@@ -941,9 +941,10 @@ func (ps *PairSelector) fetchAscendEXTickers() ([]tickerInfo, error) {
 		return nil, err
 	}
 
-	// AscendEX returns: {"code":"0","data":[{"symbol":"BTC/USDT","volume":"0.015","close":"67000",...}, ...]}
+	// AscendEX returns: {"code":0,"data":[{"symbol":"BTC/USDT","volume":"0.015","close":"67000",...}, ...]}
+	// Note: "code" is a JSON number (0), NOT a string — use json.Number to handle both
 	var resp struct {
-		Code string `json:"code"`
+		Code json.Number `json:"code"`
 		Data []struct {
 			Symbol string `json:"symbol"` // "BTC/USDT"
 			Volume string `json:"volume"` // 24h volume in BASE asset (e.g. BTC amount)
@@ -954,7 +955,7 @@ func (ps *PairSelector) fetchAscendEXTickers() ([]tickerInfo, error) {
 		return nil, fmt.Errorf("ascendex spot unmarshal: %w", err)
 	}
 
-	fmt.Printf("ASCENDEX_TICKER_SPOT: code=%s data_count=%d\n", resp.Code, len(resp.Data))
+	fmt.Printf("ASCENDEX_TICKER_SPOT: code=%s data_count=%d\n", resp.Code.String(), len(resp.Data))
 	if len(resp.Data) > 0 {
 		fmt.Printf("ASCENDEX_TICKER_SPOT: first_item symbol=%s volume=%s close=%s\n",
 			resp.Data[0].Symbol, resp.Data[0].Volume, resp.Data[0].Close)
@@ -980,33 +981,36 @@ func (ps *PairSelector) fetchAscendEXTickers() ([]tickerInfo, error) {
 	return tickers, nil
 }
 
-// fetchAscendEXPerpTickers fetches from AscendEX /api/pro/v2/ticker (perpetual)
+// fetchAscendEXPerpTickers fetches from AscendEX /api/pro/v2/futures/ticker (perpetual)
 // Perpetuals use "BTC-PERP" format and must be converted to canonical "BTC/USDT".
-// AscendEX perp "volume" may also be base volume — multiply by close price.
+// AscendEX perp volume field is "baseVol" (base asset volume) — multiply by close price.
 func (ps *PairSelector) fetchAscendEXPerpTickers() ([]tickerInfo, error) {
-	endpoint := ps.restURL + "/api/pro/v2/ticker"
+	endpoint := ps.restURL + "/api/pro/v2/futures/ticker"
 	body, err := ps.httpGet(endpoint)
 	if err != nil {
 		return nil, err
 	}
 
-	// AscendEX perpetuals: {"code":"0","data":[{"symbol":"BTC-PERP","volume":"0.015","close":"67000",...}, ...]}
+	// AscendEX futures: {"code":0,"data":[{"symbol":"BTC-PERP","baseVol":"0.015","close":"67000",...}, ...]}
+	// Note: "code" is a JSON number (0), NOT a string — use json.Number
+	// Note: futures uses "baseVol" not "volume"
 	var resp struct {
-		Code string `json:"code"`
+		Code json.Number `json:"code"`
 		Data []struct {
-			Symbol string `json:"symbol"` // "BTC-PERP"
-			Volume string `json:"volume"` // 24h volume (may be base asset)
-			Close  string `json:"close"`  // last traded / mark price
+			Symbol  string `json:"symbol"`  // "BTC-PERP"
+			BaseVol string `json:"baseVol"` // 24h volume in base asset
+			Volume  string `json:"volume"`  // fallback — try both field names
+			Close   string `json:"close"`   // last traded / mark price
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(body, &resp); err != nil {
 		return nil, fmt.Errorf("ascendex perp unmarshal: %w", err)
 	}
 
-	fmt.Printf("ASCENDEX_TICKER_PERP: code=%s data_count=%d\n", resp.Code, len(resp.Data))
+	fmt.Printf("ASCENDEX_TICKER_PERP: code=%s data_count=%d\n", resp.Code.String(), len(resp.Data))
 	if len(resp.Data) > 0 {
-		fmt.Printf("ASCENDEX_TICKER_PERP: first_item symbol=%s volume=%s close=%s\n",
-			resp.Data[0].Symbol, resp.Data[0].Volume, resp.Data[0].Close)
+		fmt.Printf("ASCENDEX_TICKER_PERP: first_item symbol=%s baseVol=%s volume=%s close=%s\n",
+			resp.Data[0].Symbol, resp.Data[0].BaseVol, resp.Data[0].Volume, resp.Data[0].Close)
 	}
 
 	var tickers []tickerInfo
@@ -1016,7 +1020,12 @@ func (ps *PairSelector) fetchAscendEXPerpTickers() ([]tickerInfo, error) {
 			continue
 		}
 
-		baseVol, _ := strconv.ParseFloat(item.Volume, 64)
+		// Prefer baseVol, fall back to volume
+		volStr := item.BaseVol
+		if volStr == "" || volStr == "0" {
+			volStr = item.Volume
+		}
+		baseVol, _ := strconv.ParseFloat(volStr, 64)
 		closePrice, _ := strconv.ParseFloat(item.Close, 64)
 		// Estimate quote volume = base volume * close price
 		quoteVol := baseVol
