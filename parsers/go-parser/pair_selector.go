@@ -138,6 +138,16 @@ func (ps *PairSelector) fetchTickers() ([]tickerInfo, error) {
 		return ps.fetchBitMEXTickers()
 	case "hyperliquid":
 		return ps.fetchHyperliquidTickers()
+	case "deribit":
+		return ps.fetchDeribitTickers()
+	case "coinex":
+		return ps.fetchCoinExTickers()
+	case "whitebit":
+		return ps.fetchWhiteBITTickers()
+	case "bingx":
+		return ps.fetchBingXTickers()
+	case "arkham":
+		return nil, fmt.Errorf("arkham does not support dynamic pair selection yet")
 	default:
 		return nil, fmt.Errorf("unsupported exchange for dynamic selection: %s", ps.parserSlug)
 	}
@@ -458,6 +468,148 @@ func (ps *PairSelector) fetchHyperliquidSpotTickers() ([]tickerInfo, error) {
 	}
 
 	return result, nil
+}
+
+// fetchDeribitTickers fetches from Deribit public/get_instruments + ticker
+// Deribit requires currency-specific queries, so we query BTC, ETH, SOL
+func (ps *PairSelector) fetchDeribitTickers() ([]tickerInfo, error) {
+	currencies := []string{"BTC", "ETH", "SOL", "XRP", "DOGE", "AVAX", "MATIC", "LINK", "ADA", "DOT"}
+	var tickers []tickerInfo
+
+	for _, currency := range currencies {
+		endpoint := fmt.Sprintf("%s/api/v2/public/get_book_summary_by_currency?currency=%s&kind=future", ps.restURL, currency)
+		body, err := ps.httpGet(endpoint)
+		if err != nil {
+			ps.logger.Debug("deribit ticker fetch failed for currency", zap.String("currency", currency), zap.Error(err))
+			continue
+		}
+
+		var resp struct {
+			Result []struct {
+				InstrumentName string  `json:"instrument_name"`
+				Volume         float64 `json:"volume"`
+				MarkPrice      float64 `json:"mark_price"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal(body, &resp); err != nil {
+			continue
+		}
+
+		for _, item := range resp.Result {
+			if !strings.HasSuffix(item.InstrumentName, "-PERPETUAL") {
+				continue
+			}
+			base := strings.TrimSuffix(item.InstrumentName, "-PERPETUAL")
+			pair := base + "/USD"
+			vol := item.Volume * item.MarkPrice // convert coin volume to USD notional
+			tickers = append(tickers, tickerInfo{pair: pair, quoteVolume: vol})
+		}
+	}
+
+	if len(tickers) == 0 {
+		return nil, fmt.Errorf("no deribit perpetual tickers found")
+	}
+	return tickers, nil
+}
+
+// fetchCoinExTickers fetches from CoinEx /v2/spot/ticker (all markets)
+func (ps *PairSelector) fetchCoinExTickers() ([]tickerInfo, error) {
+	endpoint := ps.restURL + "/v2/spot/ticker"
+	body, err := ps.httpGet(endpoint)
+	if err != nil {
+		return nil, err
+	}
+
+	var resp struct {
+		Data []struct {
+			Market string `json:"market"` // "BTCUSDT"
+			Value  string `json:"value"`  // 24h volume in quote
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return nil, fmt.Errorf("coinex unmarshal: %w", err)
+	}
+
+	var tickers []tickerInfo
+	for _, item := range resp.Data {
+		vol, _ := strconv.ParseFloat(item.Value, 64)
+		// Convert BTCUSDT → BTC/USDT by finding quote suffix
+		pair := coinexSymbolToCanonical(item.Market)
+		if pair == "" {
+			continue
+		}
+		tickers = append(tickers, tickerInfo{pair: pair, quoteVolume: vol})
+	}
+	return tickers, nil
+}
+
+// coinexSymbolToCanonical converts "BTCUSDT" → "BTC/USDT"
+func coinexSymbolToCanonical(symbol string) string {
+	quotes := []string{"USDT", "USDC", "BTC", "ETH"}
+	for _, q := range quotes {
+		if strings.HasSuffix(symbol, q) {
+			base := strings.TrimSuffix(symbol, q)
+			if base != "" {
+				return base + "/" + q
+			}
+		}
+	}
+	return ""
+}
+
+// fetchWhiteBITTickers fetches from WhiteBIT /api/v4/public/ticker
+func (ps *PairSelector) fetchWhiteBITTickers() ([]tickerInfo, error) {
+	endpoint := ps.restURL + "/api/v4/public/ticker"
+	body, err := ps.httpGet(endpoint)
+	if err != nil {
+		return nil, err
+	}
+
+	// WhiteBIT returns a map: {"BTC_USDT": {"base_volume": "...", "quote_volume": "..."}, ...}
+	var resp map[string]struct {
+		QuoteVolume string `json:"quote_volume"`
+	}
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return nil, fmt.Errorf("whitebit unmarshal: %w", err)
+	}
+
+	var tickers []tickerInfo
+	for symbol, data := range resp {
+		vol, _ := strconv.ParseFloat(data.QuoteVolume, 64)
+		// BTC_USDT → BTC/USDT
+		pair := strings.Replace(symbol, "_", "/", 1)
+		tickers = append(tickers, tickerInfo{pair: pair, quoteVolume: vol})
+	}
+	return tickers, nil
+}
+
+// fetchBingXTickers fetches from BingX spot or swap ticker endpoint
+func (ps *PairSelector) fetchBingXTickers() ([]tickerInfo, error) {
+	// Try spot first, then swap
+	endpoint := ps.restURL + "/openApi/spot/v1/ticker/24hr"
+	body, err := ps.httpGet(endpoint)
+	if err != nil {
+		return nil, err
+	}
+
+	var resp struct {
+		Data []struct {
+			Symbol      string `json:"symbol"`      // "BTC-USDT"
+			QuoteVolume string `json:"quoteVolume"`  // 24h volume in quote
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return nil, fmt.Errorf("bingx unmarshal: %w", err)
+	}
+
+	var tickers []tickerInfo
+	for _, item := range resp.Data {
+		vol, _ := strconv.ParseFloat(item.QuoteVolume, 64)
+		// BTC-USDT → BTC/USDT
+		pair := strings.Replace(item.Symbol, "-", "/", 1)
+		tickers = append(tickers, tickerInfo{pair: pair, quoteVolume: vol})
+	}
+	return tickers, nil
 }
 
 // httpGet performs an HTTP GET with timeout

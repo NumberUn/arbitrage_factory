@@ -1,9 +1,12 @@
 package main
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"os/signal"
@@ -421,6 +424,16 @@ func runExchangeParser(
 		parser = NewBitMEXParser()
 	case "hyperliquid":
 		parser = &HyperliquidPerpParser{}
+	case "deribit":
+		parser = NewDeribitPerpParser()
+	case "coinex":
+		parser = &CoinExSpotParser{}
+	case "whitebit":
+		parser = &WhiteBITSpotParser{}
+	case "bingx":
+		parser = &BingXSpotParser{}
+	case "arkham":
+		parser = &ArkhamSpotParser{}
 	default:
 		log.Error("unknown parser type", zap.String("parser", exchCfg.Parser))
 		return
@@ -589,6 +602,14 @@ func connectAndParseMarket(
 			// BitMEX is perp-only, main parser is already correct
 		case "hyperliquid":
 			// Hyperliquid perp uses default parser, spot swapped below
+		case "coinex":
+			marketParser = &CoinExFuturesParser{}
+		case "bingx":
+			marketParser = &BingXPerpParser{}
+		case "deribit":
+			// Deribit default parser is already perp, no swap needed
+		case "arkham":
+			marketParser = &ArkhamPerpParser{}
 		}
 	}
 
@@ -933,6 +954,107 @@ func parseDepthMessage(
 			}
 		}
 		// Unknown coin symbol, skip
+		return "", nil, nil
+	}
+
+	// Step 3c: Deribit JSON-RPC subscription format: {"jsonrpc":"2.0","method":"subscription","params":{"channel":"book.BTC-PERPETUAL...","data":{...}}}
+	var deribitMsg struct {
+		Method string `json:"method"`
+		Params struct {
+			Channel string `json:"channel"`
+		} `json:"params"`
+	}
+	if err := json.Unmarshal(data, &deribitMsg); err == nil && deribitMsg.Method == "subscription" && strings.HasPrefix(deribitMsg.Params.Channel, "book.") {
+		// Extract instrument from channel: "book.BTC-PERPETUAL.none.20.100ms" → "BTC-PERPETUAL"
+		parts := strings.Split(deribitMsg.Params.Channel, ".")
+		if len(parts) >= 2 {
+			instrument := parts[1]
+			for _, p := range pairs {
+				if parser.GetPairSymbol(p) == instrument {
+					rawOB, err := parser.ParseMessage(data, p)
+					return p, rawOB, err
+				}
+			}
+		}
+		return "", nil, nil
+	}
+
+	// Step 3d: CoinEx format: {"method":"depth.update","data":{"market":"BTCUSDT",...}}
+	var coinexMsg struct {
+		Method string `json:"method"`
+		Data   struct {
+			Market string `json:"market"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(data, &coinexMsg); err == nil && coinexMsg.Method == "depth.update" && coinexMsg.Data.Market != "" {
+		for _, p := range pairs {
+			if parser.GetPairSymbol(p) == coinexMsg.Data.Market {
+				rawOB, err := parser.ParseMessage(data, p)
+				return p, rawOB, err
+			}
+		}
+		return "", nil, nil
+	}
+
+	// Step 3e: WhiteBIT format: {"method":"depth_update","params":[bool, {data}, "BTC_USDT"]}
+	var whitebitMsg struct {
+		Method string            `json:"method"`
+		Params []json.RawMessage `json:"params"`
+	}
+	if err := json.Unmarshal(data, &whitebitMsg); err == nil && whitebitMsg.Method == "depth_update" && len(whitebitMsg.Params) >= 3 {
+		// Market name is the 3rd param
+		var market string
+		if err := json.Unmarshal(whitebitMsg.Params[2], &market); err == nil && market != "" {
+			for _, p := range pairs {
+				if parser.GetPairSymbol(p) == market {
+					rawOB, err := parser.ParseMessage(data, p)
+					return p, rawOB, err
+				}
+			}
+		}
+		return "", nil, nil
+	}
+
+	// Step 3f: BingX format: GZIP compressed, {"dataType":"BTC-USDT@depth","data":{...}}
+	// Try gzip decompression for exchanges that compress WS messages
+	if len(data) > 2 && data[0] == 0x1f && data[1] == 0x8b {
+		// Looks like gzip magic bytes
+		gzReader, gzErr := gzip.NewReader(bytes.NewReader(data))
+		if gzErr == nil {
+			decompressed, readErr := io.ReadAll(gzReader)
+			gzReader.Close()
+			if readErr == nil && len(decompressed) > 0 {
+				var bingxMsg struct {
+					DataType string `json:"dataType"`
+				}
+				if err := json.Unmarshal(decompressed, &bingxMsg); err == nil && strings.Contains(bingxMsg.DataType, "@depth") {
+					// Extract symbol: "BTC-USDT@depth" → "BTC-USDT"
+					symbol := strings.Split(bingxMsg.DataType, "@")[0]
+					for _, p := range pairs {
+						if parser.GetPairSymbol(p) == symbol {
+							rawOB, err := parser.ParseMessage(data, p) // pass original gzipped data — parser handles decompression
+							return p, rawOB, err
+						}
+					}
+				}
+				return "", nil, nil
+			}
+		}
+	}
+
+	// Step 3g: Arkham format (estimated): {"channel":"orderbook","symbol":"BTC-USDT","data":{...}}
+	// Note: Arkham API spec is estimated — this step may need adjustment
+	var arkhamMsg struct {
+		Channel string `json:"channel"`
+		Symbol  string `json:"symbol"`
+	}
+	if err := json.Unmarshal(data, &arkhamMsg); err == nil && arkhamMsg.Channel == "orderbook" && arkhamMsg.Symbol != "" {
+		for _, p := range pairs {
+			if parser.GetPairSymbol(p) == arkhamMsg.Symbol {
+				rawOB, err := parser.ParseMessage(data, p)
+				return p, rawOB, err
+			}
+		}
 		return "", nil, nil
 	}
 

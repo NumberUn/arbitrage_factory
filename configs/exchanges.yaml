@@ -176,3 +176,171 @@ exchanges:
     symbol_map:
       BTC: BTC/USDC
       ETH: ETH/USDC
+
+  # --- Deribit Perpetuals (Maker Rebate -0.025%) ---
+  # Deribit uses JSON-RPC 2.0 WS API. Delta-based orderbook updates.
+  # book.{INSTRUMENT}.none.20.100ms channel format.
+  # Stateful parser required.
+  - slug: deribit
+    name: Deribit
+    type: CEX
+    parser: deribit
+    rate_limit_ms: 100
+    rest_url: "https://www.deribit.com"
+    markets:
+      perp:
+        pair_selection:
+          mode: dynamic
+          max_pairs: 15
+          exclude_top_n: 0
+          quote_filter: "USD"
+          min_volume_usd: 100000
+        pairs:
+          - BTC/USD
+          - ETH/USD
+        ws_endpoint: "wss://www.deribit.com/ws/api/v2"
+    symbol_map:
+      BTC-PERPETUAL: BTC/USD
+      ETH-PERPETUAL: ETH/USD
+
+  # --- CoinEx Spot & Futures ---
+  # CoinEx uses depth.subscribe with full snapshots.
+  # Deflate compression handled by gorilla/websocket.
+  # server.ping keepalive required.
+  - slug: coinex
+    name: CoinEx
+    type: CEX
+    parser: coinex
+    rate_limit_ms: 100
+    rest_url: "https://api.coinex.com"
+    markets:
+      spot:
+        pair_selection:
+          mode: dynamic
+          max_pairs: 25
+          exclude_top_n: 10
+          quote_filter: "USDT"
+          min_volume_usd: 50000
+        pairs:
+          - BTC/USDT
+          - ETH/USDT
+        ws_endpoint: "wss://socket.coinex.com/"
+      perp:
+        pair_selection:
+          mode: dynamic
+          max_pairs: 15
+          exclude_top_n: 0
+          quote_filter: "USDT"
+          min_volume_usd: 100000
+        pairs:
+          - BTC/USDT
+          - ETH/USDT
+        ws_endpoint: "wss://perpetual.coinex.com/"
+    symbol_map:
+      BTCUSDT: BTC/USDT
+      ETHUSDT: ETH/USDT
+
+  # --- WhiteBIT Spot ---
+  # WhiteBIT uses depth_subscribe/depth_update with full snapshot mode.
+  # Estonian FIU license + 10+ EU VASP registrations.
+  # server.ping keepalive required.
+  - slug: whitebit
+    name: WhiteBIT
+    type: CEX
+    parser: whitebit
+    rate_limit_ms: 100
+    rest_url: "https://whitebit.com"
+    markets:
+      spot:
+        pair_selection:
+          mode: dynamic
+          max_pairs: 25
+          exclude_top_n: 10
+          quote_filter: "USDT"
+          min_volume_usd: 50000
+        pairs:
+          - BTC/USDT
+          - ETH/USDT
+        ws_endpoint: "wss://api.whitebit.com/ws"
+    symbol_map:
+      BTC_USDT: BTC/USDT
+      ETH_USDT: ETH/USDT
+
+  # --- BingX Spot & Perpetual ---
+  # BingX sends GZIP-compressed WS messages. Parser must decompress.
+  # Text "Ping"/"Pong" keepalive (not JSON).
+  # 200 subscriptions per connection limit.
+  - slug: bingx
+    name: BingX
+    type: CEX
+    parser: bingx
+    rate_limit_ms: 100
+    rest_url: "https://open-api.bingx.com"
+    markets:
+      spot:
+        pair_selection:
+          mode: dynamic
+          max_pairs: 20
+          exclude_top_n: 10
+          quote_filter: "USDT"
+          min_volume_usd: 50000
+        pairs:
+          - BTC/USDT
+          - ETH/USDT
+        ws_endpoint: "wss://open-api-ws.bingx.com/market"
+      perp:
+        pair_selection:
+          mode: dynamic
+          max_pairs: 20
+          exclude_top_n: 0
+          quote_filter: "USDT"
+          min_volume_usd: 100000
+        pairs:
+          - BTC/USDT
+          - ETH/USDT
+        ws_endpoint: "wss://open-api-swap.bingx.com/swap-market"
+    symbol_map:
+      BTC-USDT: BTC/USDT
+      ETH-USDT: ETH/USDT
+
+  # --- Arkham Spot & Perpetual ---
+  # Arkham is a new CLOB exchange with 0% maker fees.
+  # API spec is estimated — may need adjustment after live testing.
+  # VASP registered in Poland.
+  - slug: arkham
+    name: Arkham
+    type: CEX
+    parser: arkham
+    rate_limit_ms: 100
+    rest_url: "https://arkm.com"
+    markets:
+      spot:
+        pair_selection:
+          mode: static
+          max_pairs: 10
+          exclude_top_n: 0
+          quote_filter: "USDT"
+          min_volume_usd: 10000
+        pairs:
+          - BTC/USDT
+          - ETH/USDT
+          - SOL/USDT
+          - ARKM/USDT
+        ws_endpoint: "wss://arkm.com/ws/v1"
+      perp:
+        pair_selection:
+          mode: static
+          max_pairs: 10
+          exclude_top_n: 0
+          quote_filter: "USDT"
+          min_volume_usd: 10000
+        pairs:
+          - BTC/USDT
+          - ETH/USDT
+          - SOL/USDT
+        ws_endpoint: "wss://arkm.com/ws/v1"
+    symbol_map:
+      BTC-USDT: BTC/USDT
+      ETH-USDT: ETH/USDT
+      SOL-USDT: SOL/USDT
+      ARKM-USDT: ARKM/USDT

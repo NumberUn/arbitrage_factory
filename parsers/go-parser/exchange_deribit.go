@@ -1,0 +1,365 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// =============================================================================
+// Deribit Exchange Parser — STATEFUL (Delta-based updates)
+//
+// WS Endpoint: wss://www.deribit.com/ws/api/v2
+//
+// Market Type:
+//   PERP:  Perpetual markets (derivatives)
+//          Symbol format: "BTC-PERPETUAL", "ETH-PERPETUAL", "SOL-PERPETUAL"
+//          Canonical pair: "BTC/USD" → exchange symbol: "BTC-PERPETUAL"
+//          Subscribe: {"jsonrpc":"2.0","id":1,"method":"public/subscribe",
+//                      "params":{"channels":["book.BTC-PERPETUAL.none.20.100ms"]}}
+//
+// Channel Format: "book.{INSTRUMENT}.none.20.100ms"
+//   - INSTRUMENT: "BTC-PERPETUAL", "ETH-PERPETUAL", etc.
+//   - Depth: 20 levels per side
+//   - Update interval: 100ms
+//
+// Message Format — JSON-RPC 2.0 Notification:
+//   {
+//     "jsonrpc": "2.0",
+//     "method": "subscription",
+//     "params": {
+//       "channel": "book.BTC-PERPETUAL.none.20.100ms",
+//       "data": {
+//         "type": "snapshot",
+//         "timestamp": 1704067200123,
+//         "instrument_name": "BTC-PERPETUAL",
+//         "change_id": 12345678,
+//         "bids": [["new", "42100.50", "1.234"], ...],
+//         "asks": [["new", "42101.00", "0.890"], ...]
+//       }
+//     }
+//   }
+//
+// Delta Updates (type: "change"):
+//   - bids/asks entries: ["new"|"change"|"delete", price_string, amount_string]
+//   - "new": insert or upsert at price
+//   - "change": update qty at price
+//   - "delete": remove price level
+//   - Has "prev_change_id" for sequence validation
+//
+// IMPORTANT: Deribit uses DELTA-based updates. The parser is STATEFUL:
+//   1. First message is type: "snapshot" — replace entire book
+//   2. Subsequent messages are type: "change" — apply deltas to local state
+//
+// Ping: Send {"jsonrpc":"2.0","id":9999,"method":"public/ping"}
+//
+// Timestamp: Unix milliseconds (field: "timestamp")
+// Quote asset: USD (standard for Deribit perpetuals)
+// Source: https://docs.deribit.com/
+// =============================================================================
+
+// DeribitWsMessage wraps incoming WebSocket messages (JSON-RPC 2.0)
+type DeribitWsMessage struct {
+	Jsonrpc string          `json:"jsonrpc"`
+	Method  string          `json:"method"`
+	Params  DeribitParams   `json:"params,omitempty"`
+	ID      int             `json:"id,omitempty"`
+}
+
+// DeribitParams contains subscription data
+type DeribitParams struct {
+	Channel string         `json:"channel"`
+	Data    DeribitBookData `json:"data,omitempty"`
+}
+
+// DeribitBookData represents the orderbook data from Deribit
+type DeribitBookData struct {
+	Type           string     `json:"type"` // "snapshot" or "change"
+	Timestamp      int64      `json:"timestamp"`
+	InstrumentName string     `json:"instrument_name"`
+	ChangeID       int64      `json:"change_id"`
+	PrevChangeID   int64      `json:"prev_change_id,omitempty"` // for "change" type
+	Bids           [][]string `json:"bids"`                      // [["new"|"change"|"delete", price, amount], ...]
+	Asks           [][]string `json:"asks"`                      // [["new"|"change"|"delete", price, amount], ...]
+}
+
+// deribitBook represents a single orderbook state (local cache)
+type deribitBook struct {
+	bids     map[string]float64 // price -> quantity
+	asks     map[string]float64 // price -> quantity
+	changeID int64
+}
+
+// DeribitPerpParser implements ExchangeParser for Deribit perpetuals.
+// STATEFUL: Maintains local orderbook state and applies delta updates.
+type DeribitPerpParser struct {
+	books map[string]*deribitBook // instrument name -> book state
+	mu    sync.RWMutex
+}
+
+// NewDeribitPerpParser creates a new Deribit perpetuals parser.
+func NewDeribitPerpParser() *DeribitPerpParser {
+	return &DeribitPerpParser{
+		books: make(map[string]*deribitBook),
+	}
+}
+
+// ============================================================================
+// DeribitPerpParser implementation
+// ============================================================================
+
+// BuildSubscribeMsg creates a single JSON-RPC subscription message for all pairs.
+// Deribit supports multiple channels in a single message.
+func (p *DeribitPerpParser) BuildSubscribeMsg(pairs []string) ([]byte, error) {
+	channels := make([]string, 0, len(pairs))
+	for _, pair := range pairs {
+		symbol := p.GetPairSymbol(pair) // e.g., "BTC/USD" -> "BTC-PERPETUAL"
+		channel := fmt.Sprintf("book.%s.none.20.100ms", symbol)
+		channels = append(channels, channel)
+	}
+
+	msg := map[string]interface{}{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "public/subscribe",
+		"params": map[string]interface{}{
+			"channels": channels,
+		},
+	}
+
+	b, err := json.Marshal(msg)
+	if err != nil {
+		return nil, fmt.Errorf("deribit marshal: %w", err)
+	}
+
+	return b, nil
+}
+
+// ParseMessage parses a Deribit WebSocket message into RawOrderbook.
+// Handles both snapshot (first message) and delta (subsequent) updates.
+// Returns nil if message is not a subscription update.
+func (p *DeribitPerpParser) ParseMessage(data []byte, pair string) (*RawOrderbook, error) {
+	var msg DeribitWsMessage
+	if err := json.Unmarshal(data, &msg); err != nil {
+		return nil, fmt.Errorf("deribit unmarshal: %w", err)
+	}
+
+	// Only process subscription updates (method: "subscription")
+	if msg.Method != "subscription" {
+		return nil, nil
+	}
+
+	// Extract data from params
+	if msg.Params.Data.InstrumentName == "" {
+		return nil, nil
+	}
+
+	bookData := msg.Params.Data
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	// Get or create book state for this instrument
+	instrument := bookData.InstrumentName
+	book, exists := p.books[instrument]
+	if !exists {
+		book = &deribitBook{
+			bids: make(map[string]float64),
+			asks: make(map[string]float64),
+		}
+		p.books[instrument] = book
+	}
+
+	// Handle snapshot (full replacement)
+	if bookData.Type == "snapshot" {
+		book.bids = make(map[string]float64)
+		book.asks = make(map[string]float64)
+
+		for _, entry := range bookData.Bids {
+			if len(entry) >= 3 {
+				price := entry[1]
+				qty, err := strconv.ParseFloat(entry[2], 64)
+				if err != nil || qty <= 0 {
+					continue
+				}
+				book.bids[price] = qty
+			}
+		}
+
+		for _, entry := range bookData.Asks {
+			if len(entry) >= 3 {
+				price := entry[1]
+				qty, err := strconv.ParseFloat(entry[2], 64)
+				if err != nil || qty <= 0 {
+					continue
+				}
+				book.asks[price] = qty
+			}
+		}
+
+		book.changeID = bookData.ChangeID
+	} else if bookData.Type == "change" {
+		// Handle delta updates (apply changes to existing book)
+		for _, entry := range bookData.Bids {
+			if len(entry) < 3 {
+				continue
+			}
+
+			action := entry[0]
+			price := entry[1]
+			qtyStr := entry[2]
+			qty, err := strconv.ParseFloat(qtyStr, 64)
+			if err != nil {
+				continue
+			}
+
+			switch action {
+			case "new", "change":
+				if qty > 0 {
+					book.bids[price] = qty
+				}
+			case "delete":
+				delete(book.bids, price)
+			}
+		}
+
+		for _, entry := range bookData.Asks {
+			if len(entry) < 3 {
+				continue
+			}
+
+			action := entry[0]
+			price := entry[1]
+			qtyStr := entry[2]
+			qty, err := strconv.ParseFloat(qtyStr, 64)
+			if err != nil {
+				continue
+			}
+
+			switch action {
+			case "new", "change":
+				if qty > 0 {
+					book.asks[price] = qty
+				}
+			case "delete":
+				delete(book.asks, price)
+			}
+		}
+
+		book.changeID = bookData.ChangeID
+	}
+
+	// Convert local book state to sorted RawOrderbook
+	return p.buildRawOrderbook(book, pair, bookData.Timestamp), nil
+}
+
+// buildRawOrderbook converts the internal deribitBook state to a RawOrderbook.
+// Sorts bids (descending) and asks (ascending).
+func (p *DeribitPerpParser) buildRawOrderbook(book *deribitBook, pair string, tsMs int64) *RawOrderbook {
+	// Build bids slice and sort by price descending
+	bids := make([]OrderLevel, 0, len(book.bids))
+	for priceStr, qty := range book.bids {
+		price, err := strconv.ParseFloat(priceStr, 64)
+		if err != nil {
+			continue
+		}
+		if qty > 0 {
+			bids = append(bids, OrderLevel{Price: price, Qty: qty})
+		}
+	}
+	sort.Slice(bids, func(i, j int) bool {
+		return bids[i].Price > bids[j].Price // descending
+	})
+
+	// Build asks slice and sort by price ascending
+	asks := make([]OrderLevel, 0, len(book.asks))
+	for priceStr, qty := range book.asks {
+		price, err := strconv.ParseFloat(priceStr, 64)
+		if err != nil {
+			continue
+		}
+		if qty > 0 {
+			asks = append(asks, OrderLevel{Price: price, Qty: qty})
+		}
+	}
+	sort.Slice(asks, func(i, j int) bool {
+		return asks[i].Price < asks[j].Price // ascending
+	})
+
+	// Extract quote asset from pair (e.g., "BTC/USD" -> "USD")
+	var quoteAsset string
+	parts := strings.Split(pair, "/")
+	if len(parts) == 2 {
+		quoteAsset = parts[1]
+	} else {
+		quoteAsset = "USD"
+	}
+
+	// Convert unix milliseconds to time.Time
+	tsExchange := time.UnixMilli(tsMs)
+
+	return &RawOrderbook{
+		Exchange:       "deribit",
+		Pair:           pair,
+		TsExchange:     tsExchange,
+		Bids:           bids,
+		Asks:           asks,
+		MarketType:     "PERP",
+		QuoteAsset:     quoteAsset,
+		PushIntervalMs: 100, // Deribit sends updates every 100ms per channel spec
+	}
+}
+
+// GetWSURL returns the WebSocket URL for Deribit
+func (p *DeribitPerpParser) GetWSURL() string {
+	return "wss://www.deribit.com/ws/api/v2"
+}
+
+// GetMarketType returns the market type for Deribit perpetuals
+func (p *DeribitPerpParser) GetMarketType() string {
+	return "PERP"
+}
+
+// GetPairSymbol converts canonical pair to Deribit perpetual symbol.
+// "BTC/USD" -> "BTC-PERPETUAL"
+// "ETH/USD" -> "ETH-PERPETUAL"
+// "SOL/USD" -> "SOL-PERPETUAL"
+func (p *DeribitPerpParser) GetPairSymbol(pair string) string {
+	parts := strings.Split(pair, "/")
+	if len(parts) >= 1 {
+		return parts[0] + "-PERPETUAL"
+	}
+	return pair + "-PERPETUAL"
+}
+
+// BuildStreamURL returns baseURL unchanged (uses SUBSCRIBE messages)
+func (p *DeribitPerpParser) BuildStreamURL(baseURL string, pairs []string) string {
+	return baseURL
+}
+
+// BuildSymbolMap creates Deribit symbol → canonical pair map for perpetuals.
+// "BTC-PERPETUAL" → "BTC/USD", "ETH-PERPETUAL" → "ETH/USD"
+func (p *DeribitPerpParser) BuildSymbolMap(pairs []string) map[string]string {
+	m := make(map[string]string, len(pairs))
+	for _, pair := range pairs {
+		symbol := p.GetPairSymbol(pair)
+		m[symbol] = pair
+	}
+	return m
+}
+
+// BuildPingMsg builds a JSON-RPC ping message for Deribit.
+// Implements AppPinger interface.
+func (p *DeribitPerpParser) BuildPingMsg() []byte {
+	msg := map[string]interface{}{
+		"jsonrpc": "2.0",
+		"id":      9999,
+		"method":  "public/ping",
+	}
+	b, _ := json.Marshal(msg)
+	return b
+}
