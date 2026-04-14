@@ -94,9 +94,10 @@ func (p *CoinExSpotParser) BuildSubscribeMsg(pairs []string) ([]byte, error) {
 	marketList := make([]interface{}, 0, len(pairs))
 	for _, pair := range pairs {
 		symbol := p.GetPairSymbol(pair) // e.g., "BTC/USDT" -> "BTCUSDT"
-		// [symbol, depth_limit, price_interval, diff_flag]
-		// diff_flag: false = full snapshots only, true = incremental diffs
-		marketList = append(marketList, []interface{}{symbol, 20, "0", false})
+		// [symbol, depth_limit, price_interval, full_push_flag]
+		// full_push_flag: true = full snapshots every update, false = incremental diffs
+		// We use true for stateless mode (no local book state needed)
+		marketList = append(marketList, []interface{}{symbol, 20, "0", true})
 	}
 
 	msg := map[string]interface{}{
@@ -257,9 +258,10 @@ func (p *CoinExFuturesParser) BuildSubscribeMsg(pairs []string) ([]byte, error) 
 	marketList := make([]interface{}, 0, len(pairs))
 	for _, pair := range pairs {
 		symbol := p.GetPairSymbol(pair) // e.g., "BTC/USDT" -> "BTCUSDT"
-		// [symbol, depth_limit, price_interval, diff_flag]
-		// diff_flag: false = full snapshots only, true = incremental diffs
-		marketList = append(marketList, []interface{}{symbol, 20, "0", false})
+		// [symbol, depth_limit, price_interval, full_push_flag]
+		// full_push_flag: true = full snapshots every update, false = incremental diffs
+		// We use true for stateless mode (no local book state needed)
+		marketList = append(marketList, []interface{}{symbol, 20, "0", true})
 	}
 
 	msg := map[string]interface{}{

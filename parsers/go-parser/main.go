@@ -294,8 +294,18 @@ func main() {
 			}
 		}()
 
-		// Start daily arb report goroutine — runs at 00:02 UTC
+		// Start daily arb report goroutine — runs on startup + at 00:02 UTC
 		go func() {
+			// Run daily report on startup (30s delay to let hourly go first)
+			// This lets us immediately see the round-trip analysis on existing data
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(30 * time.Second):
+				logger.Info("running daily arb report on startup (for yesterday's data)")
+				runDailyArbReport(ctx, arbAnalyzer, telegramToken, telegramChatID, logger)
+			}
+
 			now := time.Now().UTC()
 			// Calculate next 00:02 UTC
 			nextDaily := time.Date(now.Year(), now.Month(), now.Day(), 0, 2, 0, 0, time.UTC)
@@ -727,12 +737,18 @@ func parseWebSocket(
 	dialer := &websocket.Dialer{
 		HandshakeTimeout: 10 * time.Second,
 	}
-	// NOTE: CoinEx v2 was tested with EnableCompression=true (V7) but the server
-	// did NOT negotiate permessage-deflate (no Sec-WebSocket-Extensions in response).
-	// CoinEx sends app-level compressed data instead. We now handle it via raw
-	// deflate decompression in parseDepthMessage (Step 3f-deflate).
-	// EnableCompression is intentionally OFF for all exchanges.
-	fmt.Printf("WS_DIAL: connecting to %s (no EnableCompression)\n", u.Host+u.Path)
+	// Enable permessage-deflate (RFC7692) for CoinEx — their v2 WS requires it.
+	// V7 had EnableCompression=true but it was globally applied; since V8 it was off.
+	// V12: re-enable specifically for CoinEx. If server negotiates it, gorilla
+	// handles decompression transparently and we get JSON text frames.
+	// For all other exchanges, compression stays OFF (they don't need it).
+	switch parser.(type) {
+	case *CoinExSpotParser, *CoinExFuturesParser:
+		dialer.EnableCompression = true
+		fmt.Printf("WS_DIAL: connecting to %s (EnableCompression=true for CoinEx)\n", u.Host+u.Path)
+	default:
+		fmt.Printf("WS_DIAL: connecting to %s (no EnableCompression)\n", u.Host+u.Path)
+	}
 
 	conn, wsResp, err := dialer.DialContext(ctx, wsURL, nil)
 	if err != nil {
@@ -742,8 +758,14 @@ func parseWebSocket(
 
 	// Log WS upgrade response headers for compression debugging
 	if wsResp != nil {
-		if ext := wsResp.Header.Get("Sec-WebSocket-Extensions"); ext != "" {
+		ext := wsResp.Header.Get("Sec-WebSocket-Extensions")
+		if ext != "" {
 			fmt.Printf("WS_UPGRADE: %s extensions=%s\n", u.Host+u.Path, ext)
+		} else {
+			switch parser.(type) {
+			case *CoinExSpotParser, *CoinExFuturesParser:
+				fmt.Printf("WS_UPGRADE: %s NO extensions negotiated (CoinEx may send app-level compressed data)\n", u.Host+u.Path)
+			}
 		}
 	}
 

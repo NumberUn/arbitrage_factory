@@ -146,6 +146,9 @@ func (ps *PairSelector) fetchTickers() ([]tickerInfo, error) {
 	case "drift":
 		return ps.fetchDriftTickers()
 	case "coinex":
+		if ps.marketType == "perp" || ps.marketType == "futures" {
+			return ps.fetchCoinExPerpTickers()
+		}
 		return ps.fetchCoinExTickers()
 	case "whitebit":
 		if ps.marketType == "perp" || ps.marketType == "futures" {
@@ -749,6 +752,39 @@ func (ps *PairSelector) fetchCoinExTickers() ([]tickerInfo, error) {
 	return tickers, nil
 }
 
+// fetchCoinExPerpTickers fetches from CoinEx /v2/futures/ticker (perpetual markets)
+func (ps *PairSelector) fetchCoinExPerpTickers() ([]tickerInfo, error) {
+	endpoint := ps.restURL + "/v2/futures/ticker"
+	body, err := ps.httpGet(endpoint)
+	if err != nil {
+		return nil, err
+	}
+
+	var resp struct {
+		Data []struct {
+			Market string `json:"market"` // "BTCUSDT"
+			Value  string `json:"value"`  // 24h volume in quote (USDT)
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return nil, fmt.Errorf("coinex perp unmarshal: %w", err)
+	}
+
+	fmt.Printf("COINEX_TICKER_PERP: data_count=%d\n", len(resp.Data))
+
+	var tickers []tickerInfo
+	for _, item := range resp.Data {
+		vol, _ := strconv.ParseFloat(item.Value, 64)
+		// Convert BTCUSDT → BTC/USDT by finding quote suffix
+		pair := coinexSymbolToCanonical(item.Market)
+		if pair == "" {
+			continue
+		}
+		tickers = append(tickers, tickerInfo{pair: pair, quoteVolume: vol})
+	}
+	return tickers, nil
+}
+
 // coinexSymbolToCanonical converts "BTCUSDT" → "BTC/USDT"
 func coinexSymbolToCanonical(symbol string) string {
 	quotes := []string{"USDT", "USDC", "BTC", "ETH"}
@@ -896,6 +932,8 @@ func (ps *PairSelector) fetchBingXPerpTickers() ([]tickerInfo, error) {
 }
 
 // fetchAscendEXTickers fetches from AscendEX /api/pro/v1/ticker (spot)
+// AscendEX "volume" is BASE volume (e.g. 0.015 BTC), NOT quote volume.
+// We multiply by close price to estimate quote volume in USDT.
 func (ps *PairSelector) fetchAscendEXTickers() ([]tickerInfo, error) {
 	endpoint := ps.restURL + "/api/pro/v1/ticker"
 	body, err := ps.httpGet(endpoint)
@@ -903,34 +941,48 @@ func (ps *PairSelector) fetchAscendEXTickers() ([]tickerInfo, error) {
 		return nil, err
 	}
 
-	// AscendEX returns: {"code":"0","data":[{"symbol":"BTC/USDT","volume":"123.45",...}, ...]}
+	// AscendEX returns: {"code":"0","data":[{"symbol":"BTC/USDT","volume":"0.015","close":"67000",...}, ...]}
 	var resp struct {
 		Code string `json:"code"`
 		Data []struct {
-			Symbol      string `json:"symbol"`      // "BTC/USDT"
-			Volume      string `json:"volume"`      // 24h volume in quote asset
-			BaseVolume  string `json:"baseVolume"`  // 24h volume in base asset
+			Symbol string `json:"symbol"` // "BTC/USDT"
+			Volume string `json:"volume"` // 24h volume in BASE asset (e.g. BTC amount)
+			Close  string `json:"close"`  // last traded price
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(body, &resp); err != nil {
 		return nil, fmt.Errorf("ascendex spot unmarshal: %w", err)
 	}
 
+	fmt.Printf("ASCENDEX_TICKER_SPOT: code=%s data_count=%d\n", resp.Code, len(resp.Data))
+	if len(resp.Data) > 0 {
+		fmt.Printf("ASCENDEX_TICKER_SPOT: first_item symbol=%s volume=%s close=%s\n",
+			resp.Data[0].Symbol, resp.Data[0].Volume, resp.Data[0].Close)
+	}
+
 	var tickers []tickerInfo
 	for _, item := range resp.Data {
-		vol, _ := strconv.ParseFloat(item.Volume, 64)
+		baseVol, _ := strconv.ParseFloat(item.Volume, 64)
+		closePrice, _ := strconv.ParseFloat(item.Close, 64)
+		// Estimate quote volume = base volume * close price
+		// If close price is 0 or missing, fall back to base volume alone
+		quoteVol := baseVol
+		if closePrice > 0 {
+			quoteVol = baseVol * closePrice
+		}
 		// AscendEX already uses "/" format, so just use as-is
 		pair := item.Symbol
 		if pair == "" {
 			continue
 		}
-		tickers = append(tickers, tickerInfo{pair: pair, quoteVolume: vol})
+		tickers = append(tickers, tickerInfo{pair: pair, quoteVolume: quoteVol})
 	}
 	return tickers, nil
 }
 
 // fetchAscendEXPerpTickers fetches from AscendEX /api/pro/v2/ticker (perpetual)
-// Perpetuals use "BTC-PERP" format and must be converted to canonical "BTC/USDT"
+// Perpetuals use "BTC-PERP" format and must be converted to canonical "BTC/USDT".
+// AscendEX perp "volume" may also be base volume — multiply by close price.
 func (ps *PairSelector) fetchAscendEXPerpTickers() ([]tickerInfo, error) {
 	endpoint := ps.restURL + "/api/pro/v2/ticker"
 	body, err := ps.httpGet(endpoint)
@@ -938,17 +990,23 @@ func (ps *PairSelector) fetchAscendEXPerpTickers() ([]tickerInfo, error) {
 		return nil, err
 	}
 
-	// AscendEX perpetuals: {"code":"0","data":[{"symbol":"BTC-PERP","volume":"123.45",...}, ...]}
+	// AscendEX perpetuals: {"code":"0","data":[{"symbol":"BTC-PERP","volume":"0.015","close":"67000",...}, ...]}
 	var resp struct {
 		Code string `json:"code"`
 		Data []struct {
-			Symbol      string `json:"symbol"`      // "BTC-PERP"
-			Volume      string `json:"volume"`      // 24h volume in USDT
-			BaseVolume  string `json:"baseVolume"`  // 24h volume in base asset
+			Symbol string `json:"symbol"` // "BTC-PERP"
+			Volume string `json:"volume"` // 24h volume (may be base asset)
+			Close  string `json:"close"`  // last traded / mark price
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(body, &resp); err != nil {
 		return nil, fmt.Errorf("ascendex perp unmarshal: %w", err)
+	}
+
+	fmt.Printf("ASCENDEX_TICKER_PERP: code=%s data_count=%d\n", resp.Code, len(resp.Data))
+	if len(resp.Data) > 0 {
+		fmt.Printf("ASCENDEX_TICKER_PERP: first_item symbol=%s volume=%s close=%s\n",
+			resp.Data[0].Symbol, resp.Data[0].Volume, resp.Data[0].Close)
 	}
 
 	var tickers []tickerInfo
@@ -958,11 +1016,17 @@ func (ps *PairSelector) fetchAscendEXPerpTickers() ([]tickerInfo, error) {
 			continue
 		}
 
-		vol, _ := strconv.ParseFloat(item.Volume, 64)
+		baseVol, _ := strconv.ParseFloat(item.Volume, 64)
+		closePrice, _ := strconv.ParseFloat(item.Close, 64)
+		// Estimate quote volume = base volume * close price
+		quoteVol := baseVol
+		if closePrice > 0 {
+			quoteVol = baseVol * closePrice
+		}
 		// Convert "BTC-PERP" → "BTC/USDT" (canonical)
 		base := strings.TrimSuffix(item.Symbol, "-PERP")
 		pair := base + "/USDT"
-		tickers = append(tickers, tickerInfo{pair: pair, quoteVolume: vol})
+		tickers = append(tickers, tickerInfo{pair: pair, quoteVolume: quoteVol})
 	}
 	return tickers, nil
 }
