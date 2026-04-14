@@ -231,6 +231,27 @@ Continuous collection on both servers, nightly analysis, Telegram report.
 
 ## Phase 4 — Agent Orchestration Protocol
 
+### CRITICAL PROCESS RULES
+
+1. **Role separation**:
+   - **Opus / Cowork** = architect, spec writer, orchestrator. Plans the work, writes specs, delegates to subagents. Does NOT write code directly.
+   - **Sonnet subagents** = code writers. Receive specific file-level instructions, make changes, verify compilation.
+   - **Claude Code** = executor on servers. SSH, docker, git. Runs only what Cowork instructs via a written prompt.
+
+2. **All agent prompts must be in English.**
+
+3. **Code change → Claude Code prompt rule (ALWAYS)**:
+   After ANY code change in this session, Cowork ALWAYS finishes the task by producing a Claude Code deployment prompt. This prompt must include, in this order (unless the user explicitly instructs otherwise):
+   - Step 1: `git pull` to sync latest
+   - Step 2: Verify the expected changes are present (e.g. `grep -n "keyword" file.go`)
+   - Step 3: `git add` + `git commit` with a descriptive message + `git push`
+   - Step 4: Deploy on BOTH servers: `docker compose build --no-cache parser && docker compose up -d parser`
+   - Step 5: Verify the container started and is logging correctly (`docker compose logs --tail=50 parser`)
+
+   The prompt is saved as a `.md` file in the repo root (e.g. `DEPLOY_XYZ_PROMPT.md`) and shared with the user via a `computer://` link.
+
+---
+
 ### How to give tasks (from Cowork chat)
 
 **Pattern 1 — Discovery task:**

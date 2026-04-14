@@ -190,7 +190,7 @@ resource "aws_instance" "arb_scout_tokyo" {
   subnet_id              = data.aws_subnets.default_tokyo.ids[0]
 
   root_block_device {
-    volume_size           = 30
+    volume_size           = 200
     volume_type           = "gp3"
     iops                  = 3000
     throughput            = 125
@@ -289,7 +289,7 @@ resource "aws_instance" "arb_scout_frankfurt" {
   subnet_id              = data.aws_subnets.default_frankfurt.ids[0]
 
   root_block_device {
-    volume_size           = 30
+    volume_size           = 200
     volume_type           = "gp3"
     iops                  = 3000
     throughput            = 125
