@@ -77,14 +77,18 @@ type DeribitParams struct {
 }
 
 // DeribitBookData represents the orderbook data from Deribit
+// IMPORTANT: Deribit sends bids/asks as mixed-type arrays:
+//   ["new", 74484.0, 224770.0]  — [string, float, float]
+// We use []interface{} because Go's json package cannot unmarshal
+// JSON numbers into string fields.
 type DeribitBookData struct {
-	Type           string     `json:"type"` // "snapshot" or "change"
-	Timestamp      int64      `json:"timestamp"`
-	InstrumentName string     `json:"instrument_name"`
-	ChangeID       int64      `json:"change_id"`
-	PrevChangeID   int64      `json:"prev_change_id,omitempty"` // for "change" type
-	Bids           [][]string `json:"bids"`                      // [["new"|"change"|"delete", price, amount], ...]
-	Asks           [][]string `json:"asks"`                      // [["new"|"change"|"delete", price, amount], ...]
+	Type           string            `json:"type"` // "snapshot" or "change"
+	Timestamp      int64             `json:"timestamp"`
+	InstrumentName string            `json:"instrument_name"`
+	ChangeID       int64             `json:"change_id"`
+	PrevChangeID   int64             `json:"prev_change_id,omitempty"` // for "change" type
+	Bids           [][]interface{}   `json:"bids"`                      // [action(string), price(float64), amount(float64)]
+	Asks           [][]interface{}   `json:"asks"`                      // [action(string), price(float64), amount(float64)]
 }
 
 // deribitBook represents a single orderbook state (local cache)
@@ -206,73 +210,53 @@ func (p *DeribitPerpParser) ParseMessage(data []byte, pair string) (*RawOrderboo
 		book.asks = make(map[string]float64)
 
 		for _, entry := range bookData.Bids {
-			if len(entry) >= 3 {
-				price := entry[1]
-				qty, err := strconv.ParseFloat(entry[2], 64)
-				if err != nil || qty <= 0 {
-					continue
-				}
-				book.bids[price] = qty
+			_, priceStr, qty, ok := parseDeribitEntry(entry)
+			if !ok || qty <= 0 {
+				continue
 			}
+			book.bids[priceStr] = qty
 		}
 
 		for _, entry := range bookData.Asks {
-			if len(entry) >= 3 {
-				price := entry[1]
-				qty, err := strconv.ParseFloat(entry[2], 64)
-				if err != nil || qty <= 0 {
-					continue
-				}
-				book.asks[price] = qty
+			_, priceStr, qty, ok := parseDeribitEntry(entry)
+			if !ok || qty <= 0 {
+				continue
 			}
+			book.asks[priceStr] = qty
 		}
 
 		book.changeID = bookData.ChangeID
 	} else if bookData.Type == "change" {
 		// Handle delta updates (apply changes to existing book)
 		for _, entry := range bookData.Bids {
-			if len(entry) < 3 {
-				continue
-			}
-
-			action := entry[0]
-			price := entry[1]
-			qtyStr := entry[2]
-			qty, err := strconv.ParseFloat(qtyStr, 64)
-			if err != nil {
+			action, priceStr, qty, ok := parseDeribitEntry(entry)
+			if !ok {
 				continue
 			}
 
 			switch action {
 			case "new", "change":
 				if qty > 0 {
-					book.bids[price] = qty
+					book.bids[priceStr] = qty
 				}
 			case "delete":
-				delete(book.bids, price)
+				delete(book.bids, priceStr)
 			}
 		}
 
 		for _, entry := range bookData.Asks {
-			if len(entry) < 3 {
-				continue
-			}
-
-			action := entry[0]
-			price := entry[1]
-			qtyStr := entry[2]
-			qty, err := strconv.ParseFloat(qtyStr, 64)
-			if err != nil {
+			action, priceStr, qty, ok := parseDeribitEntry(entry)
+			if !ok {
 				continue
 			}
 
 			switch action {
 			case "new", "change":
 				if qty > 0 {
-					book.asks[price] = qty
+					book.asks[priceStr] = qty
 				}
 			case "delete":
-				delete(book.asks, price)
+				delete(book.asks, priceStr)
 			}
 		}
 
@@ -281,6 +265,49 @@ func (p *DeribitPerpParser) ParseMessage(data []byte, pair string) (*RawOrderboo
 
 	// Convert local book state to sorted RawOrderbook
 	return p.buildRawOrderbook(book, pair, bookData.Timestamp), nil
+}
+
+// parseDeribitEntry extracts action, price (as string key), and quantity from
+// a Deribit bid/ask entry. Deribit sends mixed-type arrays:
+//   ["new", 74484.0, 224770.0]  — action(string), price(float64), qty(float64)
+// Returns (action, priceStr, qty, ok).
+func parseDeribitEntry(entry []interface{}) (string, string, float64, bool) {
+	if len(entry) < 3 {
+		return "", "", 0, false
+	}
+
+	action, ok := entry[0].(string)
+	if !ok {
+		return "", "", 0, false
+	}
+
+	// Price can be float64 (most common) or string
+	var priceStr string
+	switch v := entry[1].(type) {
+	case float64:
+		priceStr = strconv.FormatFloat(v, 'f', -1, 64)
+	case string:
+		priceStr = v
+	default:
+		return "", "", 0, false
+	}
+
+	// Quantity can be float64 (most common) or string
+	var qty float64
+	switch v := entry[2].(type) {
+	case float64:
+		qty = v
+	case string:
+		var err error
+		qty, err = strconv.ParseFloat(v, 64)
+		if err != nil {
+			return "", "", 0, false
+		}
+	default:
+		return "", "", 0, false
+	}
+
+	return action, priceStr, qty, true
 }
 
 // buildRawOrderbook converts the internal deribitBook state to a RawOrderbook.

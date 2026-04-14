@@ -590,8 +590,9 @@ func (ps *PairSelector) fetchWhiteBITTickers() ([]tickerInfo, error) {
 }
 
 // fetchBingXTickers fetches from BingX spot ticker endpoint
+// BingX requires a timestamp query parameter (unix milliseconds).
 func (ps *PairSelector) fetchBingXTickers() ([]tickerInfo, error) {
-	endpoint := ps.restURL + "/openApi/spot/v1/ticker/24hr"
+	endpoint := fmt.Sprintf("%s/openApi/spot/v1/ticker/24hr?timestamp=%d", ps.restURL, time.Now().UnixMilli())
 	body, err := ps.httpGet(endpoint)
 	if err != nil {
 		return nil, err

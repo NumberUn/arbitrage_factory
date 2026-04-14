@@ -275,3 +275,185 @@ func (p *WhiteBITSpotParser) IsPongMsg(data []byte) bool {
 	}
 	return msg.Result == "pong"
 }
+
+// ============================================================================
+// WhiteBITPerpParser — Perpetual Futures
+//
+// WhiteBIT uses the SAME WebSocket endpoint and protocol for both spot and perp.
+// The only differences are:
+//   - Symbol format: "BTC_PERP" instead of "BTC_USDT"
+//   - MarketType: "PERP" instead of "SPOT"
+//   - QuoteAsset: always "USDT" (USDT-margined perpetuals)
+//
+// Same depth_subscribe / depth_update messages, same snapshot/delta format.
+// ============================================================================
+
+// WhiteBITPerpParser implements ExchangeParser for WhiteBIT perpetual markets.
+// STATELESS: Each message is a complete snapshot, no local state needed.
+type WhiteBITPerpParser struct{}
+
+// BuildSubscribeMsg creates WebSocket subscription messages for WhiteBIT perp.
+func (p *WhiteBITPerpParser) BuildSubscribeMsg(pairs []string) ([]byte, error) {
+	var messages []string
+
+	for i, pair := range pairs {
+		symbol := p.GetPairSymbol(pair) // e.g., "BTC/USDT" -> "BTC_PERP"
+		msg := map[string]interface{}{
+			"id":     i + 1,
+			"method": "depth_subscribe",
+			"params": []interface{}{
+				symbol, // market name
+				20,     // depth limit
+				"0",    // price_interval (no grouping)
+				true,   // multiple_sub_flag
+			},
+		}
+		b, err := json.Marshal(msg)
+		if err != nil {
+			return nil, fmt.Errorf("whitebit perp marshal: %w", err)
+		}
+		messages = append(messages, string(b))
+	}
+
+	return []byte(strings.Join(messages, "\n")), nil
+}
+
+// ParseMessage parses a WhiteBIT perp WebSocket message into RawOrderbook.
+func (p *WhiteBITPerpParser) ParseMessage(data []byte, pair string) (*RawOrderbook, error) {
+	var msg WhiteBITWsMessage
+	if err := json.Unmarshal(data, &msg); err != nil {
+		return nil, fmt.Errorf("whitebit perp unmarshal: %w", err)
+	}
+
+	if msg.Method != "depth_update" {
+		return nil, nil
+	}
+
+	var params []json.RawMessage
+	if err := json.Unmarshal(msg.Params, &params); err != nil {
+		return nil, fmt.Errorf("whitebit perp params unmarshal: %w", err)
+	}
+
+	if len(params) < 2 {
+		return nil, fmt.Errorf("whitebit perp: insufficient params (expected >=2, got %d)", len(params))
+	}
+
+	var isSnapshot bool
+	if err := json.Unmarshal(params[0], &isSnapshot); err != nil {
+		return nil, fmt.Errorf("whitebit perp: failed to parse snapshot flag: %w", err)
+	}
+
+	if !isSnapshot {
+		return nil, nil
+	}
+
+	var depthUpdate WhiteBITDepthUpdate
+	if err := json.Unmarshal(params[1], &depthUpdate); err != nil {
+		return nil, fmt.Errorf("whitebit perp: failed to parse depth update: %w", err)
+	}
+
+	return p.parseDepthUpdate(&depthUpdate, pair)
+}
+
+// parseDepthUpdate converts WhiteBITDepthUpdate to RawOrderbook for perp
+func (p *WhiteBITPerpParser) parseDepthUpdate(depth *WhiteBITDepthUpdate, pair string) (*RawOrderbook, error) {
+	bids := make([]OrderLevel, 0, len(depth.Bids))
+	for _, level := range depth.Bids {
+		if len(level) < 2 {
+			continue
+		}
+		price, err := strconv.ParseFloat(level[0], 64)
+		if err != nil {
+			continue
+		}
+		qty, err := strconv.ParseFloat(level[1], 64)
+		if err != nil {
+			continue
+		}
+		if qty > 0 {
+			bids = append(bids, OrderLevel{Price: price, Qty: qty})
+		}
+	}
+
+	asks := make([]OrderLevel, 0, len(depth.Asks))
+	for _, level := range depth.Asks {
+		if len(level) < 2 {
+			continue
+		}
+		price, err := strconv.ParseFloat(level[0], 64)
+		if err != nil {
+			continue
+		}
+		qty, err := strconv.ParseFloat(level[1], 64)
+		if err != nil {
+			continue
+		}
+		if qty > 0 {
+			asks = append(asks, OrderLevel{Price: price, Qty: qty})
+		}
+	}
+
+	var tsExchange time.Time
+	if depth.Timestamp > 0 {
+		tsExchange = time.Unix(int64(depth.Timestamp), int64((depth.Timestamp-float64(int64(depth.Timestamp)))*1e9))
+	}
+
+	return &RawOrderbook{
+		Exchange:       "whitebit",
+		Pair:           pair,
+		TsExchange:     tsExchange,
+		Bids:           bids,
+		Asks:           asks,
+		MarketType:     "PERP",
+		QuoteAsset:     "USDT",
+		PushIntervalMs: 100,
+	}, nil
+}
+
+// GetWSURL returns the WebSocket URL for WhiteBIT (same for spot and perp)
+func (p *WhiteBITPerpParser) GetWSURL() string {
+	return "wss://api.whitebit.com/ws"
+}
+
+// GetMarketType returns the market type for WhiteBIT perpetuals
+func (p *WhiteBITPerpParser) GetMarketType() string {
+	return "PERP"
+}
+
+// GetPairSymbol converts canonical pair to WhiteBIT perpetual symbol.
+// "BTC/USDT" -> "BTC_PERP"
+func (p *WhiteBITPerpParser) GetPairSymbol(pair string) string {
+	parts := strings.Split(pair, "/")
+	if len(parts) >= 1 {
+		return parts[0] + "_PERP"
+	}
+	return pair
+}
+
+// BuildStreamURL returns baseURL unchanged (uses SUBSCRIBE messages)
+func (p *WhiteBITPerpParser) BuildStreamURL(baseURL string, pairs []string) string {
+	return baseURL
+}
+
+// BuildSymbolMap creates WhiteBIT symbol → canonical pair map for perpetuals.
+// "BTC_PERP" → "BTC/USDT"
+func (p *WhiteBITPerpParser) BuildSymbolMap(pairs []string) map[string]string {
+	m := make(map[string]string, len(pairs))
+	for _, pair := range pairs {
+		symbol := p.GetPairSymbol(pair)
+		m[symbol] = pair
+	}
+	return m
+}
+
+// BuildPingMsg creates a server.ping message for WhiteBIT keepalive.
+// Implements AppPinger interface.
+func (p *WhiteBITPerpParser) BuildPingMsg() []byte {
+	msg := map[string]interface{}{
+		"id":     0,
+		"method": "server.ping",
+		"params": []interface{}{},
+	}
+	b, _ := json.Marshal(msg)
+	return b
+}

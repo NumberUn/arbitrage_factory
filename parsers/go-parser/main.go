@@ -490,9 +490,23 @@ func connectAndParse(
 			marketType := marketType // capture for goroutine
 			marketCfg := marketCfg
 
+			// Select market-specific parser variant for exchanges with different
+			// spot and perp parser types (e.g., BingX, CoinEx, WhiteBIT).
+			marketParser := parser
+			if marketType == "perp" || marketType == "futures" {
+				switch exchCfg.Parser {
+				case "bingx":
+					marketParser = &BingXPerpParser{}
+				case "coinex":
+					marketParser = &CoinExFuturesParser{}
+				case "whitebit":
+					marketParser = &WhiteBITPerpParser{}
+				}
+			}
+
 			// If pairs were resolved by unified selector, rebuild symbol map
 			if marketCfg.PairSelection != nil && marketCfg.PairSelection.Mode == "resolved" {
-				exchCfg.SymbolMap = parser.BuildSymbolMap(marketCfg.Pairs)
+				exchCfg.SymbolMap = marketParser.BuildSymbolMap(marketCfg.Pairs)
 				log.Info("unified pairs active",
 					zap.String("market", marketType),
 					zap.Int("count", len(marketCfg.Pairs)),
@@ -519,7 +533,7 @@ func connectAndParse(
 				} else {
 					marketCfg.Pairs = selected
 					// Rebuild symbol_map for dynamically selected pairs
-					exchCfg.SymbolMap = parser.BuildSymbolMap(selected)
+					exchCfg.SymbolMap = marketParser.BuildSymbolMap(selected)
 					log.Info("dynamic pairs active",
 						zap.String("market", marketType),
 						zap.Int("count", len(selected)),
@@ -530,7 +544,7 @@ func connectAndParse(
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				err := connectAndParseMarket(ctx, exchangeID, marketType, marketCfg, parser, exchCfg.Parser, exchCfg.RestURL, config, writer, health, log)
+				err := connectAndParseMarket(ctx, exchangeID, marketType, marketCfg, marketParser, exchCfg.Parser, exchCfg.RestURL, config, writer, health, log)
 				if err != nil {
 					errChan <- err
 				}
@@ -679,8 +693,12 @@ func parseWebSocket(
 	}
 
 	// Dial WebSocket
-	dialer := websocket.DefaultDialer
-	dialer.HandshakeTimeout = 10 * time.Second
+	// Create a fresh dialer to avoid mutating the global DefaultDialer.
+	// Enable permessage-deflate compression for exchanges that require it (e.g., CoinEx v2).
+	dialer := &websocket.Dialer{
+		HandshakeTimeout: 10 * time.Second,
+		EnableCompression: true, // Negotiate permessage-deflate (RFC 7692)
+	}
 
 	conn, _, err := dialer.DialContext(ctx, wsURL, nil)
 	if err != nil {
@@ -1108,7 +1126,7 @@ func parseDepthMessage(
 ) (string, *RawOrderbook, error) {
 	// Temporary debug: log raw messages for exchanges under investigation
 	switch parser.(type) {
-	case *WhiteBITSpotParser:
+	case *WhiteBITSpotParser, *WhiteBITPerpParser:
 		preview := string(data)
 		if len(preview) > 500 {
 			preview = preview[:500]
@@ -1355,6 +1373,7 @@ func parseDepthMessage(
 	}
 
 	// Step 3f-gzip: BingX format: GZIP compressed, {"dataType":"BTC-USDT@depth","data":{...}}
+	// BingX also sends gzip("Ping") — must respond with "Pong".
 	// Try gzip decompression for exchanges that compress WS messages
 	if len(data) > 2 && data[0] == 0x1f && data[1] == 0x8b {
 		// Looks like gzip magic bytes
@@ -1363,6 +1382,16 @@ func parseDepthMessage(
 			decompressed, readErr := io.ReadAll(gzReader)
 			gzReader.Close()
 			if readErr == nil && len(decompressed) > 0 {
+				// BingX sends gzip-compressed "Ping" text — respond with "Pong"
+				if trimmed := bytes.TrimSpace(decompressed); string(trimmed) == "Ping" {
+					select {
+					case writeBack <- []byte("Pong"):
+						// Pong queued successfully
+					default:
+						fmt.Printf("BINGX_PING: WARNING write-back channel full, dropped Pong\n")
+					}
+					return "", nil, nil
+				}
 				var bingxMsg struct {
 					DataType string `json:"dataType"`
 				}

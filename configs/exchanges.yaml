@@ -240,10 +240,11 @@ exchanges:
       BTCUSDT: BTC/USDT
       ETHUSDT: ETH/USDT
 
-  # --- WhiteBIT Spot ---
+  # --- WhiteBIT Spot & Perpetual ---
   # WhiteBIT uses depth_subscribe/depth_update with full snapshot mode.
   # Estonian FIU license + 10+ EU VASP registrations.
   # server.ping keepalive required.
+  # Perp symbols: BTC_PERP, ETH_PERP (USDT-margined perpetuals)
   - slug: whitebit
     name: WhiteBIT
     type: CEX
@@ -262,9 +263,26 @@ exchanges:
           - BTC/USDT
           - ETH/USDT
         ws_endpoint: "wss://api.whitebit.com/ws"
+      perp:
+        pair_selection:
+          mode: static
+        pairs:
+          - BTC/USDT
+          - ETH/USDT
+          - SOL/USDT
+          - XRP/USDT
+          - DOGE/USDT
+          - ADA/USDT
+          - AVAX/USDT
+          - LINK/USDT
+          - TON/USDT
+          - SUI/USDT
+        ws_endpoint: "wss://api.whitebit.com/ws"
     symbol_map:
       BTC_USDT: BTC/USDT
       ETH_USDT: ETH/USDT
+      BTC_PERP: BTC/USDT
+      ETH_PERP: ETH/USDT
 
   # --- BingX Spot & Perpetual ---
   # BingX sends GZIP-compressed WS messages. Parser must decompress.
@@ -303,44 +321,5 @@ exchanges:
       BTC-USDT: BTC/USDT
       ETH-USDT: ETH/USDT
 
-  # --- Arkham Spot & Perpetual ---
-  # Arkham is a new CLOB exchange with 0% maker fees.
-  # API spec is estimated — may need adjustment after live testing.
-  # VASP registered in Poland.
-  - slug: arkham
-    name: Arkham
-    type: CEX
-    parser: arkham
-    rate_limit_ms: 100
-    rest_url: "https://arkm.com"
-    markets:
-      spot:
-        pair_selection:
-          mode: static
-          max_pairs: 10
-          exclude_top_n: 0
-          quote_filter: "USDT"
-          min_volume_usd: 10000
-        pairs:
-          - BTC/USDT
-          - ETH/USDT
-          - SOL/USDT
-          - ARKM/USDT
-        ws_endpoint: "wss://arkm.com/ws/v1"
-      perp:
-        pair_selection:
-          mode: static
-          max_pairs: 10
-          exclude_top_n: 0
-          quote_filter: "USDT"
-          min_volume_usd: 10000
-        pairs:
-          - BTC/USDT
-          - ETH/USDT
-          - SOL/USDT
-        ws_endpoint: "wss://arkm.com/ws/v1"
-    symbol_map:
-      BTC-USDT: BTC/USDT
-      ETH-USDT: ETH/USDT
-      SOL-USDT: SOL/USDT
-      ARKM-USDT: ARKM/USDT
+  # --- Arkham — DISABLED (zero volume on all pairs) ---
+  # - slug: arkham
