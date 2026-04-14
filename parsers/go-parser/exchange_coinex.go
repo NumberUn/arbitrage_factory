@@ -94,8 +94,9 @@ func (p *CoinExSpotParser) BuildSubscribeMsg(pairs []string) ([]byte, error) {
 	marketList := make([]interface{}, 0, len(pairs))
 	for _, pair := range pairs {
 		symbol := p.GetPairSymbol(pair) // e.g., "BTC/USDT" -> "BTCUSDT"
-		// [symbol, depth_limit, price_interval, full_push_flag]
-		marketList = append(marketList, []interface{}{symbol, 20, "0", true})
+		// [symbol, depth_limit, price_interval, diff_flag]
+		// diff_flag: false = full snapshots only, true = incremental diffs
+		marketList = append(marketList, []interface{}{symbol, 20, "0", false})
 	}
 
 	msg := map[string]interface{}{
@@ -256,8 +257,9 @@ func (p *CoinExFuturesParser) BuildSubscribeMsg(pairs []string) ([]byte, error) 
 	marketList := make([]interface{}, 0, len(pairs))
 	for _, pair := range pairs {
 		symbol := p.GetPairSymbol(pair) // e.g., "BTC/USDT" -> "BTCUSDT"
-		// [symbol, depth_limit, price_interval, full_push_flag]
-		marketList = append(marketList, []interface{}{symbol, 20, "0", true})
+		// [symbol, depth_limit, price_interval, diff_flag]
+		// diff_flag: false = full snapshots only, true = incremental diffs
+		marketList = append(marketList, []interface{}{symbol, 20, "0", false})
 	}
 
 	msg := map[string]interface{}{

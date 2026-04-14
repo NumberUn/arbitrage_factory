@@ -694,17 +694,31 @@ func parseWebSocket(
 
 	// Dial WebSocket
 	// Create a fresh dialer to avoid mutating the global DefaultDialer.
-	// Enable permessage-deflate compression for exchanges that require it (e.g., CoinEx v2).
 	dialer := &websocket.Dialer{
 		HandshakeTimeout: 10 * time.Second,
-		EnableCompression: true, // Negotiate permessage-deflate (RFC 7692)
+	}
+	// Only enable permessage-deflate for exchanges that require it.
+	// WARNING: Enabling globally breaks exchanges that use app-level compression
+	// (e.g., BingX uses gzip in message body, not WS-level compression).
+	// CoinEx v2 uses WS-level compression (RFC 7692 / permessage-deflate).
+	switch parser.(type) {
+	case *CoinExSpotParser, *CoinExFuturesParser:
+		dialer.EnableCompression = true
+		fmt.Printf("COINEX_DIAL: enabling permessage-deflate for %s\n", u.Host+u.Path)
 	}
 
-	conn, _, err := dialer.DialContext(ctx, wsURL, nil)
+	conn, wsResp, err := dialer.DialContext(ctx, wsURL, nil)
 	if err != nil {
 		return fmt.Errorf("dial websocket: %w", err)
 	}
 	defer conn.Close()
+
+	// Log WS upgrade response headers for compression debugging
+	if wsResp != nil {
+		if ext := wsResp.Header.Get("Sec-WebSocket-Extensions"); ext != "" {
+			fmt.Printf("WS_UPGRADE: %s extensions=%s\n", u.Host+u.Path, ext)
+		}
+	}
 
 	log.Info("connected", zap.String("ws_url", u.Host+u.Path))
 
@@ -728,6 +742,13 @@ func parseWebSocket(
 			}
 			if err := conn.WriteMessage(websocket.TextMessage, []byte(msg)); err != nil {
 				return fmt.Errorf("write subscribe: %w", err)
+			}
+			// Debug: log subscription message for exchanges under investigation
+			switch parser.(type) {
+			case *CoinExSpotParser, *CoinExFuturesParser:
+				fmt.Printf("COINEX_SUB: sent: %s\n", msg)
+			case *BingXSpotParser, *BingXPerpParser:
+				fmt.Printf("BINGX_SUB: sent: %s\n", msg)
 			}
 		}
 		log.Debug("subscribed", zap.Strings("pairs", pairs))
@@ -1144,6 +1165,17 @@ func parseDepthMessage(
 			preview = preview[:500]
 		}
 		fmt.Printf("DERIBIT_RAW: %s\n", preview)
+	case *BingXSpotParser, *BingXPerpParser:
+		// Log first bytes as hex + text for BingX debugging
+		hexPreview := ""
+		if len(data) >= 4 {
+			hexPreview = fmt.Sprintf("[%02x %02x %02x %02x]", data[0], data[1], data[2], data[3])
+		}
+		textPreview := string(data)
+		if len(textPreview) > 200 {
+			textPreview = textPreview[:200]
+		}
+		fmt.Printf("BINGX_RAW: len=%d hex=%s text=%s\n", len(data), hexPreview, textPreview)
 	}
 
 	// Step 0: BingX plain-text "Ping" keepalive — respond with "Pong" via writeBack.

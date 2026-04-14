@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -605,25 +606,30 @@ func (ps *PairSelector) fetchBingXTickers() ([]tickerInfo, error) {
 	}
 	fmt.Printf("BINGX_TICKER_SPOT: endpoint=%s resp_len=%d preview=%s\n", endpoint, len(body), preview)
 
+	// Use json.Decoder with UseNumber to handle quoteVolume as either string or number.
+	// BingX API returns quoteVolume as float64, not string.
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	decoder.UseNumber()
+
 	var resp struct {
 		Code int `json:"code"`
 		Data []struct {
-			Symbol      string `json:"symbol"`      // "BTC-USDT"
-			QuoteVolume string `json:"quoteVolume"`  // 24h volume in quote
+			Symbol      string      `json:"symbol"`      // "BTC-USDT"
+			QuoteVolume json.Number `json:"quoteVolume"`  // 24h volume in quote (can be string or number)
 		} `json:"data"`
 	}
-	if err := json.Unmarshal(body, &resp); err != nil {
+	if err := decoder.Decode(&resp); err != nil {
 		return nil, fmt.Errorf("bingx unmarshal: %w", err)
 	}
 
 	fmt.Printf("BINGX_TICKER_SPOT: code=%d data_count=%d\n", resp.Code, len(resp.Data))
 	if len(resp.Data) > 0 {
-		fmt.Printf("BINGX_TICKER_SPOT: first_item symbol=%s quoteVolume=%s\n", resp.Data[0].Symbol, resp.Data[0].QuoteVolume)
+		fmt.Printf("BINGX_TICKER_SPOT: first_item symbol=%s quoteVolume=%s\n", resp.Data[0].Symbol, resp.Data[0].QuoteVolume.String())
 	}
 
 	var tickers []tickerInfo
 	for _, item := range resp.Data {
-		vol, _ := strconv.ParseFloat(item.QuoteVolume, 64)
+		vol, _ := item.QuoteVolume.Float64()
 		// BTC-USDT → BTC/USDT
 		pair := strings.Replace(item.Symbol, "-", "/", 1)
 		tickers = append(tickers, tickerInfo{pair: pair, quoteVolume: vol})
