@@ -528,13 +528,18 @@ func connectAndParse(
 			close(errChan)
 		}()
 
-		// Wait for all market parsers to finish or error
+		// Wait for all market goroutines to finish. Don't fail-fast:
+		// each market type runs independently. A SPOT crash shouldn't kill PERP.
+		var lastErr error
 		for err := range errChan {
 			if err != nil {
-				return err
+				log.Warn("market parser disconnected (other markets continue independently)",
+					zap.Error(err),
+				)
+				lastErr = err
 			}
 		}
-		return nil
+		return lastErr
 	}
 
 	// Legacy path: single parser with old-style Pairs/WSURL
@@ -712,6 +717,19 @@ func parseWebSocket(
 	}()
 	defer close(pingStop)
 
+	// Debug instrumentation: track processing pipeline performance
+	var (
+		dbgMsgCount      int64
+		dbgTotalParseNs  int64
+		dbgTotalCalcNs   int64
+		dbgTotalWriteNs  int64
+		dbgMaxParseNs    int64
+		dbgMaxCalcNs     int64
+		dbgMaxWriteNs    int64
+		dbgLastReport    = time.Now()
+		dbgReportEvery   = 60 * time.Second
+	)
+
 	// Message processing loop
 	for {
 		select {
@@ -731,6 +749,7 @@ func parseWebSocket(
 
 		// Extend read deadline on every received message
 		conn.SetReadDeadline(time.Now().Add(readTimeout))
+		msgReceivedAt := time.Now()
 
 		// Debug: log first few raw messages per connection for troubleshooting
 		if log.Core().Enabled(zapcore.DebugLevel) {
@@ -742,7 +761,9 @@ func parseWebSocket(
 		}
 
 		// Determine which pair this message is for (exchange-specific logic)
+		parseStart := time.Now()
 		pair, rawOB, err := parseDepthMessage(data, pairs, parser, log)
+		parseDur := time.Since(parseStart).Nanoseconds()
 		if err != nil {
 			log.Debug("parse error", zap.Error(err))
 			continue
@@ -762,7 +783,9 @@ func parseWebSocket(
 		}
 
 		// Calculate effective top-of-book
+		calcStart := time.Now()
 		tob := CalcEffectiveTOB(rawOB, exchangeID, config.MinDepthUSD, config.MaxInternalLatencyUs)
+		calcDur := time.Since(calcStart).Nanoseconds()
 		tob.QuoteAsset = rawOB.QuoteAsset
 		tob.MarketType = rawOB.MarketType
 
@@ -773,8 +796,62 @@ func parseWebSocket(
 		}
 
 		// Record in writer and health monitor
+		writeStart := time.Now()
 		writer.Add(tob)
+		writeDur := time.Since(writeStart).Nanoseconds()
 		health.RecordLatency(exchangeID, tob.MarketType, tob.LatencyUs)
+
+		// Debug: detect message queue backlog
+		if tob.LatencyUs > 5_000_000 { // > 5 seconds
+			log.Warn("PERF_DEBUG: message queue backlog detected",
+				zap.Int64("exchange_latency_ms", tob.LatencyUs/1000),
+				zap.String("pair", pair),
+				zap.Duration("process_time", time.Since(msgReceivedAt)),
+			)
+		}
+
+		// Update stats
+		dbgMsgCount++
+		dbgTotalParseNs += parseDur
+		dbgTotalCalcNs += calcDur
+		dbgTotalWriteNs += writeDur
+		if parseDur > dbgMaxParseNs {
+			dbgMaxParseNs = parseDur
+		}
+		if calcDur > dbgMaxCalcNs {
+			dbgMaxCalcNs = calcDur
+		}
+		if writeDur > dbgMaxWriteNs {
+			dbgMaxWriteNs = writeDur
+		}
+
+		// Periodic reporting
+		if time.Since(dbgLastReport) >= dbgReportEvery {
+			totalProcessNs := dbgTotalParseNs + dbgTotalCalcNs + dbgTotalWriteNs
+			log.Info("PERF_DEBUG: pipeline stats",
+				zap.Int64("msg_count", dbgMsgCount),
+				zap.Duration("period", time.Since(dbgLastReport)),
+				zap.Float64("msg_per_sec", float64(dbgMsgCount)/time.Since(dbgLastReport).Seconds()),
+				zap.Int64("avg_parse_us", dbgTotalParseNs/max(dbgMsgCount, 1)/1000),
+				zap.Int64("avg_calc_us", dbgTotalCalcNs/max(dbgMsgCount, 1)/1000),
+				zap.Int64("avg_write_us", dbgTotalWriteNs/max(dbgMsgCount, 1)/1000),
+				zap.Int64("max_parse_us", dbgMaxParseNs/1000),
+				zap.Int64("max_calc_us", dbgMaxCalcNs/1000),
+				zap.Int64("max_write_us", dbgMaxWriteNs/1000),
+				zap.Int64("total_process_us", totalProcessNs/max(dbgMsgCount, 1)/1000),
+				zap.Int64("exchange_latency_ms", tob.LatencyUs/1000),
+				zap.String("pair", pair),
+			)
+			// Reset counters
+			dbgMsgCount = 0
+			dbgTotalParseNs = 0
+			dbgTotalCalcNs = 0
+			dbgTotalWriteNs = 0
+			dbgMaxParseNs = 0
+			dbgMaxCalcNs = 0
+			dbgMaxWriteNs = 0
+			dbgLastReport = time.Now()
+		}
 	}
 }
 
@@ -839,6 +916,24 @@ func parseDepthMessage(
 		}
 		// Unknown symbol — might be a subscription ack for a valid pair
 		// Fall through to step 5 to let parser handle it
+	}
+
+	// Step 3b: Hyperliquid-style format: {"channel":"l2Book","data":{"coin":"BTC",...}}
+	var hlMsg struct {
+		Channel string `json:"channel"`
+		Data    struct {
+			Coin string `json:"coin"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(data, &hlMsg); err == nil && hlMsg.Channel == "l2Book" && hlMsg.Data.Coin != "" {
+		for _, p := range pairs {
+			if parser.GetPairSymbol(p) == hlMsg.Data.Coin {
+				rawOB, err := parser.ParseMessage(data, p)
+				return p, rawOB, err
+			}
+		}
+		// Unknown coin symbol, skip
+		return "", nil, nil
 	}
 
 	// Step 4: Try BitMEX-style format: {"table":"orderBookL2_25","data":[{"symbol":"XBTUSD",...}]}

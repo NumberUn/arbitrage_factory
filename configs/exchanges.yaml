@@ -173,17 +173,6 @@ exchanges:
           - BTC/USDC
           - ETH/USDC
         ws_endpoint: "wss://api.hyperliquid.xyz/ws"
-      spot:
-        pair_selection:
-          mode: dynamic
-          max_pairs: 20
-          exclude_top_n: 0
-          quote_filter: "USDC"
-          min_volume_usd: 10000
-        pairs:
-          - HYPE/USDC
-          - PURR/USDC
-        ws_endpoint: "wss://api.hyperliquid.xyz/ws"
     symbol_map:
       BTC: BTC/USDC
       ETH: ETH/USDC

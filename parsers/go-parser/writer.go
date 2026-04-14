@@ -161,6 +161,7 @@ func (bw *BatchWriter) flushBatch(ctx context.Context, batch []*EffectiveTOB) {
 	}
 
 	query := sb.String()
+	flushStart := time.Now()
 	err := bw.db.ExecBatch(ctx, query, [][]interface{}{flatArgs})
 	if err != nil {
 		bw.logger.Error("failed to flush batch",
@@ -171,13 +172,15 @@ func (bw *BatchWriter) flushBatch(ctx context.Context, batch []*EffectiveTOB) {
 	}
 
 	elapsed := time.Since(start)
+	flushDur := time.Since(flushStart)
 	bw.totalWrites += int64(len(batch))
 	bw.totalFlushes++
 	bw.lastFlushTime = time.Now()
 
-	bw.logger.Debug("batch flushed",
+	bw.logger.Info("PERF_DEBUG: batch flush",
 		zap.Int("rows", len(batch)),
-		zap.Duration("elapsed", elapsed),
+		zap.Duration("flush_duration", flushDur),
+		zap.Duration("total_elapsed", elapsed),
 		zap.Int64("total_writes", bw.totalWrites),
 	)
 }
