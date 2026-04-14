@@ -1123,19 +1123,31 @@ func (ps *PairSelector) fetchBTSETickers() ([]tickerInfo, error) {
 }
 
 // fetchBTSEPerpTickers fetches from BTSE futures market summary.
-// BTSE uses /futures/api/market_summary (mirrors /spot/api/v3.2/market_summary).
-// Fallback: try /futures/api/v3.2/market_summary if first fails.
+// BTSE futures API versions vary. We try multiple paths.
+// Also try: use spot market_summary and filter for perpetual symbols (PFC suffix).
 func (ps *PairSelector) fetchBTSEPerpTickers() ([]tickerInfo, error) {
-	// Try primary endpoint
-	endpoint := ps.restURL + "/futures/api/market_summary"
-	body, err := ps.httpGet(endpoint)
-	if err != nil {
-		// Fallback endpoint
-		endpoint = ps.restURL + "/futures/api/v3.2/market_summary"
+	// Try multiple BTSE futures endpoints in order of likelihood
+	endpoints := []string{
+		ps.restURL + "/futures/api/v2.2/market_summary",
+		ps.restURL + "/futures/api/v2.1/market_summary",
+		ps.restURL + "/futures/api/market_summary",
+		ps.restURL + "/futures/api/v3.2/market_summary",
+	}
+
+	var body []byte
+	var err error
+	for _, endpoint := range endpoints {
 		body, err = ps.httpGet(endpoint)
-		if err != nil {
-			return nil, fmt.Errorf("btse perp both endpoints failed: %w", err)
+		if err == nil {
+			ps.logger.Info("btse perp ticker endpoint found", zap.String("endpoint", endpoint))
+			break
 		}
+		ps.logger.Debug("btse perp endpoint failed", zap.String("endpoint", endpoint), zap.Error(err))
+	}
+	if err != nil {
+		// Last resort: fetch from spot endpoint and filter for perpetual symbols
+		ps.logger.Warn("btse perp: all futures endpoints failed, trying spot endpoint for PFC symbols")
+		return ps.fetchBTSEPerpFromSpot()
 	}
 
 	// BTSE returns volume as number — use json.Number
@@ -1162,6 +1174,45 @@ func (ps *PairSelector) fetchBTSEPerpTickers() ([]tickerInfo, error) {
 		}
 		result = append(result, tickerInfo{pair: pair, quoteVolume: vol})
 	}
+	return result, nil
+}
+
+// fetchBTSEPerpFromSpot uses the spot market_summary endpoint and filters
+// for perpetual symbols (suffix "PFC" = Perpetual Futures Contract).
+// This is a fallback when all futures-specific endpoints return 404.
+func (ps *PairSelector) fetchBTSEPerpFromSpot() ([]tickerInfo, error) {
+	endpoint := ps.restURL + "/spot/api/v3.2/market_summary"
+	body, err := ps.httpGet(endpoint)
+	if err != nil {
+		return nil, fmt.Errorf("btse spot fallback for perp: %w", err)
+	}
+
+	var tickers []struct {
+		Symbol string      `json:"symbol"`
+		Volume json.Number `json:"volume"`
+	}
+	if err := json.Unmarshal(body, &tickers); err != nil {
+		return nil, fmt.Errorf("btse spot unmarshal for perp: %w", err)
+	}
+
+	var result []tickerInfo
+	for _, t := range tickers {
+		// Filter for perpetual symbols: "BTCPFC", "ETHPFC", etc.
+		if !strings.HasSuffix(t.Symbol, "PFC") {
+			continue
+		}
+		vol, _ := t.Volume.Float64()
+		base := strings.TrimSuffix(t.Symbol, "PFC")
+		pair := base + "/USD"
+		result = append(result, tickerInfo{pair: pair, quoteVolume: vol})
+	}
+
+	if len(result) == 0 {
+		return nil, fmt.Errorf("btse spot: no PFC (perpetual) symbols found")
+	}
+
+	ps.logger.Info("btse perp: found perpetual symbols via spot endpoint",
+		zap.Int("count", len(result)))
 	return result, nil
 }
 

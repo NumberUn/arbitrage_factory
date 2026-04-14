@@ -445,41 +445,14 @@ exchanges:
       BTC_USDT: BTC/USDT
       ETH_USDT: ETH/USDT
 
-  # --- BTSE Spot & Perp ---
-  # BTSE — mid-tier exchange with spot + futures.
-  # WS uses orderBookL2Api topic. Perp symbols have "_0" suffix.
-  - slug: btse
-    name: BTSE
-    type: CEX
-    parser: btse
-    rate_limit_ms: 100
-    rest_url: "https://api.btse.com"
-    markets:
-      spot:
-        pair_selection:
-          mode: dynamic
-          max_pairs: 20
-          exclude_top_n: 5
-          quote_filter: "USDT"
-          min_volume_usd: 10000
-        pairs:
-          - BTC/USDT
-          - ETH/USDT
-        ws_endpoint: "wss://ws.btse.com/ws/oss/spot"
-      perp:
-        pair_selection:
-          mode: dynamic
-          max_pairs: 15
-          exclude_top_n: 0
-          quote_filter: "USD"
-          min_volume_usd: 10000
-        pairs:
-          - BTC/USD
-          - ETH/USD
-        ws_endpoint: "wss://ws.btse.com/ws/oss/futures"
-    symbol_map:
-      BTC-USDT: BTC/USDT
-      ETH-USDT: ETH/USDT
+  # --- BTSE — DISABLED (phantom liquidity, orders don't execute) ---
+  # BTSE has drawn/fake liquidity in orderbooks. Limit orders sit in spread
+  # for hours without execution despite last trade data showing "active" trading.
+  # Useless for spatial arbitrage — removing to save resources.
+  # - slug: btse
+  #   name: BTSE
+  #   type: CEX
+  #   parser: btse
 
   # --- Drift Protocol Perp ---
   # Drift — Solana DEX with perpetual markets.

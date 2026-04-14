@@ -133,8 +133,8 @@ func (p *DriftPerpParser) ParseMessage(data []byte, pair string) (*RawOrderbook,
 		return nil, fmt.Errorf("drift unmarshal: %w", err)
 	}
 
-	// Only process orderbook updates
-	if msg.Type != "orderbook" || msg.Channel != "orderbook" {
+	// Only process orderbook updates — match on channel, type can vary
+	if msg.Channel != "orderbook" {
 		return nil, nil
 	}
 

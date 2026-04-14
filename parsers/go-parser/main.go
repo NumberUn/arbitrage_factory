@@ -1632,13 +1632,15 @@ func parseDepthMessage(
 		return "", nil, nil
 	}
 
-	// Step 3k: Drift format: {"type":"orderbook","channel":"orderbook","market":"SOL-PERP",...}
+	// Step 3k: Drift format: {"channel":"orderbook","market":"SOL-PERP","data":{...}}
+	// Note: Drift response may have type="update" or type="orderbook" or no type at all.
+	// We match on channel="orderbook" + market being non-empty.
 	var driftMsg struct {
 		Type    string `json:"type"`
 		Channel string `json:"channel"`
 		Market  string `json:"market"`
 	}
-	if err := json.Unmarshal(data, &driftMsg); err == nil && driftMsg.Type == "orderbook" && driftMsg.Channel == "orderbook" && driftMsg.Market != "" {
+	if err := json.Unmarshal(data, &driftMsg); err == nil && driftMsg.Channel == "orderbook" && driftMsg.Market != "" {
 		for _, p := range pairs {
 			if parser.GetPairSymbol(p) == driftMsg.Market {
 				rawOB, err := parser.ParseMessage(data, p)
