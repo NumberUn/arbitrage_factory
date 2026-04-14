@@ -176,6 +176,7 @@ func (a *ArbAnalyzer) queryDataQuality(ctx context.Context, start, end time.Time
 		FROM orderbook_snapshots os
 		JOIN exchanges e ON e.id = os.exchange_id
 		WHERE os.ts_local >= $1 AND os.ts_local < $2
+		  AND (os.latency_us < 10000000 OR os.latency_us = 0)  -- exclude corrupt data (>10s latency)
 		GROUP BY e.name, os.market_type
 		ORDER BY e.name, os.market_type
 	`
@@ -356,6 +357,7 @@ func (a *ArbAnalyzer) getActivePairs(ctx context.Context, start, end time.Time) 
 		FROM orderbook_snapshots os
 		JOIN exchanges e ON e.id = os.exchange_id
 		WHERE os.ts_local >= $1 AND os.ts_local < $2
+		  AND (os.latency_us < 10000000 OR os.latency_us = 0)
 		ORDER BY e.name, os.pair, os.market_type
 	`
 
@@ -453,6 +455,7 @@ func (a *ArbAnalyzer) analyzeSpreadPair(
 			WHERE exchange_id = $1 AND pair = $2
 			  AND ts_local >= $5 AND ts_local < $6
 			  AND bid_price > 0 AND ask_price > 0
+			  AND (latency_us < 10000000 OR latency_us = 0)
 			GROUP BY bucket
 		),
 		snaps_b AS (
@@ -466,6 +469,7 @@ func (a *ArbAnalyzer) analyzeSpreadPair(
 			WHERE exchange_id = $3 AND pair = $4
 			  AND ts_local >= $5 AND ts_local < $6
 			  AND bid_price > 0 AND ask_price > 0
+			  AND (latency_us < 10000000 OR latency_us = 0)
 			GROUP BY bucket
 		),
 		matched AS (

@@ -119,8 +119,8 @@ func (p *WhiteBITSpotParser) ParseMessage(data []byte, pair string) (*RawOrderbo
 		return nil, fmt.Errorf("whitebit spot params unmarshal: %w", err)
 	}
 
-	if len(params) < 3 {
-		return nil, fmt.Errorf("whitebit spot: insufficient params (expected 3, got %d)", len(params))
+	if len(params) < 2 {
+		return nil, fmt.Errorf("whitebit spot: insufficient params (expected >=2, got %d)", len(params))
 	}
 
 	// params[0]: boolean (true=snapshot, false=delta)
@@ -140,10 +140,11 @@ func (p *WhiteBITSpotParser) ParseMessage(data []byte, pair string) (*RawOrderbo
 		return nil, fmt.Errorf("whitebit spot: failed to parse depth update: %w", err)
 	}
 
-	// params[2]: market name (for validation/logging)
-	var market string
-	if err := json.Unmarshal(params[2], &market); err != nil {
-		return nil, fmt.Errorf("whitebit spot: failed to parse market name: %w", err)
+	// params[2]: market name (optional — used for validation/logging only)
+	// WhiteBIT docs specify 3 params but we handle 2-param case defensively
+	if len(params) >= 3 {
+		var market string
+		_ = json.Unmarshal(params[2], &market) // best-effort, not critical
 	}
 
 	return p.parseDepthUpdate(&depthUpdate, pair)

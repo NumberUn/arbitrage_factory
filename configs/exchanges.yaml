@@ -224,7 +224,7 @@ exchanges:
         pairs:
           - BTC/USDT
           - ETH/USDT
-        ws_endpoint: "wss://socket.coinex.com/"
+        ws_endpoint: "wss://socket.coinex.com/v2/spot"
       perp:
         pair_selection:
           mode: dynamic
@@ -235,7 +235,7 @@ exchanges:
         pairs:
           - BTC/USDT
           - ETH/USDT
-        ws_endpoint: "wss://perpetual.coinex.com/"
+        ws_endpoint: "wss://socket.coinex.com/v2/futures"
     symbol_map:
       BTCUSDT: BTC/USDT
       ETHUSDT: ETH/USDT

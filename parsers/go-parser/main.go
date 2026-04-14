@@ -1198,11 +1198,19 @@ func parseDepthMessage(
 			return "", nil, nil
 		}
 		// Other Deribit JSON-RPC messages (subscription ack, heartbeat, ping response, etc.)
-		// Log at debug level for troubleshooting
-		log.Debug("deribit non-subscription message",
-			zap.String("method", deribitMsg.Method),
-			zap.String("jsonrpc", deribitMsg.Jsonrpc),
-		)
+		// Log with fmt.Printf for guaranteed output (not filtered by log level)
+		preview := string(data)
+		if len(preview) > 500 {
+			preview = preview[:500]
+		}
+		fmt.Printf("DERIBIT_RPC: method=%s data=%s\n", deribitMsg.Method, preview)
+
+		// Handle Deribit test_request heartbeat — must respond with public/test
+		if deribitMsg.Method == "heartbeat" {
+			// Deribit sends {"jsonrpc":"2.0","method":"heartbeat","params":{"type":"test_request"}}
+			// We must respond — handled by the ping goroutine's periodic public/ping
+			log.Debug("deribit heartbeat received")
+		}
 		return "", nil, nil
 	}
 
@@ -1224,20 +1232,39 @@ func parseDepthMessage(
 	}
 
 	// Step 3e: WhiteBIT format: {"method":"depth_update","params":[bool, {data}, "BTC_USDT"]}
+	// WhiteBIT docs specify 3 params, but handle 2-param case defensively.
 	var whitebitMsg struct {
 		Method string            `json:"method"`
 		Params []json.RawMessage `json:"params"`
 	}
-	if err := json.Unmarshal(data, &whitebitMsg); err == nil && whitebitMsg.Method == "depth_update" && len(whitebitMsg.Params) >= 3 {
-		// Market name is the 3rd param
-		var market string
-		if err := json.Unmarshal(whitebitMsg.Params[2], &market); err == nil && market != "" {
-			for _, p := range pairs {
-				if parser.GetPairSymbol(p) == market {
-					rawOB, err := parser.ParseMessage(data, p)
-					return p, rawOB, err
+	if err := json.Unmarshal(data, &whitebitMsg); err == nil && whitebitMsg.Method == "depth_update" && len(whitebitMsg.Params) >= 2 {
+		var matchedPair string
+
+		// Try to extract market name from 3rd param
+		if len(whitebitMsg.Params) >= 3 {
+			var market string
+			if err := json.Unmarshal(whitebitMsg.Params[2], &market); err == nil && market != "" {
+				for _, p := range pairs {
+					if parser.GetPairSymbol(p) == market {
+						matchedPair = p
+						break
+					}
+				}
+				if matchedPair == "" {
+					// Market name found but doesn't match any subscribed pair
+					log.Debug("whitebit market mismatch", zap.String("market", market))
 				}
 			}
+		}
+
+		// Fallback: if only 2 params or market didn't match, use single-pair routing
+		if matchedPair == "" && len(pairs) == 1 {
+			matchedPair = pairs[0]
+		}
+
+		if matchedPair != "" {
+			rawOB, err := parser.ParseMessage(data, matchedPair)
+			return matchedPair, rawOB, err
 		}
 		return "", nil, nil
 	}

@@ -11,7 +11,7 @@ import (
 // =============================================================================
 
 func TestCalcWeightedSide_SingleLevelSufficient(t *testing.T) {
-	// Best bid is $100 * 1.0 BTC = $100 > $50 threshold → use it directly
+	// Best bid is $100 * 1.0 BTC = $100 > $50 threshold → use full first order
 	levels := []OrderLevel{
 		{Price: 100.0, Qty: 1.0},
 		{Price: 99.0, Qty: 2.0},
@@ -22,17 +22,16 @@ func TestCalcWeightedSide_SingleLevelSufficient(t *testing.T) {
 	if levelsUsed != 1 {
 		t.Errorf("expected 1 level, got %d", levelsUsed)
 	}
-	// Only need $50 worth for VWAP: 0.5 BTC at $100
-	if math.Abs(qty-0.5) > 0.0001 {
-		t.Errorf("expected qty ~0.5, got %f", qty)
+	// Full first order: 1.0 BTC at $100
+	if math.Abs(qty-1.0) > 0.0001 {
+		t.Errorf("expected qty 1.0, got %f", qty)
 	}
 	if math.Abs(price-100.0) > 0.0001 {
 		t.Errorf("expected price 100.0, got %f", price)
 	}
-	// Depth should be TOTAL across all levels: $100 + $198 = $298
-	expectedTotalDepth := 100.0 + (99.0 * 2.0)
-	if math.Abs(depth-expectedTotalDepth) > 0.01 {
-		t.Errorf("expected depth $%.0f, got %f", expectedTotalDepth, depth)
+	// Depth = full first order: $100 (not partial $50)
+	if math.Abs(depth-100.0) > 0.01 {
+		t.Errorf("expected depth $100, got %f", depth)
 	}
 }
 

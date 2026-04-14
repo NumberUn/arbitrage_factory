@@ -41,8 +41,9 @@ import (
 // Defensive parsing: Handles multiple response formats (arrays of strings/floats,
 // nested objects, etc.) and logs errors at WARN level without crashing.
 //
-// Authentication: Optional API key via ARKHAM_API_KEY environment variable.
-// If set, included as "Authorization: Bearer {key}" header.
+// Authentication: API key REQUIRED via ARKHAM_API_KEY environment variable.
+// If set, included as "Arkham-Api-Key: {key}" header.
+// Without API key, Cloudflare returns 403.
 //
 // Source: https://arkm.com (estimated — exact API may differ)
 // =============================================================================
@@ -116,7 +117,7 @@ func (p *ArkhamSpotPoller) FetchOrderbook(ctx context.Context, pair string) (*Ra
 	// Set headers
 	req.Header.Set("User-Agent", "Arbitrage-Parser/1.0")
 	if p.apiKey != "" {
-		req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", p.apiKey))
+		req.Header.Set("Arkham-Api-Key", p.apiKey)
 	}
 
 	resp, err := p.httpClient.Do(req)
@@ -127,7 +128,12 @@ func (p *ArkhamSpotPoller) FetchOrderbook(ctx context.Context, pair string) (*Ra
 
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("http %d: %s", resp.StatusCode, string(body))
+		preview := string(body)
+		if len(preview) > 200 {
+			preview = preview[:200]
+		}
+		fmt.Printf("ARKHAM_HTTP: %d %s → %s\n", resp.StatusCode, url, preview)
+		return nil, fmt.Errorf("http %d: %s", resp.StatusCode, preview)
 	}
 
 	body, err := io.ReadAll(resp.Body)
@@ -218,7 +224,7 @@ func (p *ArkhamPerpPoller) FetchOrderbook(ctx context.Context, pair string) (*Ra
 	// Set headers
 	req.Header.Set("User-Agent", "Arbitrage-Parser/1.0")
 	if p.apiKey != "" {
-		req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", p.apiKey))
+		req.Header.Set("Arkham-Api-Key", p.apiKey)
 	}
 
 	resp, err := p.httpClient.Do(req)
@@ -229,7 +235,12 @@ func (p *ArkhamPerpPoller) FetchOrderbook(ctx context.Context, pair string) (*Ra
 
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("http %d: %s", resp.StatusCode, string(body))
+		preview := string(body)
+		if len(preview) > 200 {
+			preview = preview[:200]
+		}
+		fmt.Printf("ARKHAM_HTTP: %d %s → %s\n", resp.StatusCode, url, preview)
+		return nil, fmt.Errorf("http %d: %s", resp.StatusCode, preview)
 	}
 
 	body, err := io.ReadAll(resp.Body)
