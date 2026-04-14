@@ -231,9 +231,45 @@ func (p *BingXSpotParser) BuildSymbolMap(pairs []string) map[string]string {
 
 // ============================================================================
 // BingXPerpParser implementation
+//
+// IMPORTANT: BingX swap/perpetual API uses a DIFFERENT format than spot!
+// Subscription: "market.depth.BTC-USDT.step0.level20" (not @depth)
+// Data format: bids/asks are objects with "p" and "v" fields (not string arrays)
+//
+// Response format:
+// {
+//   "code": 0,
+//   "dataType": "market.depth.BTC-USDT.step0.level20",
+//   "data": {
+//     "asks": [{"p": 43500.00, "v": 1.234}, ...],
+//     "bids": [{"p": 43499.00, "v": 0.567}, ...],
+//     "ts": 1689152421692
+//   }
+// }
 // ============================================================================
 
+// BingXSwapDepthData represents the orderbook data from BingX swap API
+type BingXSwapDepthData struct {
+	Asks []BingXSwapLevel `json:"asks"` // [{"p": price, "v": volume}, ...]
+	Bids []BingXSwapLevel `json:"bids"` // [{"p": price, "v": volume}, ...]
+	Ts   int64            `json:"ts"`   // timestamp in unix milliseconds
+}
+
+// BingXSwapLevel represents a single price level in BingX swap orderbook
+type BingXSwapLevel struct {
+	P interface{} `json:"p"` // price (can be float64 or string)
+	V interface{} `json:"v"` // volume (can be float64 or string)
+}
+
+// BingXSwapWsMessage represents a decompressed BingX swap WebSocket message
+type BingXSwapWsMessage struct {
+	Code     int             `json:"code"`
+	DataType string          `json:"dataType"` // "market.depth.BTC-USDT.step0.level20"
+	Data     json.RawMessage `json:"data"`
+}
+
 // BuildSubscribeMsg creates WebSocket subscription messages for BingX perpetuals.
+// BingX swap uses "market.depth.{symbol}.step0.level20" format.
 // Returns newline-delimited JSON (one message per pair).
 func (p *BingXPerpParser) BuildSubscribeMsg(pairs []string) ([]byte, error) {
 	var messages []string
@@ -241,9 +277,9 @@ func (p *BingXPerpParser) BuildSubscribeMsg(pairs []string) ([]byte, error) {
 	for i, pair := range pairs {
 		symbol := p.GetPairSymbol(pair) // e.g., "BTC/USDT" -> "BTC-USDT"
 		msg := map[string]interface{}{
-			"id":      fmt.Sprintf("sub-%d", i),
-			"reqType": "sub",
-			"dataType": symbol + "@depth",
+			"id":       fmt.Sprintf("sub-%d", i),
+			"reqType":  "sub",
+			"dataType": fmt.Sprintf("market.depth.%s.step0.level20", symbol),
 		}
 		b, err := json.Marshal(msg)
 		if err != nil {
@@ -266,7 +302,6 @@ func (p *BingXPerpParser) ParseMessage(data []byte, pair string) (*RawOrderbook,
 	// Attempt to decompress GZIP data
 	gzReader, err := gzip.NewReader(bytes.NewReader(data))
 	if err != nil {
-		// If gzip fails, it might be plain text "Ping" or invalid data
 		if string(bytes.TrimSpace(data)) == "Ping" {
 			return nil, nil
 		}
@@ -279,28 +314,85 @@ func (p *BingXPerpParser) ParseMessage(data []byte, pair string) (*RawOrderbook,
 		return nil, fmt.Errorf("bingx perp decompress: %w", err)
 	}
 
-	// Parse the decompressed JSON
-	var msg BingXWsMessage
+	// Log decompressed message for debugging
+	preview := string(decompressed)
+	if len(preview) > 300 {
+		preview = preview[:300]
+	}
+	fmt.Printf("BINGX_PERP_MSG: %s\n", preview)
+
+	// Parse the decompressed JSON (swap format)
+	var msg BingXSwapWsMessage
 	if err := json.Unmarshal(decompressed, &msg); err != nil {
 		return nil, fmt.Errorf("bingx perp unmarshal: %w", err)
 	}
 
-	// Only process @depth messages
-	if !strings.Contains(msg.DataType, "@depth") {
+	// Only process market.depth messages
+	if !strings.Contains(msg.DataType, "market.depth.") {
+		// Also try @depth format in case BingX sends both
+		if strings.Contains(msg.DataType, "@depth") {
+			// Spot-style format — try parsing as spot-style data
+			var spotDepth BingXDepthData
+			if err := json.Unmarshal(msg.Data, &spotDepth); err == nil {
+				return p.parseSpotStyleDepth(&spotDepth, pair)
+			}
+		}
 		return nil, nil
 	}
 
-	var depthData BingXDepthData
+	var depthData BingXSwapDepthData
 	if err := json.Unmarshal(msg.Data, &depthData); err != nil {
 		return nil, fmt.Errorf("bingx perp depth unmarshal: %w", err)
 	}
 
-	return p.parseDepth(&depthData, pair)
+	return p.parseSwapDepth(&depthData, pair)
 }
 
-// parseDepth converts BingXDepthData to RawOrderbook for perpetual markets.
-func (p *BingXPerpParser) parseDepth(depth *BingXDepthData, pair string) (*RawOrderbook, error) {
-	// Parse bids (buy side, sorted desc by price)
+// parseSwapDepth converts BingXSwapDepthData to RawOrderbook for perpetual markets.
+func (p *BingXPerpParser) parseSwapDepth(depth *BingXSwapDepthData, pair string) (*RawOrderbook, error) {
+	bids := make([]OrderLevel, 0, len(depth.Bids))
+	for _, level := range depth.Bids {
+		price := parseSwapFloat(level.P)
+		qty := parseSwapFloat(level.V)
+		if price > 0 && qty > 0 {
+			bids = append(bids, OrderLevel{Price: price, Qty: qty})
+		}
+	}
+
+	asks := make([]OrderLevel, 0, len(depth.Asks))
+	for _, level := range depth.Asks {
+		price := parseSwapFloat(level.P)
+		qty := parseSwapFloat(level.V)
+		if price > 0 && qty > 0 {
+			asks = append(asks, OrderLevel{Price: price, Qty: qty})
+		}
+	}
+
+	var tsExchange time.Time
+	if depth.Ts > 0 {
+		tsExchange = time.UnixMilli(depth.Ts)
+	}
+
+	var quoteAsset string
+	parts := strings.Split(pair, "/")
+	if len(parts) == 2 {
+		quoteAsset = parts[1]
+	}
+
+	return &RawOrderbook{
+		Exchange:       "bingx",
+		Pair:           pair,
+		TsExchange:     tsExchange,
+		Bids:           bids,
+		Asks:           asks,
+		MarketType:     "PERP",
+		QuoteAsset:     quoteAsset,
+		PushIntervalMs: 0,
+	}, nil
+}
+
+// parseSpotStyleDepth handles @depth format data (fallback if BingX sends spot-style for swap)
+func (p *BingXPerpParser) parseSpotStyleDepth(depth *BingXDepthData, pair string) (*RawOrderbook, error) {
 	bids := make([]OrderLevel, 0, len(depth.Bids))
 	for _, level := range depth.Bids {
 		if len(level) < 2 {
@@ -319,7 +411,6 @@ func (p *BingXPerpParser) parseDepth(depth *BingXDepthData, pair string) (*RawOr
 		}
 	}
 
-	// Parse asks (sell side, sorted asc by price)
 	asks := make([]OrderLevel, 0, len(depth.Asks))
 	for _, level := range depth.Asks {
 		if len(level) < 2 {
@@ -338,13 +429,11 @@ func (p *BingXPerpParser) parseDepth(depth *BingXDepthData, pair string) (*RawOr
 		}
 	}
 
-	// Extract timestamp from perpetual message (unix milliseconds)
 	var tsExchange time.Time
 	if depth.T > 0 {
 		tsExchange = time.UnixMilli(depth.T)
 	}
 
-	// Extract quote asset from pair (e.g., "BTC/USDT" -> "USDT")
 	var quoteAsset string
 	parts := strings.Split(pair, "/")
 	if len(parts) == 2 {
@@ -359,8 +448,24 @@ func (p *BingXPerpParser) parseDepth(depth *BingXDepthData, pair string) (*RawOr
 		Asks:           asks,
 		MarketType:     "PERP",
 		QuoteAsset:     quoteAsset,
-		PushIntervalMs: 0, // Perpetual has real timestamp, no interval estimation needed
+		PushIntervalMs: 0,
 	}, nil
+}
+
+// parseSwapFloat extracts a float64 from an interface{} that can be float64 or string
+func parseSwapFloat(v interface{}) float64 {
+	switch val := v.(type) {
+	case float64:
+		return val
+	case string:
+		f, _ := strconv.ParseFloat(val, 64)
+		return f
+	case json.Number:
+		f, _ := val.Float64()
+		return f
+	default:
+		return 0
+	}
 }
 
 // GetWSURL returns the WebSocket URL for BingX perpetuals

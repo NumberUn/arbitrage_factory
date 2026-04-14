@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"compress/flate"
 	"compress/gzip"
 	"compress/zlib"
 	"context"
@@ -430,7 +431,7 @@ func runExchangeParser(
 	case "coinex":
 		parser = &CoinExSpotParser{}
 	case "whitebit":
-		parser = &WhiteBITSpotParser{}
+		parser = NewWhiteBITSpotParser()
 	case "bingx":
 		parser = &BingXSpotParser{}
 	case "arkham":
@@ -500,7 +501,7 @@ func connectAndParse(
 				case "coinex":
 					marketParser = &CoinExFuturesParser{}
 				case "whitebit":
-					marketParser = &WhiteBITPerpParser{}
+					marketParser = NewWhiteBITPerpParser()
 				}
 			}
 
@@ -629,6 +630,8 @@ func connectAndParseMarket(
 			marketParser = &CoinExFuturesParser{}
 		case "bingx":
 			marketParser = &BingXPerpParser{}
+		case "whitebit":
+			marketParser = NewWhiteBITPerpParser()
 		case "deribit":
 			// Deribit default parser is already perp, no swap needed
 			marketParser = parser
@@ -697,15 +700,12 @@ func parseWebSocket(
 	dialer := &websocket.Dialer{
 		HandshakeTimeout: 10 * time.Second,
 	}
-	// Only enable permessage-deflate for exchanges that require it.
-	// WARNING: Enabling globally breaks exchanges that use app-level compression
-	// (e.g., BingX uses gzip in message body, not WS-level compression).
-	// CoinEx v2 uses WS-level compression (RFC 7692 / permessage-deflate).
-	switch parser.(type) {
-	case *CoinExSpotParser, *CoinExFuturesParser:
-		dialer.EnableCompression = true
-		fmt.Printf("COINEX_DIAL: enabling permessage-deflate for %s\n", u.Host+u.Path)
-	}
+	// NOTE: CoinEx v2 was tested with EnableCompression=true (V7) but the server
+	// did NOT negotiate permessage-deflate (no Sec-WebSocket-Extensions in response).
+	// CoinEx sends app-level compressed data instead. We now handle it via raw
+	// deflate decompression in parseDepthMessage (Step 3f-deflate).
+	// EnableCompression is intentionally OFF for all exchanges.
+	fmt.Printf("WS_DIAL: connecting to %s (no EnableCompression)\n", u.Host+u.Path)
 
 	conn, wsResp, err := dialer.DialContext(ctx, wsURL, nil)
 	if err != nil {
@@ -1398,9 +1398,31 @@ func parseDepthMessage(
 			zlibReader.Close()
 			if readErr == nil && len(decompressed) > 0 {
 				fmt.Printf("COINEX_ZLIB: decompressed %d→%d bytes: %.200s\n", len(data), len(decompressed), string(decompressed))
-				// Re-parse the decompressed JSON through normal message routing
 				return parseDepthMessage(decompressed, pairs, parser, log, writeBack)
 			}
+		}
+	}
+
+	// Step 3f-deflate: Raw deflate (no zlib/gzip header).
+	// CoinEx v2 may send raw deflate data when permessage-deflate is not negotiated.
+	// Try raw deflate on any binary data that isn't JSON, gzip, or zlib.
+	if len(data) > 2 && data[0] != '{' && data[0] != '[' && !(data[0] == 0x1f && data[1] == 0x8b) && !(data[0] == 0x78) {
+		deflateReader := flate.NewReader(bytes.NewReader(data))
+		decompressed, readErr := io.ReadAll(deflateReader)
+		deflateReader.Close()
+		if readErr == nil && len(decompressed) > 2 && (decompressed[0] == '{' || decompressed[0] == '[') {
+			fmt.Printf("COINEX_DEFLATE: raw deflate %d→%d bytes: %.200s\n", len(data), len(decompressed), string(decompressed))
+			return parseDepthMessage(decompressed, pairs, parser, log, writeBack)
+		}
+		// If raw deflate failed, log the first bytes for diagnosis
+		switch parser.(type) {
+		case *CoinExSpotParser, *CoinExFuturesParser:
+			hexPreview := ""
+			for i := 0; i < len(data) && i < 16; i++ {
+				hexPreview += fmt.Sprintf("%02x ", data[i])
+			}
+			fmt.Printf("COINEX_BINARY: len=%d hex=[%s] deflate_err=%v deflate_len=%d\n",
+				len(data), hexPreview, readErr, len(decompressed))
 		}
 	}
 
@@ -1427,13 +1449,27 @@ func parseDepthMessage(
 				var bingxMsg struct {
 					DataType string `json:"dataType"`
 				}
-				if err := json.Unmarshal(decompressed, &bingxMsg); err == nil && strings.Contains(bingxMsg.DataType, "@depth") {
-					// Extract symbol: "BTC-USDT@depth" → "BTC-USDT"
-					symbol := strings.Split(bingxMsg.DataType, "@")[0]
-					for _, p := range pairs {
-						if parser.GetPairSymbol(p) == symbol {
-							rawOB, err := parser.ParseMessage(data, p) // pass original gzipped data — parser handles decompression
-							return p, rawOB, err
+				if err := json.Unmarshal(decompressed, &bingxMsg); err == nil {
+					if strings.Contains(bingxMsg.DataType, "@depth") {
+						// Spot format: "BTC-USDT@depth" → extract "BTC-USDT"
+						symbol := strings.Split(bingxMsg.DataType, "@")[0]
+						for _, p := range pairs {
+							if parser.GetPairSymbol(p) == symbol {
+								rawOB, err := parser.ParseMessage(data, p) // pass original gzipped data — parser handles decompression
+								return p, rawOB, err
+							}
+						}
+					} else if strings.Contains(bingxMsg.DataType, "market.depth.") {
+						// Swap format: "market.depth.BTC-USDT.step0.level20" → extract "BTC-USDT"
+						parts := strings.Split(bingxMsg.DataType, ".")
+						if len(parts) >= 3 {
+							symbol := parts[2] // "BTC-USDT"
+							for _, p := range pairs {
+								if parser.GetPairSymbol(p) == symbol {
+									rawOB, err := parser.ParseMessage(data, p)
+									return p, rawOB, err
+								}
+							}
 						}
 					}
 				}

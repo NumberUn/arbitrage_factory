@@ -3,22 +3,24 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
 // =============================================================================
-// WhiteBIT Exchange Parser — STATELESS
+// WhiteBIT Exchange Parser — STATEFUL (Delta-based updates)
 //
 // WS Endpoint: wss://api.whitebit.com/ws
 //
-// Market Type: SPOT only (for now)
+// Market Types: SPOT and PERP (perpetual futures)
 //
 // Subscription format (newline-delimited JSON):
 // {"id":1,"method":"depth_subscribe","params":["BTC_USDT",20,"0",true]}
 // Params: [market, limit, price_interval, multiple_sub_flag]
-//   - market: "BTC_USDT" (pair name with underscore)
+//   - market: "BTC_USDT" (spot) or "BTC_PERP" (perpetual)
 //   - limit: 20 (depth levels)
 //   - price_interval: "0" (no price grouping)
 //   - multiple_sub_flag: true (allows multiple subs on same connection)
@@ -39,8 +41,8 @@ import (
 //   ]
 // }
 //
-// FULL SNAPSHOTS ONLY: We ignore incremental updates (params[0]=false).
-// Timestamp: numeric `timestamp` field (seconds with decimal milliseconds).
+// STATEFUL: Snapshot replaces entire book, delta applies incremental changes.
+// Delta updates: amount="0" means remove the price level.
 //
 // Ping/Keepalive: Send {"id":0,"method":"server.ping","params":[]}, expect pong.
 // =============================================================================
@@ -63,9 +65,25 @@ type WhiteBITWsMessage struct {
 	Error  interface{}       `json:"error"`  // error object (null if no error)
 }
 
+// whitebitBook represents a single orderbook state (local cache)
+type whitebitBook struct {
+	bids map[string]float64 // price_string -> quantity
+	asks map[string]float64 // price_string -> quantity
+}
+
 // WhiteBITSpotParser implements ExchangeParser for WhiteBIT spot markets.
-// STATELESS: Each message is a complete snapshot, no local state needed.
-type WhiteBITSpotParser struct{}
+// STATEFUL: Maintains local orderbook and applies incremental delta updates.
+type WhiteBITSpotParser struct {
+	books map[string]*whitebitBook // symbol -> book state
+	mu    sync.Mutex
+}
+
+// NewWhiteBITSpotParser creates a new WhiteBIT spot parser with state.
+func NewWhiteBITSpotParser() *WhiteBITSpotParser {
+	return &WhiteBITSpotParser{
+		books: make(map[string]*whitebitBook),
+	}
+}
 
 // ============================================================================
 // WhiteBITSpotParser implementation
@@ -99,8 +117,9 @@ func (p *WhiteBITSpotParser) BuildSubscribeMsg(pairs []string) ([]byte, error) {
 }
 
 // ParseMessage parses a WhiteBIT WebSocket message into RawOrderbook.
-// Handles full orderbook snapshots from depth_update channel.
-// Skips incremental updates (params[0]=false).
+// STATEFUL: Handles both snapshot (params[0]=true) and delta (params[0]=false).
+// Snapshot: replaces entire local book for this symbol.
+// Delta: applies incremental changes — qty=0 means delete level.
 func (p *WhiteBITSpotParser) ParseMessage(data []byte, pair string) (*RawOrderbook, error) {
 	var msg WhiteBITWsMessage
 	if err := json.Unmarshal(data, &msg); err != nil {
@@ -129,40 +148,109 @@ func (p *WhiteBITSpotParser) ParseMessage(data []byte, pair string) (*RawOrderbo
 		return nil, fmt.Errorf("whitebit spot: failed to parse snapshot flag: %w", err)
 	}
 
-	// Skip incremental updates; we only want full snapshots
-	if !isSnapshot {
-		return nil, nil
-	}
-
 	// params[1]: orderbook object
 	var depthUpdate WhiteBITDepthUpdate
 	if err := json.Unmarshal(params[1], &depthUpdate); err != nil {
 		return nil, fmt.Errorf("whitebit spot: failed to parse depth update: %w", err)
 	}
 
-	// params[2]: market name (optional — used for validation/logging only)
-	// WhiteBIT docs specify 3 params but we handle 2-param case defensively
+	// Get symbol from params[2] if available, else derive from pair
+	symbol := p.GetPairSymbol(pair)
 	if len(params) >= 3 {
 		var market string
-		_ = json.Unmarshal(params[2], &market) // best-effort, not critical
+		if err := json.Unmarshal(params[2], &market); err == nil && market != "" {
+			symbol = market
+		}
 	}
 
-	return p.parseDepthUpdate(&depthUpdate, pair)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	// Get or create book state
+	book, exists := p.books[symbol]
+	if !exists {
+		book = &whitebitBook{
+			bids: make(map[string]float64),
+			asks: make(map[string]float64),
+		}
+		p.books[symbol] = book
+	}
+
+	if isSnapshot {
+		// Full snapshot: replace entire book
+		book.bids = make(map[string]float64)
+		book.asks = make(map[string]float64)
+
+		for _, level := range depthUpdate.Bids {
+			if len(level) < 2 {
+				continue
+			}
+			qty, err := strconv.ParseFloat(level[1], 64)
+			if err != nil {
+				continue
+			}
+			if qty > 0 {
+				book.bids[level[0]] = qty
+			}
+		}
+
+		for _, level := range depthUpdate.Asks {
+			if len(level) < 2 {
+				continue
+			}
+			qty, err := strconv.ParseFloat(level[1], 64)
+			if err != nil {
+				continue
+			}
+			if qty > 0 {
+				book.asks[level[0]] = qty
+			}
+		}
+	} else {
+		// Delta update: apply changes to existing book
+		// qty=0 means remove the level; qty>0 means upsert
+		for _, level := range depthUpdate.Bids {
+			if len(level) < 2 {
+				continue
+			}
+			qty, err := strconv.ParseFloat(level[1], 64)
+			if err != nil {
+				continue
+			}
+			if qty == 0 {
+				delete(book.bids, level[0])
+			} else {
+				book.bids[level[0]] = qty
+			}
+		}
+
+		for _, level := range depthUpdate.Asks {
+			if len(level) < 2 {
+				continue
+			}
+			qty, err := strconv.ParseFloat(level[1], 64)
+			if err != nil {
+				continue
+			}
+			if qty == 0 {
+				delete(book.asks, level[0])
+			} else {
+				book.asks[level[0]] = qty
+			}
+		}
+	}
+
+	// Build RawOrderbook from current book state
+	return p.buildRawOrderbook(book, pair, &depthUpdate), nil
 }
 
-// parseDepthUpdate converts WhiteBITDepthUpdate to RawOrderbook
-func (p *WhiteBITSpotParser) parseDepthUpdate(depth *WhiteBITDepthUpdate, pair string) (*RawOrderbook, error) {
-	// Parse bids (descending by price)
-	bids := make([]OrderLevel, 0, len(depth.Bids))
-	for _, level := range depth.Bids {
-		if len(level) < 2 {
-			continue
-		}
-		price, err := strconv.ParseFloat(level[0], 64)
-		if err != nil {
-			continue
-		}
-		qty, err := strconv.ParseFloat(level[1], 64)
+// buildRawOrderbook converts internal whitebitBook state to a RawOrderbook.
+// Sorts bids descending and asks ascending by price.
+func (p *WhiteBITSpotParser) buildRawOrderbook(book *whitebitBook, pair string, depth *WhiteBITDepthUpdate) *RawOrderbook {
+	// Build bids slice sorted by price descending
+	bids := make([]OrderLevel, 0, len(book.bids))
+	for priceStr, qty := range book.bids {
+		price, err := strconv.ParseFloat(priceStr, 64)
 		if err != nil {
 			continue
 		}
@@ -170,18 +258,14 @@ func (p *WhiteBITSpotParser) parseDepthUpdate(depth *WhiteBITDepthUpdate, pair s
 			bids = append(bids, OrderLevel{Price: price, Qty: qty})
 		}
 	}
+	sort.Slice(bids, func(i, j int) bool {
+		return bids[i].Price > bids[j].Price // descending
+	})
 
-	// Parse asks (ascending by price)
-	asks := make([]OrderLevel, 0, len(depth.Asks))
-	for _, level := range depth.Asks {
-		if len(level) < 2 {
-			continue
-		}
-		price, err := strconv.ParseFloat(level[0], 64)
-		if err != nil {
-			continue
-		}
-		qty, err := strconv.ParseFloat(level[1], 64)
+	// Build asks slice sorted by price ascending
+	asks := make([]OrderLevel, 0, len(book.asks))
+	for priceStr, qty := range book.asks {
+		price, err := strconv.ParseFloat(priceStr, 64)
 		if err != nil {
 			continue
 		}
@@ -189,13 +273,17 @@ func (p *WhiteBITSpotParser) parseDepthUpdate(depth *WhiteBITDepthUpdate, pair s
 			asks = append(asks, OrderLevel{Price: price, Qty: qty})
 		}
 	}
+	sort.Slice(asks, func(i, j int) bool {
+		return asks[i].Price < asks[j].Price // ascending
+	})
 
-	// Parse timestamp: numeric seconds with decimal milliseconds
-	// Example: 1689152421.692 seconds
-	// Convert to time.Time: unix seconds + nanoseconds from fractional part
-	tsSeconds := int64(depth.Timestamp)
-	tsNanos := int64((depth.Timestamp - float64(tsSeconds)) * 1e9)
-	tsExchange := time.Unix(tsSeconds, tsNanos)
+	// Parse timestamp
+	var tsExchange time.Time
+	if depth.Timestamp > 0 {
+		tsSeconds := int64(depth.Timestamp)
+		tsNanos := int64((depth.Timestamp - float64(tsSeconds)) * 1e9)
+		tsExchange = time.Unix(tsSeconds, tsNanos)
+	}
 
 	// Extract quote asset from pair (e.g., "BTC/USDT" -> "USDT")
 	var quoteAsset string
@@ -212,8 +300,8 @@ func (p *WhiteBITSpotParser) parseDepthUpdate(depth *WhiteBITDepthUpdate, pair s
 		Asks:           asks,
 		MarketType:     "SPOT",
 		QuoteAsset:     quoteAsset,
-		PushIntervalMs: 0, // WhiteBIT provides real timestamp; no interval estimation needed
-	}, nil
+		PushIntervalMs: 0,
+	}
 }
 
 // GetWSURL returns the WebSocket URL for WhiteBIT
@@ -277,7 +365,7 @@ func (p *WhiteBITSpotParser) IsPongMsg(data []byte) bool {
 }
 
 // ============================================================================
-// WhiteBITPerpParser — Perpetual Futures
+// WhiteBITPerpParser — Perpetual Futures (STATEFUL)
 //
 // WhiteBIT uses the SAME WebSocket endpoint and protocol for both spot and perp.
 // The only differences are:
@@ -289,8 +377,18 @@ func (p *WhiteBITSpotParser) IsPongMsg(data []byte) bool {
 // ============================================================================
 
 // WhiteBITPerpParser implements ExchangeParser for WhiteBIT perpetual markets.
-// STATELESS: Each message is a complete snapshot, no local state needed.
-type WhiteBITPerpParser struct{}
+// STATEFUL: Maintains local orderbook and applies incremental delta updates.
+type WhiteBITPerpParser struct {
+	books map[string]*whitebitBook // symbol -> book state
+	mu    sync.Mutex
+}
+
+// NewWhiteBITPerpParser creates a new WhiteBIT perp parser with state.
+func NewWhiteBITPerpParser() *WhiteBITPerpParser {
+	return &WhiteBITPerpParser{
+		books: make(map[string]*whitebitBook),
+	}
+}
 
 // BuildSubscribeMsg creates WebSocket subscription messages for WhiteBIT perp.
 func (p *WhiteBITPerpParser) BuildSubscribeMsg(pairs []string) ([]byte, error) {
@@ -319,6 +417,7 @@ func (p *WhiteBITPerpParser) BuildSubscribeMsg(pairs []string) ([]byte, error) {
 }
 
 // ParseMessage parses a WhiteBIT perp WebSocket message into RawOrderbook.
+// STATEFUL: Handles both snapshot and delta updates.
 func (p *WhiteBITPerpParser) ParseMessage(data []byte, pair string) (*RawOrderbook, error) {
 	var msg WhiteBITWsMessage
 	if err := json.Unmarshal(data, &msg); err != nil {
@@ -343,30 +442,105 @@ func (p *WhiteBITPerpParser) ParseMessage(data []byte, pair string) (*RawOrderbo
 		return nil, fmt.Errorf("whitebit perp: failed to parse snapshot flag: %w", err)
 	}
 
-	if !isSnapshot {
-		return nil, nil
-	}
-
 	var depthUpdate WhiteBITDepthUpdate
 	if err := json.Unmarshal(params[1], &depthUpdate); err != nil {
 		return nil, fmt.Errorf("whitebit perp: failed to parse depth update: %w", err)
 	}
 
-	return p.parseDepthUpdate(&depthUpdate, pair)
+	// Get symbol from params[2] if available
+	symbol := p.GetPairSymbol(pair)
+	if len(params) >= 3 {
+		var market string
+		if err := json.Unmarshal(params[2], &market); err == nil && market != "" {
+			symbol = market
+		}
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	// Get or create book state
+	book, exists := p.books[symbol]
+	if !exists {
+		book = &whitebitBook{
+			bids: make(map[string]float64),
+			asks: make(map[string]float64),
+		}
+		p.books[symbol] = book
+	}
+
+	if isSnapshot {
+		// Full snapshot: replace entire book
+		book.bids = make(map[string]float64)
+		book.asks = make(map[string]float64)
+
+		for _, level := range depthUpdate.Bids {
+			if len(level) < 2 {
+				continue
+			}
+			qty, err := strconv.ParseFloat(level[1], 64)
+			if err != nil {
+				continue
+			}
+			if qty > 0 {
+				book.bids[level[0]] = qty
+			}
+		}
+
+		for _, level := range depthUpdate.Asks {
+			if len(level) < 2 {
+				continue
+			}
+			qty, err := strconv.ParseFloat(level[1], 64)
+			if err != nil {
+				continue
+			}
+			if qty > 0 {
+				book.asks[level[0]] = qty
+			}
+		}
+	} else {
+		// Delta update: qty=0 means remove, qty>0 means upsert
+		for _, level := range depthUpdate.Bids {
+			if len(level) < 2 {
+				continue
+			}
+			qty, err := strconv.ParseFloat(level[1], 64)
+			if err != nil {
+				continue
+			}
+			if qty == 0 {
+				delete(book.bids, level[0])
+			} else {
+				book.bids[level[0]] = qty
+			}
+		}
+
+		for _, level := range depthUpdate.Asks {
+			if len(level) < 2 {
+				continue
+			}
+			qty, err := strconv.ParseFloat(level[1], 64)
+			if err != nil {
+				continue
+			}
+			if qty == 0 {
+				delete(book.asks, level[0])
+			} else {
+				book.asks[level[0]] = qty
+			}
+		}
+	}
+
+	// Build RawOrderbook from current book state
+	return p.buildRawOrderbook(book, pair, &depthUpdate), nil
 }
 
-// parseDepthUpdate converts WhiteBITDepthUpdate to RawOrderbook for perp
-func (p *WhiteBITPerpParser) parseDepthUpdate(depth *WhiteBITDepthUpdate, pair string) (*RawOrderbook, error) {
-	bids := make([]OrderLevel, 0, len(depth.Bids))
-	for _, level := range depth.Bids {
-		if len(level) < 2 {
-			continue
-		}
-		price, err := strconv.ParseFloat(level[0], 64)
-		if err != nil {
-			continue
-		}
-		qty, err := strconv.ParseFloat(level[1], 64)
+// buildRawOrderbook converts internal whitebitBook state to a RawOrderbook for perp.
+func (p *WhiteBITPerpParser) buildRawOrderbook(book *whitebitBook, pair string, depth *WhiteBITDepthUpdate) *RawOrderbook {
+	bids := make([]OrderLevel, 0, len(book.bids))
+	for priceStr, qty := range book.bids {
+		price, err := strconv.ParseFloat(priceStr, 64)
 		if err != nil {
 			continue
 		}
@@ -374,17 +548,13 @@ func (p *WhiteBITPerpParser) parseDepthUpdate(depth *WhiteBITDepthUpdate, pair s
 			bids = append(bids, OrderLevel{Price: price, Qty: qty})
 		}
 	}
+	sort.Slice(bids, func(i, j int) bool {
+		return bids[i].Price > bids[j].Price
+	})
 
-	asks := make([]OrderLevel, 0, len(depth.Asks))
-	for _, level := range depth.Asks {
-		if len(level) < 2 {
-			continue
-		}
-		price, err := strconv.ParseFloat(level[0], 64)
-		if err != nil {
-			continue
-		}
-		qty, err := strconv.ParseFloat(level[1], 64)
+	asks := make([]OrderLevel, 0, len(book.asks))
+	for priceStr, qty := range book.asks {
+		price, err := strconv.ParseFloat(priceStr, 64)
 		if err != nil {
 			continue
 		}
@@ -392,6 +562,9 @@ func (p *WhiteBITPerpParser) parseDepthUpdate(depth *WhiteBITDepthUpdate, pair s
 			asks = append(asks, OrderLevel{Price: price, Qty: qty})
 		}
 	}
+	sort.Slice(asks, func(i, j int) bool {
+		return asks[i].Price < asks[j].Price
+	})
 
 	var tsExchange time.Time
 	if depth.Timestamp > 0 {
@@ -406,8 +579,8 @@ func (p *WhiteBITPerpParser) parseDepthUpdate(depth *WhiteBITDepthUpdate, pair s
 		Asks:           asks,
 		MarketType:     "PERP",
 		QuoteAsset:     "USDT",
-		PushIntervalMs: 100,
-	}, nil
+		PushIntervalMs: 0,
+	}
 }
 
 // GetWSURL returns the WebSocket URL for WhiteBIT (same for spot and perp)

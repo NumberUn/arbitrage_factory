@@ -146,6 +146,9 @@ func (ps *PairSelector) fetchTickers() ([]tickerInfo, error) {
 	case "coinex":
 		return ps.fetchCoinExTickers()
 	case "whitebit":
+		if ps.marketType == "perp" || ps.marketType == "futures" {
+			return ps.fetchWhiteBITPerpTickers()
+		}
 		return ps.fetchWhiteBITTickers()
 	case "bingx":
 		// BingX uses different endpoints for spot vs perp
@@ -585,6 +588,37 @@ func (ps *PairSelector) fetchWhiteBITTickers() ([]tickerInfo, error) {
 		vol, _ := strconv.ParseFloat(data.QuoteVolume, 64)
 		// BTC_USDT → BTC/USDT
 		pair := strings.Replace(symbol, "_", "/", 1)
+		tickers = append(tickers, tickerInfo{pair: pair, quoteVolume: vol})
+	}
+	return tickers, nil
+}
+
+// fetchWhiteBITPerpTickers fetches from WhiteBIT /api/v4/public/ticker
+// and filters for _PERP pairs only. Converts BTC_PERP → BTC/USDT (canonical).
+func (ps *PairSelector) fetchWhiteBITPerpTickers() ([]tickerInfo, error) {
+	endpoint := ps.restURL + "/api/v4/public/ticker"
+	body, err := ps.httpGet(endpoint)
+	if err != nil {
+		return nil, err
+	}
+
+	// WhiteBIT returns a map: {"BTC_PERP": {"quote_volume": "..."}, "BTC_USDT": {...}, ...}
+	var resp map[string]struct {
+		QuoteVolume string `json:"quote_volume"`
+	}
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return nil, fmt.Errorf("whitebit perp unmarshal: %w", err)
+	}
+
+	var tickers []tickerInfo
+	for symbol, data := range resp {
+		if !strings.HasSuffix(symbol, "_PERP") {
+			continue
+		}
+		vol, _ := strconv.ParseFloat(data.QuoteVolume, 64)
+		// BTC_PERP → BTC/USDT (canonical pair for USDT-margined perpetuals)
+		base := strings.TrimSuffix(symbol, "_PERP")
+		pair := base + "/USDT"
 		tickers = append(tickers, tickerInfo{pair: pair, quoteVolume: vol})
 	}
 	return tickers, nil

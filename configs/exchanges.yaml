@@ -265,18 +265,17 @@ exchanges:
         ws_endpoint: "wss://api.whitebit.com/ws"
       perp:
         pair_selection:
-          mode: static
+          mode: dynamic
+          max_pairs: 20
+          exclude_top_n: 3
+          quote_filter: "USDT"
+          min_volume_usd: 10000
         pairs:
           - BTC/USDT
           - ETH/USDT
           - SOL/USDT
           - XRP/USDT
           - DOGE/USDT
-          - ADA/USDT
-          - AVAX/USDT
-          - LINK/USDT
-          - TON/USDT
-          - SUI/USDT
         ws_endpoint: "wss://api.whitebit.com/ws"
     symbol_map:
       BTC_USDT: BTC/USDT
