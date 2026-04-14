@@ -187,6 +187,81 @@ func FormatHourlyReport(report *HourlyReport) string {
 		}
 		buf.WriteString("\n")
 
+		// Round-Trip Opportunities Section
+		// These are pairs where one direction is strong enough to cover a weak/negative reverse.
+		// Filter: RoundTripViable=true but NOT already Bidirectional (those are already shown above)
+		var roundTripOpps []ArbOpportunity
+		for _, opp := range report.Opportunities {
+			if opp.RoundTripViable && !opp.Bidirectional {
+				roundTripOpps = append(roundTripOpps, opp)
+			}
+		}
+
+		if len(roundTripOpps) > 0 {
+			// Sort by best round-trip net
+			sort.Slice(roundTripOpps, func(i, j int) bool {
+				netI := maxFloat64(roundTripOpps[i].RoundTripABNet, roundTripOpps[i].RoundTripBANet)
+				netJ := maxFloat64(roundTripOpps[j].RoundTripABNet, roundTripOpps[j].RoundTripBANet)
+				return netI > netJ
+			})
+
+			buf.WriteString("═══ ROUND-TRIP OPPORTUNITIES ═══\n")
+			buf.WriteString("<pre>\n")
+			buf.WriteString("Pair     | Route         | RT Net | Fwd   | Rev   | Cnt\n")
+			buf.WriteString("---------+---------------+--------+-------+-------+----\n")
+
+			for i := 0; i < len(roundTripOpps) && i < 8; i++ {
+				opp := roundTripOpps[i]
+				pair := normalizePairForDisplay(opp.NormPair)
+				if len(pair) > 8 {
+					pair = pair[:8]
+				}
+				pairPad := strings.Repeat(" ", 8-len(pair))
+
+				// Show the better round-trip direction
+				if opp.RoundTripABNet >= opp.RoundTripBANet {
+					// AB leads: forward=AB (+), reverse=BA (may be -)
+					route := fmt.Sprintf("%s↔%s",
+						abbreviateExchange(opp.ExchAName),
+						abbreviateExchange(opp.ExchBName),
+					)
+					if len(route) > 14 {
+						route = route[:14]
+					}
+					routePad := strings.Repeat(" ", 14-len(route))
+					buf.WriteString(fmt.Sprintf("%s%s | %s%s | %6s | %5s | %5s | %d\n",
+						pair, pairPad,
+						route, routePad,
+						formatNet(opp.RoundTripABNet),
+						formatNet(opp.NetAB),
+						formatNet(opp.AvgReverseLegAB-opp.ExchAFee-opp.ExchBFee),
+						opp.RoundTripABCount,
+					))
+				} else {
+					// BA leads
+					route := fmt.Sprintf("%s↔%s",
+						abbreviateExchange(opp.ExchBName),
+						abbreviateExchange(opp.ExchAName),
+					)
+					if len(route) > 14 {
+						route = route[:14]
+					}
+					routePad := strings.Repeat(" ", 14-len(route))
+					buf.WriteString(fmt.Sprintf("%s%s | %s%s | %6s | %5s | %5s | %d\n",
+						pair, pairPad,
+						route, routePad,
+						formatNet(opp.RoundTripBANet),
+						formatNet(opp.NetBA),
+						formatNet(opp.AvgReverseLegBA-opp.ExchAFee-opp.ExchBFee),
+						opp.RoundTripBACount,
+					))
+				}
+			}
+			buf.WriteString("</pre>\n")
+			buf.WriteString("RT Net = net after both legs + 2×fees\n")
+			buf.WriteString("Fwd = strong leg net, Rev = weak leg net (allowed &lt; 0)\n\n")
+		}
+
 		// Warnings Section
 		buf.WriteString("═══ WARNINGS ═══\n")
 		warnings := collectWarnings(report, validOpps)

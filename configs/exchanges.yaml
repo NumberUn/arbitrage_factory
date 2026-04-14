@@ -401,16 +401,16 @@ exchanges:
     name: Pionex
     type: CEX
     parser: pionex
-    rate_limit_ms: 100
+    rate_limit_ms: 200
     rest_url: "https://api.pionex.com"
     markets:
       spot:
         pair_selection:
           mode: dynamic
-          max_pairs: 20
-          exclude_top_n: 5
+          max_pairs: 10
+          exclude_top_n: 3
           quote_filter: "USDT"
-          min_volume_usd: 10000
+          min_volume_usd: 50000
         pairs:
           - BTC/USDT
           - ETH/USDT

@@ -762,7 +762,16 @@ func parseWebSocket(
 		// Some exchanges (e.g. MEXC) require separate subscription messages per pair;
 		// these are newline-delimited in the BuildSubscribeMsg output.
 		subMsgs := strings.Split(string(subMsg), "\n")
-		for _, msg := range subMsgs {
+		// Some exchanges (Pionex, EXMO) rate-limit subscription messages.
+		// Add a small delay between messages to avoid getting disconnected.
+		subDelay := 50 * time.Millisecond
+		switch parser.(type) {
+		case *PionexSpotParser:
+			subDelay = 200 * time.Millisecond // Pionex is particularly sensitive
+		case *EXMOSpotParser:
+			subDelay = 100 * time.Millisecond
+		}
+		for i, msg := range subMsgs {
 			msg = strings.TrimSpace(msg)
 			if msg == "" {
 				continue
@@ -776,6 +785,10 @@ func parseWebSocket(
 				fmt.Printf("COINEX_SUB: sent: %s\n", msg)
 			case *BingXSpotParser, *BingXPerpParser:
 				fmt.Printf("BINGX_SUB: sent: %s\n", msg)
+			}
+			// Throttle between subscription messages (skip delay after last message)
+			if i < len(subMsgs)-1 {
+				time.Sleep(subDelay)
 			}
 		}
 		log.Debug("subscribed", zap.Strings("pairs", pairs))
@@ -1300,7 +1313,7 @@ func parseDepthMessage(
 	}
 	if err := json.Unmarshal(data, &deribitMsg); err == nil && deribitMsg.Jsonrpc == "2.0" {
 		if deribitMsg.Method == "subscription" && strings.HasPrefix(deribitMsg.Params.Channel, "book.") {
-			// Extract instrument from channel: "book.BTC-PERPETUAL.none.20.100ms" → "BTC-PERPETUAL"
+			// Extract instrument from channel: "book.BTC-PERPETUAL.100ms" or "book.SOL_USDC-PERPETUAL.100ms"
 			parts := strings.Split(deribitMsg.Params.Channel, ".")
 			if len(parts) >= 2 {
 				instrument := parts[1]

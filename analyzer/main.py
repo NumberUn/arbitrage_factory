@@ -48,51 +48,59 @@ def get_active_exchanges(conn):
 def analyze_pair(conn, exch_a, exch_b, pair, report_date):
     """
     Analyze arbitrage opportunity between two exchanges for a single pair.
-    
-    Logic:
-    1. Get all snapshots for both exchanges for the day
-    2. Match by closest timestamp (within 500ms tolerance)
-    3. Calculate spread in both directions
-    4. Only flag as "bidirectional" if BOTH directions show profit after fees
+
+    Two-pass logic:
+    Pass 1: Standard spread analysis — find exchange pairs with net > 0 in each direction.
+    Pass 2: Round-trip analysis — for seconds where one direction is profitable (spread > fees),
+             check the reverse leg. If forward + reverse - 2×fees > 0, the round-trip is viable.
+             This captures opportunities where one direction is strong enough to cover a
+             weak/negative reverse, expanding the set of viable arb pairs.
     """
     yesterday = report_date - timedelta(days=1)
 
+    # Calculate fees upfront (needed in SQL for round-trip FILTER)
+    fee_a = float(exch_a.get("taker_fee_bps") or 10)  # default 10bps
+    fee_b = float(exch_b.get("taker_fee_bps") or 10)
+    total_fees = fee_a + fee_b
+
     with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-        # Get matched snapshots using time-bucket join
-        # TimescaleDB time_bucket aligns timestamps for comparison
+        # Combined query: original metrics + round-trip metrics in one pass
         cur.execute("""
-            WITH 
+            WITH
             snaps_a AS (
-                SELECT 
+                SELECT
                     time_bucket('1 second', ts_local) AS bucket,
-                    bid_price, ask_price, bid_depth_usd, ask_depth_usd
+                    AVG(bid_price) as bid_price, AVG(ask_price) as ask_price,
+                    AVG(bid_depth_usd) as bid_depth_usd, AVG(ask_depth_usd) as ask_depth_usd
                 FROM orderbook_snapshots
-                WHERE exchange_id = %s AND pair = %s
-                  AND ts_local >= %s AND ts_local < %s
+                WHERE exchange_id = %(a_id)s AND pair = %(pair)s
+                  AND ts_local >= %(start)s AND ts_local < %(end)s
+                  AND bid_price > 0 AND ask_price > 0
+                GROUP BY bucket
             ),
             snaps_b AS (
-                SELECT 
+                SELECT
                     time_bucket('1 second', ts_local) AS bucket,
-                    bid_price, ask_price, bid_depth_usd, ask_depth_usd
+                    AVG(bid_price) as bid_price, AVG(ask_price) as ask_price,
+                    AVG(bid_depth_usd) as bid_depth_usd, AVG(ask_depth_usd) as ask_depth_usd
                 FROM orderbook_snapshots
-                WHERE exchange_id = %s AND pair = %s
-                  AND ts_local >= %s AND ts_local < %s
+                WHERE exchange_id = %(b_id)s AND pair = %(pair)s
+                  AND ts_local >= %(start)s AND ts_local < %(end)s
+                  AND bid_price > 0 AND ask_price > 0
+                GROUP BY bucket
             ),
             matched AS (
-                SELECT 
-                    a.bid_price AS a_bid, a.ask_price AS a_ask,
-                    b.bid_price AS b_bid, b.ask_price AS b_ask,
-                    a.bid_depth_usd AS a_depth, b.bid_depth_usd AS b_depth,
-                    -- Spread A→B: sell on A (a_bid), buy on B (b_ask)
+                SELECT
                     (a.bid_price - b.ask_price) / b.ask_price * 10000 AS spread_ab_bps,
-                    -- Spread B→A: sell on B (b_bid), buy on A (a_ask)
-                    (b.bid_price - a.ask_price) / a.ask_price * 10000 AS spread_ba_bps
+                    (b.bid_price - a.ask_price) / a.ask_price * 10000 AS spread_ba_bps,
+                    a.bid_depth_usd AS a_depth, b.bid_depth_usd AS b_depth
                 FROM snaps_a a
                 JOIN snaps_b b ON a.bucket = b.bucket
                 WHERE a.bid_price > 0 AND a.ask_price > 0
                   AND b.bid_price > 0 AND b.ask_price > 0
             )
             SELECT
+                -- Pass 1: Standard metrics (9 columns)
                 AVG(spread_ab_bps) AS spread_ab_mean,
                 MAX(spread_ab_bps) AS spread_ab_max,
                 COUNT(*) FILTER (WHERE spread_ab_bps > 0) AS spread_ab_count,
@@ -101,31 +109,49 @@ def analyze_pair(conn, exch_a, exch_b, pair, report_date):
                 COUNT(*) FILTER (WHERE spread_ba_bps > 0) AS spread_ba_count,
                 AVG(a_depth) AS avg_depth_a,
                 AVG(b_depth) AS avg_depth_b,
-                COUNT(*) AS total_matched
+                COUNT(*) AS total_matched,
+
+                -- Pass 2: Round-trip metrics (8 columns)
+                -- When AB is profitable: what's the reverse BA?
+                COALESCE(AVG(spread_ba_bps) FILTER (WHERE spread_ab_bps > %(fees)s), 0) AS rt_avg_reverse_ab,
+                COALESCE(MAX(spread_ba_bps) FILTER (WHERE spread_ab_bps > %(fees)s), 0) AS rt_max_reverse_ab,
+                COUNT(*) FILTER (WHERE spread_ab_bps > %(fees)s) AS rt_ab_count,
+                -- When BA is profitable: what's the reverse AB?
+                COALESCE(AVG(spread_ab_bps) FILTER (WHERE spread_ba_bps > %(fees)s), 0) AS rt_avg_reverse_ba,
+                COALESCE(MAX(spread_ab_bps) FILTER (WHERE spread_ba_bps > %(fees)s), 0) AS rt_max_reverse_ba,
+                COUNT(*) FILTER (WHERE spread_ba_bps > %(fees)s) AS rt_ba_count,
+                -- Gross round-trip (forward + reverse spread, before double fees)
+                COALESCE(AVG(spread_ab_bps + spread_ba_bps) FILTER (WHERE spread_ab_bps > %(fees)s), 0) AS rt_gross_ab,
+                COALESCE(AVG(spread_ab_bps + spread_ba_bps) FILTER (WHERE spread_ba_bps > %(fees)s), 0) AS rt_gross_ba
             FROM matched
-        """, (
-            exch_a["id"], pair, yesterday, report_date,
-            exch_b["id"], pair, yesterday, report_date,
-        ))
+        """, {
+            "a_id": exch_a["id"], "b_id": exch_b["id"], "pair": pair,
+            "start": yesterday, "end": report_date,
+            "fees": total_fees,
+        })
         result = cur.fetchone()
 
     if not result or result["total_matched"] == 0:
         return None
 
-    # Calculate net spreads after fees
-    fee_a = float(exch_a.get("taker_fee_bps") or 10)  # default 10bps
-    fee_b = float(exch_b.get("taker_fee_bps") or 10)
-    total_fees = fee_a + fee_b
-
     net_ab = (result["spread_ab_mean"] or 0) - total_fees
     net_ba = (result["spread_ba_mean"] or 0) - total_fees
 
+    # Round-trip net: gross sum of both legs minus 2× fees (each leg pays fees)
+    rt_net_ab = (result["rt_gross_ab"] or 0) - 2 * total_fees
+    rt_net_ba = (result["rt_gross_ba"] or 0) - 2 * total_fees
+
     # Bidirectional = profitable in BOTH directions after fees
-    # Require at least 10 occurrences in each direction
     bidirectional = (
         net_ab > 0 and net_ba > 0
         and (result["spread_ab_count"] or 0) >= 10
         and (result["spread_ba_count"] or 0) >= 10
+    )
+
+    # Round-trip viable = at least one direction has positive round-trip with >= 10 data points
+    round_trip_viable = (
+        (rt_net_ab > 0 and (result["rt_ab_count"] or 0) >= 10) or
+        (rt_net_ba > 0 and (result["rt_ba_count"] or 0) >= 10)
     )
 
     return {
@@ -144,6 +170,16 @@ def analyze_pair(conn, exch_a, exch_b, pair, report_date):
         "avg_depth_b_usd": result["avg_depth_b"],
         "bidirectional": bidirectional,
         "total_fees_bps": total_fees,
+        # Round-trip fields
+        "round_trip_ab_net_bps": rt_net_ab,
+        "round_trip_ba_net_bps": rt_net_ba,
+        "round_trip_ab_count": result["rt_ab_count"] or 0,
+        "round_trip_ba_count": result["rt_ba_count"] or 0,
+        "avg_reverse_leg_ab": result["rt_avg_reverse_ab"],
+        "avg_reverse_leg_ba": result["rt_avg_reverse_ba"],
+        "max_reverse_leg_ab": result["rt_max_reverse_ab"],
+        "max_reverse_leg_ba": result["rt_max_reverse_ba"],
+        "round_trip_viable": round_trip_viable,
     }
 
 
@@ -167,6 +203,7 @@ def run_daily_analysis():
 
         results = []
         bidirectional_results = []
+        round_trip_results = []
 
         # Check every exchange pair combination
         for exch_a, exch_b in combinations(exchanges, 2):
@@ -174,12 +211,19 @@ def run_daily_analysis():
                 result = analyze_pair(conn, exch_a, exch_b, pair, report_date)
                 if result:
                     results.append(result)
+
+                    enriched = {
+                        **result,
+                        "exchange_a_name": exch_a["name"],
+                        "exchange_b_name": exch_b["name"],
+                    }
+
                     if result["bidirectional"]:
-                        bidirectional_results.append({
-                            **result,
-                            "exchange_a_name": exch_a["name"],
-                            "exchange_b_name": exch_b["name"],
-                        })
+                        bidirectional_results.append(enriched)
+
+                    # Round-trip: viable but NOT already bidirectional (those are stronger)
+                    if result.get("round_trip_viable") and not result["bidirectional"]:
+                        round_trip_results.append(enriched)
 
                     # Save to DB
                     save_report(conn, report_date, result)
@@ -187,10 +231,11 @@ def run_daily_analysis():
         conn.commit()
 
         log.info(f"Analysis complete: {len(results)} pairs analyzed, "
-                 f"{len(bidirectional_results)} bidirectional opportunities")
+                 f"{len(bidirectional_results)} bidirectional, "
+                 f"{len(round_trip_results)} round-trip opportunities")
 
         # Send Telegram notification
-        send_telegram_report(report_date, bidirectional_results)
+        send_telegram_report(report_date, bidirectional_results, round_trip_results)
 
     finally:
         conn.close()
@@ -211,7 +256,7 @@ def get_common_pairs(conn, exchange_ids):
 
 
 def save_report(conn, report_date, result):
-    """Insert or update arb report row."""
+    """Insert or update arb report row (includes round-trip columns)."""
     with conn.cursor() as cur:
         cur.execute("""
             INSERT INTO arb_reports (
@@ -219,9 +264,15 @@ def save_report(conn, report_date, result):
                 spread_ab_mean_bps, spread_ab_max_bps, spread_ab_count,
                 spread_ba_mean_bps, spread_ba_max_bps, spread_ba_count,
                 net_spread_ab_bps, net_spread_ba_bps,
-                avg_depth_a_usd, avg_depth_b_usd, bidirectional
+                avg_depth_a_usd, avg_depth_b_usd, bidirectional,
+                round_trip_ab_net_bps, round_trip_ba_net_bps,
+                round_trip_ab_count, round_trip_ba_count,
+                avg_reverse_leg_ab, avg_reverse_leg_ba,
+                max_reverse_leg_ab, max_reverse_leg_ba,
+                round_trip_viable
             ) VALUES (
-                %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+                %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                %s, %s, %s, %s, %s, %s, %s, %s, %s
             )
             ON CONFLICT (report_date, exchange_a_id, exchange_b_id, pair)
             DO UPDATE SET
@@ -235,7 +286,16 @@ def save_report(conn, report_date, result):
                 net_spread_ba_bps = EXCLUDED.net_spread_ba_bps,
                 avg_depth_a_usd = EXCLUDED.avg_depth_a_usd,
                 avg_depth_b_usd = EXCLUDED.avg_depth_b_usd,
-                bidirectional = EXCLUDED.bidirectional
+                bidirectional = EXCLUDED.bidirectional,
+                round_trip_ab_net_bps = EXCLUDED.round_trip_ab_net_bps,
+                round_trip_ba_net_bps = EXCLUDED.round_trip_ba_net_bps,
+                round_trip_ab_count = EXCLUDED.round_trip_ab_count,
+                round_trip_ba_count = EXCLUDED.round_trip_ba_count,
+                avg_reverse_leg_ab = EXCLUDED.avg_reverse_leg_ab,
+                avg_reverse_leg_ba = EXCLUDED.avg_reverse_leg_ba,
+                max_reverse_leg_ab = EXCLUDED.max_reverse_leg_ab,
+                max_reverse_leg_ba = EXCLUDED.max_reverse_leg_ba,
+                round_trip_viable = EXCLUDED.round_trip_viable
         """, (
             report_date,
             result["exchange_a_id"], result["exchange_b_id"], result["pair"],
@@ -244,6 +304,15 @@ def save_report(conn, report_date, result):
             result["net_spread_ab_bps"], result["net_spread_ba_bps"],
             result["avg_depth_a_usd"], result["avg_depth_b_usd"],
             result["bidirectional"],
+            result.get("round_trip_ab_net_bps"),
+            result.get("round_trip_ba_net_bps"),
+            result.get("round_trip_ab_count"),
+            result.get("round_trip_ba_count"),
+            result.get("avg_reverse_leg_ab"),
+            result.get("avg_reverse_leg_ba"),
+            result.get("max_reverse_leg_ab"),
+            result.get("max_reverse_leg_ba"),
+            result.get("round_trip_viable", False),
         ))
 
 

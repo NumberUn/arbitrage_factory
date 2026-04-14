@@ -62,6 +62,21 @@ type ArbOpportunity struct {
 	Bidirectional  bool   // net > 0 in BOTH directions
 	QuoteMismatch  bool   // different quote assets (USDT vs USD)
 	HedgeType      string // "PERP↔PERP" | "SPOT↔PERP" | "SPOT↔SPOT ⚠️"
+
+	// Round-trip analysis: forward leg (net > 0) + reverse leg (may be net < 0)
+	// "AB leads" = seconds where AB was profitable; we check if adding the reverse BA
+	// in those same seconds still yields a positive round-trip.
+	// This captures opportunities where one direction is strong enough to cover
+	// a weak/negative reverse, expanding the set of viable arb pairs.
+	RoundTripABNet   float64 // avg(spread_ab + spread_ba - 2*fees) when spread_ab > fees
+	RoundTripBANet   float64 // avg(spread_ab + spread_ba - 2*fees) when spread_ba > fees
+	RoundTripABCount int     // seconds where AB leg is profitable after fees
+	RoundTripBACount int     // seconds where BA leg is profitable after fees
+	AvgReverseLegAB  float64 // avg(spread_ba) when spread_ab > fees (the "weak" leg, often negative)
+	AvgReverseLegBA  float64 // avg(spread_ab) when spread_ba > fees
+	MaxReverseLegAB  float64 // best reverse spread_ba when AB leads (best closing moment)
+	MaxReverseLegBA  float64 // best reverse spread_ab when BA leads
+	RoundTripViable  bool    // true if round-trip net > 0 in either direction
 }
 
 // HourlyReport is the complete arbitrage analysis report
@@ -442,6 +457,12 @@ func (a *ArbAnalyzer) analyzeSpreadPair(
 		return nil, nil
 	}
 
+	// $7 = total fees (feeA + feeB) — passed as parameter so SQL FILTER
+	// can use it to identify seconds where the forward leg covers fees.
+	feeA := feeMap[exchAID]
+	feeB := feeMap[exchBID]
+	totalFees := feeA + feeB
+
 	query := `
 		WITH
 		snaps_a AS (
@@ -486,6 +507,7 @@ func (a *ArbAnalyzer) analyzeSpreadPair(
 			  AND a.bid_price / NULLIF(b.bid_price, 0) BETWEEN 0.5 AND 2.0
 		)
 		SELECT
+			-- Original metrics (9 columns)
 			COALESCE(AVG(spread_ab), 0),
 			COALESCE(MAX(spread_ab), 0),
 			COUNT(*) FILTER (WHERE spread_ab > 0),
@@ -494,23 +516,48 @@ func (a *ArbAnalyzer) analyzeSpreadPair(
 			COUNT(*) FILTER (WHERE spread_ba > 0),
 			COALESCE(AVG(depth_a), 0),
 			COALESCE(AVG(depth_b), 0),
-			COUNT(*)
+			COUNT(*),
+
+			-- Round-trip metrics (8 columns)
+			-- When AB leg is profitable (spread_ab > fees): what's the reverse BA?
+			COALESCE(AVG(spread_ba) FILTER (WHERE spread_ab > $7), 0),
+			COALESCE(MAX(spread_ba) FILTER (WHERE spread_ab > $7), 0),
+			COUNT(*) FILTER (WHERE spread_ab > $7),
+			-- When BA leg is profitable (spread_ba > fees): what's the reverse AB?
+			COALESCE(AVG(spread_ab) FILTER (WHERE spread_ba > $7), 0),
+			COALESCE(MAX(spread_ab) FILTER (WHERE spread_ba > $7), 0),
+			COUNT(*) FILTER (WHERE spread_ba > $7),
+			-- Round-trip gross sum in each scenario (forward + reverse spread)
+			-- Note: net = gross - 2*fees (both legs pay fees)
+			COALESCE(AVG(spread_ab + spread_ba) FILTER (WHERE spread_ab > $7), 0),
+			COALESCE(AVG(spread_ab + spread_ba) FILTER (WHERE spread_ba > $7), 0)
 		FROM matched
 	`
 
 	var spreadABMean, spreadABMax, spreadBAMean, spreadBAMax float64
 	var avgDepthA, avgDepthB float64
 	var spreadABCount, spreadBACount, totalMatched int64
+	// Round-trip scan vars
+	var rtAvgReverseAB, rtMaxReverseAB float64 // avg/max BA when AB leads
+	var rtABCount int64
+	var rtAvgReverseBA, rtMaxReverseBA float64 // avg/max AB when BA leads
+	var rtBACount int64
+	var rtGrossAB, rtGrossBA float64 // avg(spread_ab+spread_ba) per scenario
 
 	err := a.pool.QueryRow(ctx, query,
 		exchAID, pairA,
 		exchBID, pairB,
 		start, end,
+		totalFees, // $7
 	).Scan(
 		&spreadABMean, &spreadABMax, &spreadABCount,
 		&spreadBAMean, &spreadBAMax, &spreadBACount,
 		&avgDepthA, &avgDepthB,
 		&totalMatched,
+		// Round-trip columns
+		&rtAvgReverseAB, &rtMaxReverseAB, &rtABCount,
+		&rtAvgReverseBA, &rtMaxReverseBA, &rtBACount,
+		&rtGrossAB, &rtGrossBA,
 	)
 
 	if err != nil && err != pgx.ErrNoRows {
@@ -521,15 +568,17 @@ func (a *ArbAnalyzer) analyzeSpreadPair(
 		return nil, nil // No matching data
 	}
 
-	// Calculate net spreads (after fees)
-	feeA := feeMap[exchAID]
-	feeB := feeMap[exchBID]
+	// Calculate net spreads (after fees) — feeA, feeB, totalFees already set above
+	netAB := spreadABMean - totalFees
+	netBA := spreadBAMean - totalFees
 
-	netAB := spreadABMean - feeA - feeB
-	netBA := spreadBAMean - feeA - feeB
+	// Round-trip net: gross sum of both legs minus 2× fees (each leg pays fees)
+	// rtGrossAB = avg(spread_ab + spread_ba) when AB leads
+	// Round-trip net = rtGrossAB - 2*totalFees (both forward and reverse pay full fees)
+	rtNetAB := rtGrossAB - 2*totalFees
+	rtNetBA := rtGrossBA - 2*totalFees
 
 	// Sanity cap: spreads > 500 bps (5%) are almost certainly data errors
-	// (different denomination, stale price, or broken parser)
 	if spreadABMean > 500 || spreadBAMean > 500 || spreadABMean < -500 || spreadBAMean < -500 {
 		a.logger.Debug("rejecting anomalous spread",
 			zap.String("pair_a", pairA),
@@ -540,8 +589,13 @@ func (a *ArbAnalyzer) analyzeSpreadPair(
 		return nil, nil
 	}
 
-	// Filter: include if net > 0 in at least one direction OR max > 5 in at least one direction
-	if netAB <= 0 && netBA <= 0 && spreadABMax <= 5 && spreadBAMax <= 5 {
+	// Round-trip viable: at least one direction has positive round-trip
+	// AND enough data points to be statistically meaningful (>= 10 seconds)
+	roundTripViable := (rtNetAB > 0 && rtABCount >= 10) || (rtNetBA > 0 && rtBACount >= 10)
+
+	// Filter: include if net > 0 in at least one direction, OR max > 5,
+	// OR round-trip viable (new — expands the set of detected opportunities)
+	if netAB <= 0 && netBA <= 0 && spreadABMax <= 5 && spreadBAMax <= 5 && !roundTripViable {
 		return nil, nil
 	}
 
@@ -572,6 +626,17 @@ func (a *ArbAnalyzer) analyzeSpreadPair(
 		Bidirectional: netAB > 0 && netBA > 0,
 		QuoteMismatch: isQuoteMismatch(pairA, pairB),
 		HedgeType:     hedgeType(marketA, marketB),
+
+		// Round-trip fields
+		RoundTripABNet:   rtNetAB,
+		RoundTripBANet:   rtNetBA,
+		RoundTripABCount: int(rtABCount),
+		RoundTripBACount: int(rtBACount),
+		AvgReverseLegAB:  rtAvgReverseAB,
+		AvgReverseLegBA:  rtAvgReverseBA,
+		MaxReverseLegAB:  rtMaxReverseAB,
+		MaxReverseLegBA:  rtMaxReverseBA,
+		RoundTripViable:  roundTripViable,
 	}
 
 	return opp, nil

@@ -276,7 +276,7 @@ type BingXSwapWsMessage struct {
 }
 
 // BuildSubscribeMsg creates WebSocket subscription messages for BingX perpetuals.
-// BingX swap uses "market.depth.{symbol}.step0.level20" format.
+// BingX swap uses "{symbol}@depth20" format (NOT "market.depth" which is spot-only).
 // Returns newline-delimited JSON (one message per pair).
 func (p *BingXPerpParser) BuildSubscribeMsg(pairs []string) ([]byte, error) {
 	var messages []string
@@ -286,7 +286,7 @@ func (p *BingXPerpParser) BuildSubscribeMsg(pairs []string) ([]byte, error) {
 		msg := map[string]interface{}{
 			"id":       fmt.Sprintf("sub-%d", i),
 			"reqType":  "sub",
-			"dataType": fmt.Sprintf("market.depth.%s.step0.level20", symbol),
+			"dataType": fmt.Sprintf("%s@depth20", symbol),
 		}
 		b, err := json.Marshal(msg)
 		if err != nil {
@@ -341,30 +341,32 @@ func (p *BingXPerpParser) ParseMessage(data []byte, pair string) (*RawOrderbook,
 		return nil, fmt.Errorf("bingx perp unmarshal: %w", err)
 	}
 
-	// Log DataType value for debugging
-	fmt.Printf("BINGX_PERP_DATATYPE: value=%s code=%d\n", msg.DataType, msg.Code)
-
-	// Only process market.depth messages
-	if !strings.Contains(msg.DataType, "market.depth.") {
-		// Also try @depth format in case BingX sends both
-		if strings.Contains(msg.DataType, "@depth") {
-			// Spot-style format — try parsing as spot-style data
-			var spotDepth BingXDepthData
-			if err := json.Unmarshal(msg.Data, &spotDepth); err == nil {
-				return p.parseSpotStyleDepth(&spotDepth, pair)
-			}
+	// Process depth messages: swap API uses "@depth" format
+	if strings.Contains(msg.DataType, "@depth") {
+		// Swap depth format: bids/asks as [["price","qty"], ...]
+		var spotDepth BingXDepthData
+		if err := json.Unmarshal(msg.Data, &spotDepth); err == nil {
+			return p.parseSpotStyleDepth(&spotDepth, pair)
 		}
-		// Not a depth message (likely subscription ack or error response)
-		fmt.Printf("BINGX_PERP_NOT_DEPTH: dataType=%s is not market.depth message\n", msg.DataType)
-		return nil, nil
+		// Try swap-specific format as fallback
+		var depthData BingXSwapDepthData
+		if err := json.Unmarshal(msg.Data, &depthData); err != nil {
+			return nil, fmt.Errorf("bingx perp depth unmarshal: %w", err)
+		}
+		return p.parseSwapDepth(&depthData, pair)
 	}
 
-	var depthData BingXSwapDepthData
-	if err := json.Unmarshal(msg.Data, &depthData); err != nil {
-		return nil, fmt.Errorf("bingx perp depth unmarshal: %w", err)
+	// Legacy: also handle "market.depth" format if server sends it
+	if strings.Contains(msg.DataType, "market.depth.") {
+		var depthData BingXSwapDepthData
+		if err := json.Unmarshal(msg.Data, &depthData); err != nil {
+			return nil, fmt.Errorf("bingx perp depth unmarshal: %w", err)
+		}
+		return p.parseSwapDepth(&depthData, pair)
 	}
 
-	return p.parseSwapDepth(&depthData, pair)
+	// Not a depth message (subscription ack, error, etc.)
+	return nil, nil
 }
 
 // parseSwapDepth converts BingXSwapDepthData to RawOrderbook for perpetual markets.

@@ -313,25 +313,33 @@ func parseDeribitEntry(entry []interface{}) (string, string, float64, bool) {
 // buildRawOrderbook converts the internal deribitBook state to a RawOrderbook.
 // Sorts bids (descending) and asks (ascending).
 //
-// IMPORTANT: Deribit inverse perpetuals (BTC-PERPETUAL, ETH-PERPETUAL, etc.)
-// report the "amount" field in USD, NOT in coins/contracts.
-// Example: amount=224770 means $224,770 USD, not 224770 BTC.
-// We convert USD amount → coin quantity here so that calcWeightedSide's
-// formula (price × qty = depthUSD) produces correct results.
-// Without this conversion: 85000 × 224770 = $19.1B (absurdly wrong).
-// With conversion: qty = 224770/85000 = 2.644 BTC, depth = 85000 × 2.644 = $224,770 (correct).
+// IMPORTANT: Deribit has two perpetual types with different amount semantics:
+//   - Inverse (BTC-PERPETUAL, ETH-PERPETUAL): amount is in USD.
+//     We convert: coinQty = usdAmount / price.
+//   - Linear (SOL_USDC-PERPETUAL, etc.): amount is already in base coins.
+//     No conversion needed — qty is used directly.
+//
+// Detection: the pair's symbol from GetPairSymbol tells us the type.
+// If the instrument contains "_USDC", it's linear.
 func (p *DeribitPerpParser) buildRawOrderbook(book *deribitBook, pair string, tsMs int64) *RawOrderbook {
+	// Detect if this is a linear (USDC-settled) or inverse perpetual
+	symbol := p.GetPairSymbol(pair)
+	isLinear := strings.Contains(symbol, "_USDC")
+
 	// Build bids slice and sort by price descending
 	bids := make([]OrderLevel, 0, len(book.bids))
-	for priceStr, usdQty := range book.bids {
+	for priceStr, rawQty := range book.bids {
 		price, err := strconv.ParseFloat(priceStr, 64)
 		if err != nil || price <= 0 {
 			continue
 		}
-		if usdQty > 0 {
-			// Convert USD amount to coin quantity: coinQty = usdAmount / price
-			coinQty := usdQty / price
-			bids = append(bids, OrderLevel{Price: price, Qty: coinQty})
+		if rawQty > 0 {
+			qty := rawQty
+			if !isLinear {
+				// Inverse: convert USD amount to coin quantity
+				qty = rawQty / price
+			}
+			bids = append(bids, OrderLevel{Price: price, Qty: qty})
 		}
 	}
 	sort.Slice(bids, func(i, j int) bool {
@@ -340,15 +348,18 @@ func (p *DeribitPerpParser) buildRawOrderbook(book *deribitBook, pair string, ts
 
 	// Build asks slice and sort by price ascending
 	asks := make([]OrderLevel, 0, len(book.asks))
-	for priceStr, usdQty := range book.asks {
+	for priceStr, rawQty := range book.asks {
 		price, err := strconv.ParseFloat(priceStr, 64)
 		if err != nil || price <= 0 {
 			continue
 		}
-		if usdQty > 0 {
-			// Convert USD amount to coin quantity: coinQty = usdAmount / price
-			coinQty := usdQty / price
-			asks = append(asks, OrderLevel{Price: price, Qty: coinQty})
+		if rawQty > 0 {
+			qty := rawQty
+			if !isLinear {
+				// Inverse: convert USD amount to coin quantity
+				qty = rawQty / price
+			}
+			asks = append(asks, OrderLevel{Price: price, Qty: qty})
 		}
 	}
 	sort.Slice(asks, func(i, j int) bool {
@@ -390,15 +401,22 @@ func (p *DeribitPerpParser) GetMarketType() string {
 }
 
 // GetPairSymbol converts canonical pair to Deribit perpetual symbol.
-// "BTC/USD" -> "BTC-PERPETUAL"
-// "ETH/USD" -> "ETH-PERPETUAL"
-// "SOL/USD" -> "SOL-PERPETUAL"
+// Deribit has two perpetual types:
+//   - Inverse (BTC, ETH only): "BTC-PERPETUAL", "ETH-PERPETUAL"
+//   - Linear (all others, USDC-settled): "SOL_USDC-PERPETUAL", "XRP_USDC-PERPETUAL"
+// Both use the same WS channel format: book.{INSTRUMENT}.100ms
 func (p *DeribitPerpParser) GetPairSymbol(pair string) string {
 	parts := strings.Split(pair, "/")
-	if len(parts) >= 1 {
-		return parts[0] + "-PERPETUAL"
+	if len(parts) < 1 {
+		return pair + "-PERPETUAL"
 	}
-	return pair + "-PERPETUAL"
+	base := parts[0]
+	// BTC and ETH have inverse perpetuals (settled in the base currency)
+	if base == "BTC" || base == "ETH" {
+		return base + "-PERPETUAL"
+	}
+	// Everything else is a linear USDC-settled perpetual
+	return base + "_USDC-PERPETUAL"
 }
 
 // BuildStreamURL returns baseURL unchanged (uses SUBSCRIBE messages)
@@ -407,7 +425,7 @@ func (p *DeribitPerpParser) BuildStreamURL(baseURL string, pairs []string) strin
 }
 
 // BuildSymbolMap creates Deribit symbol → canonical pair map for perpetuals.
-// "BTC-PERPETUAL" → "BTC/USD", "ETH-PERPETUAL" → "ETH/USD"
+// Inverse: "BTC-PERPETUAL" → "BTC/USD", Linear: "SOL_USDC-PERPETUAL" → "SOL/USD"
 func (p *DeribitPerpParser) BuildSymbolMap(pairs []string) map[string]string {
 	m := make(map[string]string, len(pairs))
 	for _, pair := range pairs {

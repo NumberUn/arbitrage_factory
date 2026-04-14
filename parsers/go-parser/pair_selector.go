@@ -510,13 +510,14 @@ func (ps *PairSelector) fetchHyperliquidSpotTickers() ([]tickerInfo, error) {
 // Deribit requires currency-specific queries for perpetuals.
 // We query all major currencies to capture the full market.
 func (ps *PairSelector) fetchDeribitTickers() ([]tickerInfo, error) {
-	// Expanded list of currencies with active perpetuals on Deribit
-	// This includes major cryptos and alts with liquidity
+	// Expanded list of currencies with active perpetuals on Deribit.
+	// "USDC" fetches all LINEAR perpetuals (SOL_USDC-PERPETUAL, XRP_USDC-PERPETUAL, etc.)
+	// Individual currencies fetch INVERSE perpetuals (BTC-PERPETUAL, ETH-PERPETUAL)
 	currencies := []string{
-		"BTC", "ETH", "SOL", "XRP", "DOGE", "AVAX", "MATIC", "LINK", "ADA", "DOT",
+		"USDC", "BTC", "ETH", "SOL", "XRP", "DOGE", "AVAX", "MATIC", "LINK", "ADA", "DOT",
 		"SHIB", "NEAR", "OP", "ARB", "LDO", "APE", "BLUR", "CORE", "STARKNET",
 		"SEI", "SUI", "APT", "PRIME", "POPCAT", "USUAL", "MOVE", "RENDER",
-		"WIF", "GIGA", "TRUMP", "MICHI", "GRASS", "HIPPO", "EDGY", "ONDO",
+		"WIF", "GIGA", "TRUMP", "MICHI", "GRASS", "HIPPO", "EDGY", "ONDO", "BNB",
 	}
 	var tickers []tickerInfo
 	var successCount, failureCount int
@@ -548,8 +549,16 @@ func (ps *PairSelector) fetchDeribitTickers() ([]tickerInfo, error) {
 			if !strings.HasSuffix(item.InstrumentName, "-PERPETUAL") {
 				continue
 			}
-			base := strings.TrimSuffix(item.InstrumentName, "-PERPETUAL")
-			pair := base + "/USD"
+			nameWithoutPerp := strings.TrimSuffix(item.InstrumentName, "-PERPETUAL")
+			var pair string
+			if strings.Contains(nameWithoutPerp, "_") {
+				// Linear perpetual: "SOL_USDC" → "SOL/USD"
+				parts := strings.SplitN(nameWithoutPerp, "_", 2)
+				pair = parts[0] + "/USD"
+			} else {
+				// Inverse perpetual: "BTC" → "BTC/USD"
+				pair = nameWithoutPerp + "/USD"
+			}
 			vol := item.Volume * item.MarkPrice // convert coin volume to USD notional
 			tickers = append(tickers, tickerInfo{pair: pair, quoteVolume: vol})
 			currencyTickerCount++
@@ -586,7 +595,13 @@ func (ps *PairSelector) fetchDriftTickers() ([]tickerInfo, error) {
 
 	body, err := ps.httpGet(endpoint)
 	if err != nil {
-		return nil, fmt.Errorf("drift markets fetch: %w", err)
+		ps.logger.Warn("drift markets REST failed, trying DLOB fallback", zap.Error(err))
+		tickers, dlErr := ps.fetchDriftTickersFromDLOB()
+		if dlErr != nil {
+			ps.logger.Warn("drift DLOB also failed, using hardcoded fallback pairs", zap.Error(dlErr))
+			return ps.driftHardcodedFallback(), nil
+		}
+		return tickers, nil
 	}
 
 	// Drift markets response is an array of market objects
@@ -626,7 +641,12 @@ func (ps *PairSelector) fetchDriftTickers() ([]tickerInfo, error) {
 		// Fallback: try to use the DLOB info endpoint for metadata
 		// This is less reliable but provides an alternative if markets endpoint fails
 		ps.logger.Debug("drift markets endpoint returned no tickers, falling back to dlob info")
-		return ps.fetchDriftTickersFromDLOB()
+		dlTickers, dlErr := ps.fetchDriftTickersFromDLOB()
+		if dlErr != nil || len(dlTickers) == 0 {
+			ps.logger.Warn("drift DLOB also returned no tickers, using hardcoded fallback")
+			return ps.driftHardcodedFallback(), nil
+		}
+		return dlTickers, nil
 	}
 
 	ps.logger.Info("drift ticker fetch complete",
@@ -679,6 +699,23 @@ func (ps *PairSelector) fetchDriftTickersFromDLOB() ([]tickerInfo, error) {
 	}
 
 	return tickers, nil
+}
+
+// driftHardcodedFallback returns the top Drift perpetual markets with estimated volumes.
+// Used when both REST endpoints (markets + DLOB) are unavailable (503, etc.).
+func (ps *PairSelector) driftHardcodedFallback() []tickerInfo {
+	return []tickerInfo{
+		{pair: "SOL/USD", quoteVolume: 50000000},
+		{pair: "BTC/USD", quoteVolume: 30000000},
+		{pair: "ETH/USD", quoteVolume: 20000000},
+		{pair: "DOGE/USD", quoteVolume: 5000000},
+		{pair: "SUI/USD", quoteVolume: 3000000},
+		{pair: "WIF/USD", quoteVolume: 2000000},
+		{pair: "RNDR/USD", quoteVolume: 1500000},
+		{pair: "AVAX/USD", quoteVolume: 1000000},
+		{pair: "LINK/USD", quoteVolume: 1000000},
+		{pair: "ARB/USD", quoteVolume: 800000},
+	}
 }
 
 // fetchCoinExTickers fetches from CoinEx /v2/spot/ticker (all markets)
@@ -1066,9 +1103,10 @@ func (ps *PairSelector) fetchBTSETickers() ([]tickerInfo, error) {
 		return nil, err
 	}
 
+	// BTSE returns volume as number (not string) — use json.Number to handle both
 	var tickers []struct {
-		Symbol string `json:"symbol"` // "BTC-USDT"
-		Volume string `json:"volume"` // 24h volume in quote asset
+		Symbol string      `json:"symbol"` // "BTC-USDT"
+		Volume json.Number `json:"volume"` // 24h volume in quote asset (number or string)
 	}
 	if err := json.Unmarshal(body, &tickers); err != nil {
 		return nil, fmt.Errorf("btse spot unmarshal: %w", err)
@@ -1076,7 +1114,7 @@ func (ps *PairSelector) fetchBTSETickers() ([]tickerInfo, error) {
 
 	result := make([]tickerInfo, 0, len(tickers))
 	for _, t := range tickers {
-		vol, _ := strconv.ParseFloat(t.Volume, 64)
+		vol, _ := t.Volume.Float64()
 		// BTC-USDT → BTC/USDT
 		pair := strings.Replace(t.Symbol, "-", "/", 1)
 		result = append(result, tickerInfo{pair: pair, quoteVolume: vol})
@@ -1084,18 +1122,26 @@ func (ps *PairSelector) fetchBTSETickers() ([]tickerInfo, error) {
 	return result, nil
 }
 
-// fetchBTSEPerpTickers fetches from BTSE futures /fapi/v1/ticker/24hr
-// BTSE perpetual markets use a similar endpoint pattern to spot.
+// fetchBTSEPerpTickers fetches from BTSE futures market summary.
+// BTSE uses /futures/api/market_summary (mirrors /spot/api/v3.2/market_summary).
+// Fallback: try /futures/api/v3.2/market_summary if first fails.
 func (ps *PairSelector) fetchBTSEPerpTickers() ([]tickerInfo, error) {
-	endpoint := ps.restURL + "/fapi/v1/ticker/24hr"
+	// Try primary endpoint
+	endpoint := ps.restURL + "/futures/api/market_summary"
 	body, err := ps.httpGet(endpoint)
 	if err != nil {
-		return nil, err
+		// Fallback endpoint
+		endpoint = ps.restURL + "/futures/api/v3.2/market_summary"
+		body, err = ps.httpGet(endpoint)
+		if err != nil {
+			return nil, fmt.Errorf("btse perp both endpoints failed: %w", err)
+		}
 	}
 
+	// BTSE returns volume as number — use json.Number
 	var tickers []struct {
-		Symbol      string `json:"symbol"` // "BTC-USD_0" or "BTC-USD"
-		QuoteVolume string `json:"quoteVolume"`
+		Symbol string      `json:"symbol"` // "BTC-USD_0" or "BTCPFC"
+		Volume json.Number `json:"volume"`
 	}
 	if err := json.Unmarshal(body, &tickers); err != nil {
 		return nil, fmt.Errorf("btse perp unmarshal: %w", err)
@@ -1103,10 +1149,17 @@ func (ps *PairSelector) fetchBTSEPerpTickers() ([]tickerInfo, error) {
 
 	result := make([]tickerInfo, 0, len(tickers))
 	for _, t := range tickers {
-		vol, _ := strconv.ParseFloat(t.QuoteVolume, 64)
-		// BTC-USD_0 → BTC/USD (strip the _0 suffix for perpetuals)
-		symbol := strings.TrimSuffix(t.Symbol, "_0")
+		vol, _ := t.Volume.Float64()
+		// BTSE futures symbols: "BTCPFC" (perpetual) or "BTC-USD_0"
+		// Strip common suffixes and convert
+		symbol := t.Symbol
+		symbol = strings.TrimSuffix(symbol, "PFC") // BTCPFC → BTC
+		symbol = strings.TrimSuffix(symbol, "_0")   // BTC-USD_0 → BTC-USD
 		pair := strings.Replace(symbol, "-", "/", 1)
+		// If symbol had no separator (like "BTC" from "BTCPFC"), add /USD
+		if !strings.Contains(pair, "/") {
+			pair = pair + "/USD"
+		}
 		result = append(result, tickerInfo{pair: pair, quoteVolume: vol})
 	}
 	return result, nil

@@ -26,7 +26,7 @@ import (
 //
 // Subscription Format (JSON):
 // {"op":"sub","ch":"depth:BTC/USDT"} for spot depth
-// {"op":"sub","ch":"futures-depth:BTC-PERP"} for perpetual depth
+// {"op":"sub","ch":"depth:BTC-PERP"} for perpetual depth
 //
 // Message Format (snapshot):
 // {
@@ -347,7 +347,7 @@ func (p *AscendEXSpotParser) IsPongMsg(data []byte) bool {
 // AscendEX uses the SAME protocol for both spot and perp, with differences:
 //   - WS endpoint: v2/stream instead of v1/stream
 //   - Symbol format: "BTC-PERP" (hyphen-suffixed) instead of "BTC/USDT"
-//   - Subscription: "futures-depth:BTC-PERP" instead of "depth:BTC/USDT"
+//   - Subscription: "depth:BTC-PERP" (same channel name, different symbol format)
 //   - MarketType: "PERP" instead of "SPOT"
 //
 // Same snapshot/delta message format using seqnum.
@@ -375,7 +375,7 @@ func (p *AscendEXPerpParser) BuildSubscribeMsg(pairs []string) ([]byte, error) {
 		symbol := p.GetPairSymbol(pair) // e.g., "BTC/USDT" -> "BTC-PERP"
 		msg := map[string]interface{}{
 			"op": "sub",
-			"ch": "futures-depth:" + symbol,
+			"ch": "depth:" + symbol,
 		}
 		b, err := json.Marshal(msg)
 		if err != nil {
