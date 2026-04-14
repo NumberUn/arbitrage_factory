@@ -597,7 +597,15 @@ func (ps *PairSelector) fetchBingXTickers() ([]tickerInfo, error) {
 		return nil, err
 	}
 
+	// Debug: log raw response for troubleshooting dynamic pair selection
+	preview := string(body)
+	if len(preview) > 500 {
+		preview = preview[:500]
+	}
+	fmt.Printf("BINGX_TICKER_SPOT: endpoint=%s resp_len=%d preview=%s\n", endpoint, len(body), preview)
+
 	var resp struct {
+		Code int `json:"code"`
 		Data []struct {
 			Symbol      string `json:"symbol"`      // "BTC-USDT"
 			QuoteVolume string `json:"quoteVolume"`  // 24h volume in quote
@@ -605,6 +613,11 @@ func (ps *PairSelector) fetchBingXTickers() ([]tickerInfo, error) {
 	}
 	if err := json.Unmarshal(body, &resp); err != nil {
 		return nil, fmt.Errorf("bingx unmarshal: %w", err)
+	}
+
+	fmt.Printf("BINGX_TICKER_SPOT: code=%d data_count=%d\n", resp.Code, len(resp.Data))
+	if len(resp.Data) > 0 {
+		fmt.Printf("BINGX_TICKER_SPOT: first_item symbol=%s quoteVolume=%s\n", resp.Data[0].Symbol, resp.Data[0].QuoteVolume)
 	}
 
 	var tickers []tickerInfo

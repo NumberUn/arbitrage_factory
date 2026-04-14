@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"compress/gzip"
+	"compress/zlib"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -1119,6 +1120,25 @@ func parseDepthMessage(
 			preview = preview[:500]
 		}
 		fmt.Printf("COINEX_RAW: %s\n", preview)
+	case *DeribitPerpParser:
+		preview := string(data)
+		if len(preview) > 500 {
+			preview = preview[:500]
+		}
+		fmt.Printf("DERIBIT_RAW: %s\n", preview)
+	}
+
+	// Step 0: BingX plain-text "Ping" keepalive — respond with "Pong" via writeBack.
+	// BingX sends uncompressed text "Ping" periodically. Without a "Pong" response,
+	// the server disconnects after ~60 seconds, killing both spot and perp streams.
+	if trimmed := bytes.TrimSpace(data); len(trimmed) == 4 && string(trimmed) == "Ping" {
+		select {
+		case writeBack <- []byte("Pong"):
+			// Successfully queued Pong response
+		default:
+			fmt.Printf("BINGX_PING: WARNING write-back channel full, dropped Pong\n")
+		}
+		return "", nil, nil
 	}
 
 	// Step 1: Try Binance combined stream format: {"stream":"btcusdt@depth20@100ms","data":{...}}
@@ -1318,7 +1338,23 @@ func parseDepthMessage(
 		return "", nil, nil
 	}
 
-	// Step 3f: BingX format: GZIP compressed, {"dataType":"BTC-USDT@depth","data":{...}}
+	// Step 3f-zlib: CoinEx v2 sends zlib-compressed (deflate) messages.
+	// Zlib header: 0x78 (CMF) followed by 0x01/0x5E/0x9C/0xDA (FLG).
+	// After decompression, re-run parseDepthMessage on the JSON result.
+	if len(data) > 2 && data[0] == 0x78 && (data[1] == 0x01 || data[1] == 0x5e || data[1] == 0x9c || data[1] == 0xda) {
+		zlibReader, zlibErr := zlib.NewReader(bytes.NewReader(data))
+		if zlibErr == nil {
+			decompressed, readErr := io.ReadAll(zlibReader)
+			zlibReader.Close()
+			if readErr == nil && len(decompressed) > 0 {
+				fmt.Printf("COINEX_ZLIB: decompressed %d→%d bytes: %.200s\n", len(data), len(decompressed), string(decompressed))
+				// Re-parse the decompressed JSON through normal message routing
+				return parseDepthMessage(decompressed, pairs, parser, log, writeBack)
+			}
+		}
+	}
+
+	// Step 3f-gzip: BingX format: GZIP compressed, {"dataType":"BTC-USDT@depth","data":{...}}
 	// Try gzip decompression for exchanges that compress WS messages
 	if len(data) > 2 && data[0] == 0x1f && data[1] == 0x8b {
 		// Looks like gzip magic bytes

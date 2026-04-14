@@ -50,7 +50,7 @@ type WhiteBITDepthUpdate struct {
 	Asks      [][]string `json:"asks"`      // [["price", "quantity"], ...]
 	Bids      [][]string `json:"bids"`      // [["price", "quantity"], ...]
 	Timestamp float64    `json:"timestamp"` // seconds with decimal milliseconds
-	EventTime string     `json:"event_time"` // ISO 8601 string (fallback)
+	EventTime float64    `json:"event_time"` // Unix timestamp (seconds with decimal)
 	UpdateID  int64      `json:"update_id"`  // optional: incremental update ID
 }
 
@@ -255,13 +255,15 @@ func (p *WhiteBITSpotParser) BuildSymbolMap(pairs []string) map[string]string {
 
 // BuildPingMsg creates a server.ping message for WhiteBIT keepalive.
 // Returns: {"id":0,"method":"server.ping","params":[]}
-func (p *WhiteBITSpotParser) BuildPingMsg() ([]byte, error) {
+// Implements AppPinger interface.
+func (p *WhiteBITSpotParser) BuildPingMsg() []byte {
 	msg := map[string]interface{}{
 		"id":     0,
 		"method": "server.ping",
 		"params": []interface{}{},
 	}
-	return json.Marshal(msg)
+	b, _ := json.Marshal(msg)
+	return b
 }
 
 // IsPongMsg checks if the given message is a valid pong response.

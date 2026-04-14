@@ -20,7 +20,7 @@ import (
 //          Symbol format: "BTC-PERPETUAL", "ETH-PERPETUAL", "SOL-PERPETUAL"
 //          Canonical pair: "BTC/USD" → exchange symbol: "BTC-PERPETUAL"
 //          Subscribe: {"jsonrpc":"2.0","id":1,"method":"public/subscribe",
-//                      "params":{"channels":["book.BTC-PERPETUAL.none.20.100ms"]}}
+//                      "params":{"channels":["book.BTC-PERPETUAL.100ms"]}}
 //
 // Channel Format: "book.{INSTRUMENT}.none.20.100ms"
 //   - INSTRUMENT: "BTC-PERPETUAL", "ETH-PERPETUAL", etc.
@@ -32,7 +32,7 @@ import (
 //     "jsonrpc": "2.0",
 //     "method": "subscription",
 //     "params": {
-//       "channel": "book.BTC-PERPETUAL.none.20.100ms",
+//       "channel": "book.BTC-PERPETUAL.100ms",
 //       "data": {
 //         "type": "snapshot",
 //         "timestamp": 1704067200123,
@@ -136,7 +136,7 @@ func (p *DeribitPerpParser) BuildSubscribeMsg(pairs []string) ([]byte, error) {
 	channels := make([]string, 0, len(pairs))
 	for _, pair := range pairs {
 		symbol := p.GetPairSymbol(pair) // e.g., "BTC/USD" -> "BTC-PERPETUAL"
-		channel := fmt.Sprintf("book.%s.none.20.100ms", symbol)
+		channel := fmt.Sprintf("book.%s.100ms", symbol)
 		channels = append(channels, channel)
 	}
 
