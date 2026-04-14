@@ -1,6 +1,9 @@
 package main
 
-import "time"
+import (
+	"context"
+	"time"
+)
 
 // =============================================================================
 // Core types for orderbook parsing
@@ -113,4 +116,23 @@ type HealthStatus struct {
 	MsgPerSec     float64
 	ErrorMessage  string
 	UptimePct     float64
+}
+
+// =============================================================================
+// HTTPPoller interface for exchanges that support REST polling instead of WebSocket
+// =============================================================================
+
+// HTTPPoller defines the interface for exchanges that support HTTP REST polling
+// instead of (or in addition to) WebSocket streaming.
+type HTTPPoller interface {
+	// FetchOrderbook fetches the orderbook for a single pair via HTTP REST.
+	// Returns *RawOrderbook on success, or error if fetch/parse fails.
+	FetchOrderbook(ctx context.Context, pair string) (*RawOrderbook, error)
+
+	// GetPollInterval returns the recommended polling interval for this exchange.
+	// Examples: 500ms, 1s, 5s. Used to avoid rate limits and unnecessary requests.
+	GetPollInterval() time.Duration
+
+	// GetMarketType returns the market type this poller handles: "SPOT" or "PERP".
+	GetMarketType() string
 }

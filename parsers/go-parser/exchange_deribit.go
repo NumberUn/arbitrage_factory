@@ -112,9 +112,27 @@ func NewDeribitPerpParser() *DeribitPerpParser {
 // DeribitPerpParser implementation
 // ============================================================================
 
-// BuildSubscribeMsg creates a single JSON-RPC subscription message for all pairs.
-// Deribit supports multiple channels in a single message.
+// BuildSubscribeMsg creates two newline-delimited JSON-RPC messages:
+// 1. public/set_heartbeat to enable heartbeat responses (critical for keeping connection alive)
+// 2. public/subscribe for orderbook channels
+// Deribit requires set_heartbeat to be called; without it, data may not flow continuously.
 func (p *DeribitPerpParser) BuildSubscribeMsg(pairs []string) ([]byte, error) {
+	// Build heartbeat setup message
+	heartbeatMsg := map[string]interface{}{
+		"jsonrpc": "2.0",
+		"id":      0,
+		"method":  "public/set_heartbeat",
+		"params": map[string]interface{}{
+			"interval": 30,
+		},
+	}
+
+	heartbeatBytes, err := json.Marshal(heartbeatMsg)
+	if err != nil {
+		return nil, fmt.Errorf("deribit heartbeat marshal: %w", err)
+	}
+
+	// Build subscription message
 	channels := make([]string, 0, len(pairs))
 	for _, pair := range pairs {
 		symbol := p.GetPairSymbol(pair) // e.g., "BTC/USD" -> "BTC-PERPETUAL"
@@ -122,7 +140,7 @@ func (p *DeribitPerpParser) BuildSubscribeMsg(pairs []string) ([]byte, error) {
 		channels = append(channels, channel)
 	}
 
-	msg := map[string]interface{}{
+	subscribeMsg := map[string]interface{}{
 		"jsonrpc": "2.0",
 		"id":      1,
 		"method":  "public/subscribe",
@@ -131,17 +149,24 @@ func (p *DeribitPerpParser) BuildSubscribeMsg(pairs []string) ([]byte, error) {
 		},
 	}
 
-	b, err := json.Marshal(msg)
+	subscribeBytes, err := json.Marshal(subscribeMsg)
 	if err != nil {
-		return nil, fmt.Errorf("deribit marshal: %w", err)
+		return nil, fmt.Errorf("deribit subscribe marshal: %w", err)
 	}
 
-	return b, nil
+	// Combine both messages with newline delimiter
+	// The WebSocket handler will send them as separate frames
+	combined := append(heartbeatBytes, '\n')
+	combined = append(combined, subscribeBytes...)
+
+	return combined, nil
 }
 
 // ParseMessage parses a Deribit WebSocket message into RawOrderbook.
 // Handles both snapshot (first message) and delta (subsequent) updates.
-// Returns nil if message is not a subscription update.
+// Returns nil if message is not a subscription update (e.g., subscription acks,
+// heartbeats, or other JSON-RPC messages). The periodic ping from BuildPingMsg
+// serves as a keep-alive response to Deribit's test_request heartbeats.
 func (p *DeribitPerpParser) ParseMessage(data []byte, pair string) (*RawOrderbook, error) {
 	var msg DeribitWsMessage
 	if err := json.Unmarshal(data, &msg); err != nil {
@@ -149,6 +174,7 @@ func (p *DeribitPerpParser) ParseMessage(data []byte, pair string) (*RawOrderboo
 	}
 
 	// Only process subscription updates (method: "subscription")
+	// All other messages (subscription acks, heartbeats, pings, etc.) return nil
 	if msg.Method != "subscription" {
 		return nil, nil
 	}

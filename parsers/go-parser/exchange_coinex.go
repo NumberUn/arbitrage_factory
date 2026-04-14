@@ -12,8 +12,8 @@ import (
 // CoinEx Exchange Parser — STATELESS
 //
 // WS Endpoints:
-//   SPOT:  wss://socket.coinex.com/
-//   PERP:  wss://perpetual.coinex.com/
+//   SPOT:  wss://socket.coinex.com/v2/spot
+//   PERP:  wss://socket.coinex.com/v2/futures
 //
 // Market Types:
 //   SPOT:  Spot trading markets
@@ -42,7 +42,7 @@ import (
 //   }
 //
 // Ping/Pong:
-//   Send: {"method":"server.ping","id":1}
+//   Send: {"method":"server.ping","params":{},"id":1}
 //   Expect: {"result":"pong","id":1}
 //
 // Compression: Uses Deflate (RFC7692), but gorilla/websocket handles it automatically.
@@ -204,7 +204,7 @@ func (p *CoinExSpotParser) parseBook(depthData *CoinExDepthData, pair string) (*
 
 // GetWSURL returns the WebSocket URL for CoinEx spot
 func (p *CoinExSpotParser) GetWSURL() string {
-	return "wss://socket.coinex.com/"
+	return "wss://socket.coinex.com/v2/spot"
 }
 
 // GetMarketType returns the market type for CoinEx spot
@@ -238,6 +238,7 @@ func (p *CoinExSpotParser) BuildSymbolMap(pairs []string) map[string]string {
 func (p *CoinExSpotParser) BuildPingMsg() []byte {
 	msg := map[string]interface{}{
 		"method": "server.ping",
+		"params": map[string]interface{}{},
 		"id":     1,
 	}
 	b, _ := json.Marshal(msg)
@@ -365,7 +366,7 @@ func (p *CoinExFuturesParser) parseBook(depthData *CoinExDepthData, pair string)
 
 // GetWSURL returns the WebSocket URL for CoinEx futures
 func (p *CoinExFuturesParser) GetWSURL() string {
-	return "wss://perpetual.coinex.com/"
+	return "wss://socket.coinex.com/v2/futures"
 }
 
 // GetMarketType returns the market type for CoinEx futures
@@ -399,6 +400,7 @@ func (p *CoinExFuturesParser) BuildSymbolMap(pairs []string) map[string]string {
 func (p *CoinExFuturesParser) BuildPingMsg() []byte {
 	msg := map[string]interface{}{
 		"method": "server.ping",
+		"params": map[string]interface{}{},
 		"id":     1,
 	}
 	b, _ := json.Marshal(msg)

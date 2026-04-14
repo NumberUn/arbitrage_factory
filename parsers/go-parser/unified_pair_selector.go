@@ -303,7 +303,7 @@ func (ups *UnifiedPairSelector) fetchAllTickers() map[string][]tickerInfo {
 				}
 
 				// Create PairSelector and fetch tickers
-				ps := NewPairSelector(restURL, exch.Parser, *mktCfg.PairSelection, ups.logger)
+				ps := NewPairSelector(restURL, exch.Parser, mt, *mktCfg.PairSelection, ups.logger)
 				tickers, err := ps.fetchTickers()
 				if err != nil {
 					ups.logger.Warn("fetch tickers failed",

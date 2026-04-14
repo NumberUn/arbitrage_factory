@@ -22,22 +22,24 @@ func TestCalcWeightedSide_SingleLevelSufficient(t *testing.T) {
 	if levelsUsed != 1 {
 		t.Errorf("expected 1 level, got %d", levelsUsed)
 	}
-	// Only need $50 worth: 0.5 BTC at $100
+	// Only need $50 worth for VWAP: 0.5 BTC at $100
 	if math.Abs(qty-0.5) > 0.0001 {
 		t.Errorf("expected qty ~0.5, got %f", qty)
 	}
 	if math.Abs(price-100.0) > 0.0001 {
 		t.Errorf("expected price 100.0, got %f", price)
 	}
-	if math.Abs(depth-50.0) > 0.01 {
-		t.Errorf("expected depth $50, got %f", depth)
+	// Depth should be TOTAL across all levels: $100 + $198 = $298
+	expectedTotalDepth := 100.0 + (99.0 * 2.0)
+	if math.Abs(depth-expectedTotalDepth) > 0.01 {
+		t.Errorf("expected depth $%.0f, got %f", expectedTotalDepth, depth)
 	}
 }
 
 func TestCalcWeightedSide_NeedsMultipleLevels(t *testing.T) {
 	// Best bid: $100 * 0.1 = $10 — not enough
 	// Next bid: $99 * 0.2 = $19.8 — still not enough ($29.8)
-	// Next bid: $98 * 0.5 = $49 — now we have $78.8, take partial
+	// Next bid: $98 * 0.5 = $49 — now we have $78.8, take partial for VWAP
 	levels := []OrderLevel{
 		{Price: 100.0, Qty: 0.1},  // $10
 		{Price: 99.0, Qty: 0.2},   // $19.80
@@ -49,8 +51,10 @@ func TestCalcWeightedSide_NeedsMultipleLevels(t *testing.T) {
 	if levelsUsed != 3 {
 		t.Errorf("expected 3 levels, got %d", levelsUsed)
 	}
-	if depth < 49.99 || depth > 50.01 {
-		t.Errorf("expected depth ~$50, got %f", depth)
+	// Total depth should be sum of all levels: $10 + $19.80 + $49 = $78.80
+	expectedTotalDepth := 10.0 + 19.8 + 49.0
+	if depth < (expectedTotalDepth - 0.01) || depth > (expectedTotalDepth + 0.01) {
+		t.Errorf("expected depth ~$%.2f, got %f", expectedTotalDepth, depth)
 	}
 	// VWAP should be between 98 and 100
 	if price < 98.0 || price > 100.0 {
@@ -60,7 +64,7 @@ func TestCalcWeightedSide_NeedsMultipleLevels(t *testing.T) {
 }
 
 func TestCalcWeightedSide_InsufficientDepth(t *testing.T) {
-	// Total book is only $15 < $50 threshold
+	// Total book is only $14.90 < $50 threshold
 	levels := []OrderLevel{
 		{Price: 100.0, Qty: 0.05},  // $5
 		{Price: 99.0, Qty: 0.1},    // $9.90
@@ -68,12 +72,13 @@ func TestCalcWeightedSide_InsufficientDepth(t *testing.T) {
 
 	price, qty, depth, levelsUsed := calcWeightedSide(levels, 50.0)
 
-	// Should still return what we have, but depth < minDepth
+	// Should still return what we have, depth = total of all levels
 	if levelsUsed != 2 {
 		t.Errorf("expected 2 levels, got %d", levelsUsed)
 	}
-	if depth > 50.0 {
-		t.Errorf("expected depth < $50, got %f", depth)
+	expectedTotalDepth := 5.0 + 9.9
+	if math.Abs(depth-expectedTotalDepth) > 0.01 {
+		t.Errorf("expected depth $%.2f, got %f", expectedTotalDepth, depth)
 	}
 	t.Logf("Insufficient: price=%.4f qty=%.6f depth=$%.2f levels=%d", price, qty, depth, levelsUsed)
 	_ = price

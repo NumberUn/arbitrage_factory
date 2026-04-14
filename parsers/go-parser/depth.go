@@ -77,13 +77,19 @@ func CalcEffectiveTOB(
 }
 
 // calcWeightedSide walks through orderbook levels accumulating depth.
-// Returns: (weightedAvgPrice, totalQty, totalUSD, levelsUsed)
+// Returns: (weightedAvgPrice, totalQty, totalDepthUSD, levelsUsed)
 //
 // For bids: levels are sorted highest→lowest price
 // For asks: levels are sorted lowest→highest price
 //
+// TWO-PASS CALCULATION:
+// 1. Price/Qty: VWAP calculated up to minDepthUSD threshold (for arb spread accuracy)
+// 2. DepthUSD: Total depth across ALL levels (for reporting, not limited by threshold)
+//
 // The weighted average price tells us: "if I wanted to trade $X worth,
 // what effective price would I get?"
+//
+// Total depth tells us: "how much total liquidity exists on this side?"
 func calcWeightedSide(
 	levels []OrderLevel,
 	minDepthUSD float64,
@@ -92,9 +98,10 @@ func calcWeightedSide(
 		return 0, 0, 0, 0
 	}
 
-	var totalNotional float64 // sum of (price * qty) — for VWAP calc
-	var totalQty float64
-	var accumulated float64 // running USD total
+	var totalNotional float64     // sum of (price * qty) — for VWAP calc up to threshold
+	var totalQty float64          // qty accumulated up to threshold
+	var accumulated float64       // running USD total up to threshold
+	var totalDepthAllLevels float64 // sum of price*qty across ALL levels
 
 	for i, level := range levels {
 		if level.Price <= 0 || level.Qty <= 0 {
@@ -103,13 +110,16 @@ func calcWeightedSide(
 
 		levelUSD := level.Price * level.Qty
 
-		// Check if this single level gets us over the threshold
+		// ALWAYS accumulate total depth (all levels)
+		totalDepthAllLevels += levelUSD
+
+		// Check if we've reached the threshold for VWAP price calculation
 		if accumulated+levelUSD >= minDepthUSD {
-			// We might not need the entire level
+			// We might not need the entire level for threshold calculation
 			// Take only what we need to reach minDepthUSD
 			needed := minDepthUSD - accumulated
 			if needed > 0 && needed < levelUSD {
-				// Partial fill of this level
+				// Partial fill of this level for VWAP
 				partialQty := needed / level.Price
 				totalNotional += level.Price * partialQty
 				totalQty += partialQty
@@ -121,14 +131,14 @@ func calcWeightedSide(
 				accumulated += levelUSD
 			}
 			levelsUsed = i + 1
-			break
+			// Don't break — continue to accumulate total depth for all remaining levels
+		} else {
+			// Haven't reached threshold yet — keep accumulating for VWAP
+			totalNotional += level.Price * level.Qty
+			totalQty += level.Qty
+			accumulated += levelUSD
+			levelsUsed = i + 1
 		}
-
-		// Accumulate full level
-		totalNotional += level.Price * level.Qty
-		totalQty += level.Qty
-		accumulated += levelUSD
-		levelsUsed = i + 1
 	}
 
 	// Edge case: not enough depth in entire book
@@ -136,10 +146,10 @@ func calcWeightedSide(
 		return 0, 0, 0, 0
 	}
 
-	// Volume-Weighted Average Price
+	// Volume-Weighted Average Price (calculated up to threshold)
 	price = totalNotional / totalQty
 	qty = totalQty
-	depthUSD = accumulated
+	depthUSD = totalDepthAllLevels // Return TOTAL depth across all levels
 
 	// Round price to 8 decimal places to avoid float noise
 	price = math.Round(price*1e8) / 1e8

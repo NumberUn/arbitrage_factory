@@ -1,170 +1,180 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"time"
 )
 
 // =============================================================================
-// Arkham Exchange Parser — STATELESS
+// Arkham Exchange Parser — HTTP REST POLLING
 //
-// NOTE: Arkham API spec (arkm.com/docs) is estimated based on standard CLOB
-// exchange patterns. The actual API may differ. This parser is designed to be
-// defensive and graceful when handling unknown message formats. After live
-// testing, adjustments to WS endpoint, message formats, and authentication may
-// be needed.
+// Architecture: Instead of WebSocket streaming, Arkham uses HTTP REST polling.
+// Each pair is polled independently at a fixed interval (1 second by default).
 //
-// WS Endpoint: wss://arkm.com/ws/v1 (estimated — may need adjustment)
-//
-// Authentication: Arkham WS requires API key headers in HTTP upgrade:
-//   - Arkham-API-Key: API key
-//   - Arkham-Signature: Computed signature
-// For now, public market data (unauthenticated) is supported. If rejected,
-// authentication will be added later.
+// REST Endpoint: https://arkm.com/api/v1
+// Orderbook endpoint: GET /orderbook?symbol={SYMBOL}&depth=20
 //
 // Market Types:
 //   SPOT:  Spot markets
 //          Symbol format: "BTC-USDT" (hyphen separator)
-//          Subscribe: {"method":"subscribe","channel":"orderbook","symbol":"BTC-USDT","depth":20}
+//          Endpoint: GET /orderbook?symbol=BTC-USDT&depth=20
 //
 //   PERP:  Perpetual/derivatives markets
 //          Symbol format: "BTC_USDT_PERP" (underscores with PERP suffix)
-//          Subscribe: {"method":"subscribe","channel":"orderbook","symbol":"BTC_USDT_PERP","depth":20}
+//          Endpoint: GET /orderbook?symbol=BTC_USDT_PERP&depth=20
 //
-// Response Format (estimated):
+// Response Format (standard CLOB pattern):
 //   {
-//     "channel": "orderbook",
 //     "symbol": "BTC-USDT",
-//     "type": "snapshot",  // or "update" / "delta"
-//     "data": {
-//       "bids": [["42100.50", "1.234"], ...],
-//       "asks": [["42101.00", "0.890"], ...],
-//       "timestamp": 1704067200123  // unix milliseconds
-//     }
+//     "bids": [["42100.50", "1.234"], ["42099.00", "0.567"], ...],
+//     "asks": [["42101.00", "0.890"], ["42102.00", "1.456"], ...],
+//     "timestamp": 1704067200123  // unix milliseconds
 //   }
 //
-// Message Types:
-//   - type == "snapshot": Full orderbook snapshot (stateless, use as-is)
-//   - type == "update" or "delta": Incremental update (skipped for now)
-//   - No explicit subscription ack expected (or ignored if present)
+// Defensive parsing: Handles multiple response formats (arrays of strings/floats,
+// nested objects, etc.) and logs errors at WARN level without crashing.
 //
-// Timestamps: Likely in unix milliseconds. Handles both int64 and string types.
-// Ping: Generic JSON ping: {"method":"ping"}
-// Quote asset: USDT (standard for Arkham)
-// Source: arkm.com (estimated)
+// Authentication: Optional API key via ARKHAM_API_KEY environment variable.
+// If set, included as "Authorization: Bearer {key}" header.
+//
+// Source: https://arkm.com (estimated — exact API may differ)
 // =============================================================================
 
-// ArkhamWsMessage wraps incoming WebSocket messages
-type ArkhamWsMessage struct {
-	Channel   string          `json:"channel"`
-	Symbol    string          `json:"symbol"`
-	Type      string          `json:"type"`     // "snapshot", "update", "delta"
-	Data      json.RawMessage `json:"data"`
+// ArkhamHTTPResponse represents the parsed JSON response from Arkham REST API
+type ArkhamHTTPResponse struct {
+	Symbol    string        `json:"symbol"`
+	Bids      []interface{} `json:"bids"`      // Can be [][]string or [][]float64 or [{price,qty}...]
+	Asks      []interface{} `json:"asks"`      // Can be [][]string or [][]float64 or [{price,qty}...]
+	Timestamp interface{}   `json:"timestamp"` // int64 or string (unix ms)
 }
 
-// ArkhamWsOrderbook represents the orderbook data from Arkham
-type ArkhamWsOrderbook struct {
-	Bids      [][]interface{} `json:"bids"`      // [][price, size]
-	Asks      [][]interface{} `json:"asks"`      // [][price, size]
-	Timestamp interface{}     `json:"timestamp"` // int64 or string (unix ms)
+// ArkhamSpotPoller implements HTTPPoller for Arkham spot markets.
+// Uses HTTP REST polling instead of WebSocket.
+type ArkhamSpotPoller struct {
+	baseURL   string
+	apiKey    string
+	httpClient *http.Client
 }
 
-// ArkhamSpotParser implements ExchangeParser for Arkham spot markets.
-// STATELESS: Each message is a complete snapshot.
-type ArkhamSpotParser struct{}
+// ArkhamPerpPoller implements HTTPPoller for Arkham perpetual markets.
+// Uses HTTP REST polling instead of WebSocket.
+type ArkhamPerpPoller struct {
+	baseURL    string
+	apiKey     string
+	httpClient *http.Client
+}
 
-// ArkhamPerpParser implements ExchangeParser for Arkham perpetual markets.
-// STATELESS: Each message is a complete snapshot.
-type ArkhamPerpParser struct{}
+// NewArkhamSpotPoller creates a new Arkham spot poller with HTTP client.
+func NewArkhamSpotPoller(baseURL string) *ArkhamSpotPoller {
+	if baseURL == "" {
+		baseURL = "https://arkm.com/api/v1"
+	}
+	return &ArkhamSpotPoller{
+		baseURL: baseURL,
+		apiKey:  os.Getenv("ARKHAM_API_KEY"),
+		httpClient: &http.Client{
+			Timeout: 10 * time.Second,
+		},
+	}
+}
+
+// NewArkhamPerpPoller creates a new Arkham perp poller with HTTP client.
+func NewArkhamPerpPoller(baseURL string) *ArkhamPerpPoller {
+	if baseURL == "" {
+		baseURL = "https://arkm.com/api/v1"
+	}
+	return &ArkhamPerpPoller{
+		baseURL: baseURL,
+		apiKey:  os.Getenv("ARKHAM_API_KEY"),
+		httpClient: &http.Client{
+			Timeout: 10 * time.Second,
+		},
+	}
+}
 
 // ============================================================================
-// ArkhamSpotParser implementation
+// ArkhamSpotPoller implementation
 // ============================================================================
 
-// BuildSubscribeMsg creates WebSocket subscription messages for Arkham spot.
-// Returns newline-delimited JSON (one message per pair).
-func (p *ArkhamSpotParser) BuildSubscribeMsg(pairs []string) ([]byte, error) {
-	var messages []string
+// FetchOrderbook fetches the orderbook for a spot pair via HTTP REST.
+func (p *ArkhamSpotPoller) FetchOrderbook(ctx context.Context, pair string) (*RawOrderbook, error) {
+	symbol := p.getPairSymbol(pair) // e.g., "BTC/USDT" -> "BTC-USDT"
+	url := fmt.Sprintf("%s/orderbook?symbol=%s&depth=20", p.baseURL, symbol)
 
-	for _, pair := range pairs {
-		symbol := p.GetPairSymbol(pair) // e.g., "BTC/USDT" -> "BTC-USDT"
-		msg := map[string]interface{}{
-			"method":  "subscribe",
-			"channel": "orderbook",
-			"symbol":  symbol,
-			"depth":   20,
-		}
-		b, err := json.Marshal(msg)
-		if err != nil {
-			return nil, fmt.Errorf("arkham spot marshal: %w", err)
-		}
-		messages = append(messages, string(b))
+	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
+	if err != nil {
+		return nil, fmt.Errorf("create request: %w", err)
 	}
 
-	return []byte(strings.Join(messages, "\n")), nil
+	// Set headers
+	req.Header.Set("User-Agent", "Arbitrage-Parser/1.0")
+	if p.apiKey != "" {
+		req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", p.apiKey))
+	}
+
+	resp, err := p.httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("http request: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		return nil, fmt.Errorf("http %d: %s", resp.StatusCode, string(body))
+	}
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("read response: %w", err)
+	}
+
+	var httpResp ArkhamHTTPResponse
+	if err := json.Unmarshal(body, &httpResp); err != nil {
+		return nil, fmt.Errorf("parse json: %w", err)
+	}
+
+	return p.parseHTTPResponse(&httpResp, pair)
 }
 
-// ParseMessage parses an Arkham spot WebSocket message into RawOrderbook.
-// Handles full orderbook snapshots. Skips delta/update messages.
-// Defensive: returns nil for unknown message formats.
-func (p *ArkhamSpotParser) ParseMessage(data []byte, pair string) (*RawOrderbook, error) {
-	var msg ArkhamWsMessage
-	if err := json.Unmarshal(data, &msg); err != nil {
-		// Defensive: silently skip unparseable messages
-		return nil, nil
-	}
-
-	// Skip non-orderbook messages
-	if msg.Channel != "orderbook" {
-		return nil, nil
-	}
-
-	// Skip update/delta messages (only handle snapshots for now)
-	if msg.Type == "update" || msg.Type == "delta" {
-		return nil, nil
-	}
-
-	// Extract orderbook data
-	var book ArkhamWsOrderbook
-	if err := json.Unmarshal(msg.Data, &book); err != nil {
-		// Defensive: silently skip if orderbook structure is unexpected
-		return nil, nil
-	}
-
-	return p.parseBook(&book, pair)
+// GetPollInterval returns the polling interval for Arkham spot.
+func (p *ArkhamSpotPoller) GetPollInterval() time.Duration {
+	return 1 * time.Second
 }
 
-// parseBook converts ArkhamWsOrderbook to RawOrderbook for spot.
-func (p *ArkhamSpotParser) parseBook(book *ArkhamWsOrderbook, pair string) (*RawOrderbook, error) {
+// GetMarketType returns "SPOT" for spot markets.
+func (p *ArkhamSpotPoller) GetMarketType() string {
+	return "SPOT"
+}
+
+// parseHTTPResponse converts ArkhamHTTPResponse to RawOrderbook for spot.
+func (p *ArkhamSpotPoller) parseHTTPResponse(httpResp *ArkhamHTTPResponse, pair string) (*RawOrderbook, error) {
 	// Parse bids (buy side, typically sorted desc by price)
-	bids := make([]OrderLevel, 0, len(book.Bids))
-	for _, level := range book.Bids {
-		if len(level) < 2 {
-			continue
-		}
-		price, qty := parseLevel(level[0], level[1])
+	bids := make([]OrderLevel, 0, len(httpResp.Bids))
+	for _, level := range httpResp.Bids {
+		price, qty := parseLevelFromAny(level)
 		if price > 0 && qty > 0 {
 			bids = append(bids, OrderLevel{Price: price, Qty: qty})
 		}
 	}
 
 	// Parse asks (sell side, typically sorted asc by price)
-	asks := make([]OrderLevel, 0, len(book.Asks))
-	for _, level := range book.Asks {
-		if len(level) < 2 {
-			continue
-		}
-		price, qty := parseLevel(level[0], level[1])
+	asks := make([]OrderLevel, 0, len(httpResp.Asks))
+	for _, level := range httpResp.Asks {
+		price, qty := parseLevelFromAny(level)
 		if price > 0 && qty > 0 {
 			asks = append(asks, OrderLevel{Price: price, Qty: qty})
 		}
 	}
 
 	// Parse timestamp (unix milliseconds)
-	tsExchange := parseTimestamp(book.Timestamp)
+	tsExchange := parseTimestamp(httpResp.Timestamp)
 
 	// Extract quote asset from pair (e.g., "BTC/USDT" -> "USDT")
 	var quoteAsset string
@@ -185,123 +195,88 @@ func (p *ArkhamSpotParser) parseBook(book *ArkhamWsOrderbook, pair string) (*Raw
 	}, nil
 }
 
-// GetWSURL returns the WebSocket URL for Arkham
-func (p *ArkhamSpotParser) GetWSURL() string {
-	return "wss://arkm.com/ws/v1"
-}
-
-// GetMarketType returns the market type for Arkham spot
-func (p *ArkhamSpotParser) GetMarketType() string {
-	return "SPOT"
-}
-
-// GetPairSymbol converts canonical pair to Arkham spot symbol.
+// getPairSymbol converts canonical pair to Arkham spot symbol.
 // "BTC/USDT" -> "BTC-USDT" (hyphen separator)
-func (p *ArkhamSpotParser) GetPairSymbol(pair string) string {
+func (p *ArkhamSpotPoller) getPairSymbol(pair string) string {
 	return strings.ReplaceAll(pair, "/", "-")
 }
 
-// BuildStreamURL returns baseURL unchanged (uses SUBSCRIBE messages)
-func (p *ArkhamSpotParser) BuildStreamURL(baseURL string, pairs []string) string {
-	return baseURL
-}
-
-// BuildSymbolMap creates Arkham symbol → canonical pair map for spot.
-// "BTC-USDT" → "BTC/USDT"
-func (p *ArkhamSpotParser) BuildSymbolMap(pairs []string) map[string]string {
-	m := make(map[string]string, len(pairs))
-	for _, pair := range pairs {
-		symbol := p.GetPairSymbol(pair)
-		m[symbol] = pair
-	}
-	return m
-}
-
 // ============================================================================
-// ArkhamPerpParser implementation
+// ArkhamPerpPoller implementation
 // ============================================================================
 
-// BuildSubscribeMsg creates WebSocket subscription messages for Arkham perps.
-// Returns newline-delimited JSON (one message per pair).
-func (p *ArkhamPerpParser) BuildSubscribeMsg(pairs []string) ([]byte, error) {
-	var messages []string
+// FetchOrderbook fetches the orderbook for a perp pair via HTTP REST.
+func (p *ArkhamPerpPoller) FetchOrderbook(ctx context.Context, pair string) (*RawOrderbook, error) {
+	symbol := p.getPairSymbol(pair) // e.g., "BTC/USDT" -> "BTC_USDT_PERP"
+	url := fmt.Sprintf("%s/orderbook?symbol=%s&depth=20", p.baseURL, symbol)
 
-	for _, pair := range pairs {
-		symbol := p.GetPairSymbol(pair) // e.g., "BTC/USDT" -> "BTC_USDT_PERP"
-		msg := map[string]interface{}{
-			"method":  "subscribe",
-			"channel": "orderbook",
-			"symbol":  symbol,
-			"depth":   20,
-		}
-		b, err := json.Marshal(msg)
-		if err != nil {
-			return nil, fmt.Errorf("arkham perp marshal: %w", err)
-		}
-		messages = append(messages, string(b))
+	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
+	if err != nil {
+		return nil, fmt.Errorf("create request: %w", err)
 	}
 
-	return []byte(strings.Join(messages, "\n")), nil
+	// Set headers
+	req.Header.Set("User-Agent", "Arbitrage-Parser/1.0")
+	if p.apiKey != "" {
+		req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", p.apiKey))
+	}
+
+	resp, err := p.httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("http request: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		return nil, fmt.Errorf("http %d: %s", resp.StatusCode, string(body))
+	}
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("read response: %w", err)
+	}
+
+	var httpResp ArkhamHTTPResponse
+	if err := json.Unmarshal(body, &httpResp); err != nil {
+		return nil, fmt.Errorf("parse json: %w", err)
+	}
+
+	return p.parseHTTPResponse(&httpResp, pair)
 }
 
-// ParseMessage parses an Arkham perp WebSocket message into RawOrderbook.
-// Handles full orderbook snapshots. Skips delta/update messages.
-// Defensive: returns nil for unknown message formats.
-func (p *ArkhamPerpParser) ParseMessage(data []byte, pair string) (*RawOrderbook, error) {
-	var msg ArkhamWsMessage
-	if err := json.Unmarshal(data, &msg); err != nil {
-		// Defensive: silently skip unparseable messages
-		return nil, nil
-	}
-
-	// Skip non-orderbook messages
-	if msg.Channel != "orderbook" {
-		return nil, nil
-	}
-
-	// Skip update/delta messages (only handle snapshots for now)
-	if msg.Type == "update" || msg.Type == "delta" {
-		return nil, nil
-	}
-
-	// Extract orderbook data
-	var book ArkhamWsOrderbook
-	if err := json.Unmarshal(msg.Data, &book); err != nil {
-		// Defensive: silently skip if orderbook structure is unexpected
-		return nil, nil
-	}
-
-	return p.parseBook(&book, pair)
+// GetPollInterval returns the polling interval for Arkham perp.
+func (p *ArkhamPerpPoller) GetPollInterval() time.Duration {
+	return 1 * time.Second
 }
 
-// parseBook converts ArkhamWsOrderbook to RawOrderbook for perps.
-func (p *ArkhamPerpParser) parseBook(book *ArkhamWsOrderbook, pair string) (*RawOrderbook, error) {
+// GetMarketType returns "PERP" for perpetual markets.
+func (p *ArkhamPerpPoller) GetMarketType() string {
+	return "PERP"
+}
+
+// parseHTTPResponse converts ArkhamHTTPResponse to RawOrderbook for perps.
+func (p *ArkhamPerpPoller) parseHTTPResponse(httpResp *ArkhamHTTPResponse, pair string) (*RawOrderbook, error) {
 	// Parse bids (buy side, typically sorted desc by price)
-	bids := make([]OrderLevel, 0, len(book.Bids))
-	for _, level := range book.Bids {
-		if len(level) < 2 {
-			continue
-		}
-		price, qty := parseLevel(level[0], level[1])
+	bids := make([]OrderLevel, 0, len(httpResp.Bids))
+	for _, level := range httpResp.Bids {
+		price, qty := parseLevelFromAny(level)
 		if price > 0 && qty > 0 {
 			bids = append(bids, OrderLevel{Price: price, Qty: qty})
 		}
 	}
 
 	// Parse asks (sell side, typically sorted asc by price)
-	asks := make([]OrderLevel, 0, len(book.Asks))
-	for _, level := range book.Asks {
-		if len(level) < 2 {
-			continue
-		}
-		price, qty := parseLevel(level[0], level[1])
+	asks := make([]OrderLevel, 0, len(httpResp.Asks))
+	for _, level := range httpResp.Asks {
+		price, qty := parseLevelFromAny(level)
 		if price > 0 && qty > 0 {
 			asks = append(asks, OrderLevel{Price: price, Qty: qty})
 		}
 	}
 
 	// Parse timestamp (unix milliseconds)
-	tsExchange := parseTimestamp(book.Timestamp)
+	tsExchange := parseTimestamp(httpResp.Timestamp)
 
 	// Extract quote asset from pair (e.g., "BTC/USDT" -> "USDT")
 	var quoteAsset string
@@ -322,30 +297,87 @@ func (p *ArkhamPerpParser) parseBook(book *ArkhamWsOrderbook, pair string) (*Raw
 	}, nil
 }
 
-// GetWSURL returns the WebSocket URL for Arkham
-func (p *ArkhamPerpParser) GetWSURL() string {
-	return "wss://arkm.com/ws/v1"
+// getPairSymbol converts canonical pair to Arkham perp symbol.
+// "BTC/USDT" -> "BTC_USDT_PERP" (underscores with PERP suffix)
+func (p *ArkhamPerpPoller) getPairSymbol(pair string) string {
+	base := strings.ReplaceAll(pair, "/", "_")
+	return base + "_PERP"
 }
 
-// GetMarketType returns the market type for Arkham perps
+// ============================================================================
+// ExchangeParser stub implementation (for compatibility with exchange system)
+// ============================================================================
+
+// ArkhamSpotParser implements ExchangeParser for compatibility.
+// The actual parsing happens in ArkhamSpotPoller. These methods are stubs
+// that return errors/empty values and should not be called when HTTPPoller
+// routing is active.
+type ArkhamSpotParser struct{}
+
+func (p *ArkhamSpotParser) BuildSubscribeMsg(pairs []string) ([]byte, error) {
+	return nil, fmt.Errorf("arkham uses HTTP polling, not WebSocket")
+}
+
+func (p *ArkhamSpotParser) ParseMessage(data []byte, pair string) (*RawOrderbook, error) {
+	return nil, fmt.Errorf("arkham uses HTTP polling, not WebSocket")
+}
+
+func (p *ArkhamSpotParser) GetWSURL() string {
+	return ""
+}
+
+func (p *ArkhamSpotParser) GetMarketType() string {
+	return "SPOT"
+}
+
+func (p *ArkhamSpotParser) GetPairSymbol(pair string) string {
+	return strings.ReplaceAll(pair, "/", "-")
+}
+
+func (p *ArkhamSpotParser) BuildStreamURL(baseURL string, pairs []string) string {
+	return baseURL
+}
+
+func (p *ArkhamSpotParser) BuildSymbolMap(pairs []string) map[string]string {
+	m := make(map[string]string, len(pairs))
+	for _, pair := range pairs {
+		symbol := p.GetPairSymbol(pair)
+		m[symbol] = pair
+	}
+	return m
+}
+
+// ArkhamPerpParser implements ExchangeParser for compatibility.
+// The actual parsing happens in ArkhamPerpPoller. These methods are stubs
+// that return errors/empty values and should not be called when HTTPPoller
+// routing is active.
+type ArkhamPerpParser struct{}
+
+func (p *ArkhamPerpParser) BuildSubscribeMsg(pairs []string) ([]byte, error) {
+	return nil, fmt.Errorf("arkham uses HTTP polling, not WebSocket")
+}
+
+func (p *ArkhamPerpParser) ParseMessage(data []byte, pair string) (*RawOrderbook, error) {
+	return nil, fmt.Errorf("arkham uses HTTP polling, not WebSocket")
+}
+
+func (p *ArkhamPerpParser) GetWSURL() string {
+	return ""
+}
+
 func (p *ArkhamPerpParser) GetMarketType() string {
 	return "PERP"
 }
 
-// GetPairSymbol converts canonical pair to Arkham perp symbol.
-// "BTC/USDT" -> "BTC_USDT_PERP" (underscores with PERP suffix)
 func (p *ArkhamPerpParser) GetPairSymbol(pair string) string {
 	base := strings.ReplaceAll(pair, "/", "_")
 	return base + "_PERP"
 }
 
-// BuildStreamURL returns baseURL unchanged (uses SUBSCRIBE messages)
 func (p *ArkhamPerpParser) BuildStreamURL(baseURL string, pairs []string) string {
 	return baseURL
 }
 
-// BuildSymbolMap creates Arkham symbol → canonical pair map for perps.
-// "BTC_USDT_PERP" → "BTC/USDT"
 func (p *ArkhamPerpParser) BuildSymbolMap(pairs []string) map[string]string {
 	m := make(map[string]string, len(pairs))
 	for _, pair := range pairs {
@@ -356,15 +388,38 @@ func (p *ArkhamPerpParser) BuildSymbolMap(pairs []string) map[string]string {
 }
 
 // ============================================================================
-// Helper functions
+// Helper functions (shared with legacy WS code)
 // ============================================================================
 
-// parseLevel converts price and qty from interface{} to float64.
-// Handles both string and numeric types defensively.
-func parseLevel(priceRaw, qtyRaw interface{}) (float64, float64) {
-	price := toFloat64(priceRaw)
-	qty := toFloat64(qtyRaw)
-	return price, qty
+// parseLevelFromAny converts a price/qty level from any format to (float64, float64).
+// Handles: []interface{}{price, qty}, {price, qty} object, or direct interface{} pairs.
+func parseLevelFromAny(level interface{}) (float64, float64) {
+	// Try array format: [price, qty]
+	if arr, ok := level.([]interface{}); ok && len(arr) >= 2 {
+		price := toFloat64(arr[0])
+		qty := toFloat64(arr[1])
+		return price, qty
+	}
+
+	// Try object format: {price: "...", qty: "..."} (rare but defensive)
+	if obj, ok := level.(map[string]interface{}); ok {
+		var price, qty float64
+		if p, ok := obj["price"]; ok {
+			price = toFloat64(p)
+		}
+		if q, ok := obj["qty"]; ok {
+			qty = toFloat64(q)
+		}
+		if p, ok := obj["p"]; ok {
+			price = toFloat64(p)
+		}
+		if q, ok := obj["q"]; ok {
+			qty = toFloat64(q)
+		}
+		return price, qty
+	}
+
+	return 0, 0
 }
 
 // toFloat64 converts an interface{} to float64, handling string and numeric types.
@@ -410,45 +465,4 @@ func parseTimestamp(tsRaw interface{}) time.Time {
 		return time.Now()
 	}
 	return time.UnixMilli(ms)
-}
-
-// ============================================================================
-// AppPinger implementation for Arkham
-// ============================================================================
-
-// ArkhamPinger implements the Pinger interface for Arkham exchanges.
-type ArkhamPinger struct{}
-
-// BuildPing returns a ping message for Arkham (generic JSON ping).
-func (p *ArkhamPinger) BuildPing() ([]byte, error) {
-	msg := map[string]interface{}{
-		"method": "ping",
-	}
-	return json.Marshal(msg)
-}
-
-// IsPong checks if a message is a pong response.
-// Since Arkham's pong format is unknown, this is a best-guess implementation.
-// May need to be adjusted after live testing.
-func (p *ArkhamPinger) IsPong(data []byte) bool {
-	var msg map[string]interface{}
-	if err := json.Unmarshal(data, &msg); err != nil {
-		return false
-	}
-
-	// Check for common pong patterns
-	if method, ok := msg["method"]; ok {
-		if methodStr, ok := method.(string); ok {
-			return methodStr == "pong"
-		}
-	}
-
-	// Alternative: check for a "type" field
-	if msgType, ok := msg["type"]; ok {
-		if typeStr, ok := msgType.(string); ok {
-			return typeStr == "pong"
-		}
-	}
-
-	return false
 }

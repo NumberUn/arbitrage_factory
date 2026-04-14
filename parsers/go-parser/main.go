@@ -507,7 +507,7 @@ func connectAndParse(
 					restURL = "https://fapi.binance.com"
 				}
 
-				selector := NewPairSelector(restURL, exchCfg.Parser, *marketCfg.PairSelection, log)
+				selector := NewPairSelector(restURL, exchCfg.Parser, marketType, *marketCfg.PairSelection, log)
 				selected, err := selector.SelectPairs()
 				if err != nil {
 					log.Warn("dynamic pair selection failed, using static fallback",
@@ -568,7 +568,9 @@ func connectAndParse(
 	return parseWebSocket(ctx, exchangeID, wsURL, exchCfg.Pairs, parser, config, writer, health, log)
 }
 
-// connectAndParseMarket handles a single market type for an exchange
+// connectAndParseMarket handles a single market type for an exchange.
+// It checks if the parser implements HTTPPoller (REST polling) first,
+// then falls back to WebSocket streaming.
 func connectAndParseMarket(
 	ctx context.Context,
 	exchangeID int,
@@ -588,8 +590,11 @@ func connectAndParseMarket(
 		return fmt.Errorf("no pairs configured for market type %s", marketType)
 	}
 
+	// Determine the appropriate poller/parser for this market type
+	var marketParser ExchangeParser
+	var httpPoller HTTPPoller
+
 	// Override parser for futures/perp market types
-	marketParser := parser
 	if marketType == "perp" || marketType == "futures" {
 		switch parserName {
 		case "binance":
@@ -598,26 +603,50 @@ func connectAndParseMarket(
 			marketParser = &MEXCFuturesParser{}
 		case "dydx":
 			// dYdX is perp-only, main parser is already correct
+			marketParser = parser
 		case "bitmex":
 			// BitMEX is perp-only, main parser is already correct
+			marketParser = parser
 		case "hyperliquid":
 			// Hyperliquid perp uses default parser, spot swapped below
+			marketParser = parser
 		case "coinex":
 			marketParser = &CoinExFuturesParser{}
 		case "bingx":
 			marketParser = &BingXPerpParser{}
 		case "deribit":
 			// Deribit default parser is already perp, no swap needed
+			marketParser = parser
 		case "arkham":
+			// Arkham uses HTTP polling for perps
+			httpPoller = NewArkhamPerpPoller(restURL)
 			marketParser = &ArkhamPerpParser{}
+		default:
+			marketParser = parser
 		}
+	} else if marketType == "spot" {
+		switch parserName {
+		case "arkham":
+			// Arkham uses HTTP polling for spot
+			httpPoller = NewArkhamSpotPoller(restURL)
+			marketParser = &ArkhamSpotParser{}
+		case "hyperliquid":
+			// Hyperliquid spot needs special REST fetch
+			marketParser = NewHyperliquidSpotParserWithFetch(restURL, log)
+		default:
+			marketParser = parser
+		}
+	} else {
+		marketParser = parser
 	}
 
-	// For Hyperliquid spot market, swap to spot-specific parser
-	if marketType == "spot" && parserName == "hyperliquid" {
-		marketParser = NewHyperliquidSpotParserWithFetch(restURL, log)
+	// If an HTTPPoller is available, use REST polling instead of WebSocket
+	if httpPoller != nil {
+		log.Info("using HTTP REST polling", zap.String("parser", parserName))
+		return parseHTTPPolling(ctx, exchangeID, marketCfg.Pairs, httpPoller, config, writer, health, log)
 	}
 
+	// Fall back to WebSocket streaming
 	wsURL := marketCfg.WSEndpoint
 	if wsURL == "" {
 		wsURL = marketParser.GetWSURL()
@@ -876,6 +905,184 @@ func parseWebSocket(
 	}
 }
 
+// parseHTTPPolling polls orderbooks from an HTTP REST API at regular intervals.
+// This is an alternative to WebSocket streaming for exchanges like Arkham.
+// Launches a goroutine per pair that polls independently.
+func parseHTTPPolling(
+	ctx context.Context,
+	exchangeID int,
+	pairs []string,
+	poller HTTPPoller,
+	config *Config,
+	writer WriterConn,
+	health *HealthMonitor,
+	log *zap.Logger,
+) error {
+	// Validate we have pairs
+	if len(pairs) == 0 {
+		return fmt.Errorf("no pairs configured for HTTP polling")
+	}
+
+	pollInterval := poller.GetPollInterval()
+	if pollInterval == 0 {
+		pollInterval = 1 * time.Second
+	}
+
+	// Debug instrumentation: track polling pipeline performance
+	var (
+		dbgMsgCount      int64
+		dbgTotalParseNs  int64
+		dbgTotalCalcNs   int64
+		dbgTotalWriteNs  int64
+		dbgMaxParseNs    int64
+		dbgMaxCalcNs     int64
+		dbgMaxWriteNs    int64
+		dbgLastReport    = time.Now()
+		dbgReportEvery   = 60 * time.Second
+		dbgMutex         sync.Mutex
+	)
+
+	// Launch per-pair polling goroutines
+	var wg sync.WaitGroup
+	errChan := make(chan error, len(pairs))
+
+	for _, pair := range pairs {
+		pair := pair // capture for goroutine
+		wg.Add(1)
+
+		go func() {
+			defer wg.Done()
+
+			ticker := time.NewTicker(pollInterval)
+			defer ticker.Stop()
+
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					// Fetch orderbook
+					parseStart := time.Now()
+					rawOB, err := poller.FetchOrderbook(ctx, pair)
+					parseDur := time.Since(parseStart).Nanoseconds()
+
+					if err != nil {
+						log.Warn("failed to fetch orderbook",
+							zap.String("pair", pair),
+							zap.Error(err),
+						)
+						continue
+					}
+
+					// Skip nil responses (non-fatal)
+					if rawOB == nil {
+						continue
+					}
+
+					// Ensure rawOB has required fields
+					if rawOB.QuoteAsset == "" {
+						rawOB.QuoteAsset = extractQuoteAsset(pair)
+					}
+					if rawOB.MarketType == "" {
+						rawOB.MarketType = poller.GetMarketType()
+					}
+
+					// Calculate effective top-of-book
+					calcStart := time.Now()
+					tob := CalcEffectiveTOB(rawOB, exchangeID, config.MinDepthUSD, config.MaxInternalLatencyUs)
+					calcDur := time.Since(calcStart).Nanoseconds()
+					tob.QuoteAsset = rawOB.QuoteAsset
+					tob.MarketType = rawOB.MarketType
+
+					// Handle empty orderbooks gracefully
+					if tob.BidPrice == 0 || tob.AskPrice == 0 {
+						log.Debug("empty orderbook, skipping",
+							zap.String("pair", pair),
+						)
+						continue
+					}
+
+					// Record in writer and health monitor
+					writeStart := time.Now()
+					writer.Add(tob)
+					writeDur := time.Since(writeStart).Nanoseconds()
+					health.RecordLatency(exchangeID, tob.MarketType, tob.LatencyUs)
+
+					// Debug: detect high latency
+					if tob.LatencyUs > 5_000_000 { // > 5 seconds
+						log.Warn("PERF_DEBUG: high latency detected",
+							zap.Int64("exchange_latency_ms", tob.LatencyUs/1000),
+							zap.String("pair", pair),
+						)
+					}
+
+					// Update stats (thread-safe)
+					dbgMutex.Lock()
+					dbgMsgCount++
+					dbgTotalParseNs += parseDur
+					dbgTotalCalcNs += calcDur
+					dbgTotalWriteNs += writeDur
+					if parseDur > dbgMaxParseNs {
+						dbgMaxParseNs = parseDur
+					}
+					if calcDur > dbgMaxCalcNs {
+						dbgMaxCalcNs = calcDur
+					}
+					if writeDur > dbgMaxWriteNs {
+						dbgMaxWriteNs = writeDur
+					}
+
+					// Periodic reporting
+					if time.Since(dbgLastReport) >= dbgReportEvery {
+						totalProcessNs := dbgTotalParseNs + dbgTotalCalcNs + dbgTotalWriteNs
+						log.Info("PERF_DEBUG: HTTP polling stats",
+							zap.Int64("msg_count", dbgMsgCount),
+							zap.Duration("period", time.Since(dbgLastReport)),
+							zap.Float64("msg_per_sec", float64(dbgMsgCount)/time.Since(dbgLastReport).Seconds()),
+							zap.Int64("avg_parse_us", dbgTotalParseNs/max(dbgMsgCount, 1)/1000),
+							zap.Int64("avg_calc_us", dbgTotalCalcNs/max(dbgMsgCount, 1)/1000),
+							zap.Int64("avg_write_us", dbgTotalWriteNs/max(dbgMsgCount, 1)/1000),
+							zap.Int64("max_parse_us", dbgMaxParseNs/1000),
+							zap.Int64("max_calc_us", dbgMaxCalcNs/1000),
+							zap.Int64("max_write_us", dbgMaxWriteNs/1000),
+							zap.Int64("total_process_us", totalProcessNs/max(dbgMsgCount, 1)/1000),
+							zap.Int64("exchange_latency_ms", tob.LatencyUs/1000),
+							zap.String("pair", pair),
+						)
+						// Reset counters
+						dbgMsgCount = 0
+						dbgTotalParseNs = 0
+						dbgTotalCalcNs = 0
+						dbgTotalWriteNs = 0
+						dbgMaxParseNs = 0
+						dbgMaxCalcNs = 0
+						dbgMaxWriteNs = 0
+						dbgLastReport = time.Now()
+					}
+					dbgMutex.Unlock()
+				}
+			}
+		}()
+	}
+
+	// Wait for all polling goroutines to finish
+	go func() {
+		wg.Wait()
+		close(errChan)
+	}()
+
+	// Collect errors (if any goroutine exits early)
+	var lastErr error
+	for err := range errChan {
+		if err != nil {
+			log.Warn("polling goroutine error", zap.Error(err))
+			lastErr = err
+		}
+	}
+
+	return lastErr
+}
+
 // parseDepthMessage extracts the pair and parses the depth data
 // Returns (pair, rawOrderbook, error)
 // If the message is not a depth message, rawOrderbook will be nil (not an error)
@@ -885,6 +1092,16 @@ func parseDepthMessage(
 	parser ExchangeParser,
 	log *zap.Logger,
 ) (string, *RawOrderbook, error) {
+	// Temporary debug: log raw WhiteBIT messages to see exactly what's arriving
+	if _, ok := parser.(*WhiteBITSpotParser); ok {
+		preview := string(data)
+		if len(preview) > 300 {
+			preview = preview[:300]
+		}
+		// Use fmt.Printf for guaranteed output (not logger which might filter)
+		fmt.Printf("WHITEBIT_RAW: %s\n", preview)
+	}
+
 	// Step 1: Try Binance combined stream format: {"stream":"btcusdt@depth20@100ms","data":{...}}
 	var combined struct {
 		Stream string          `json:"stream"`
@@ -959,23 +1176,33 @@ func parseDepthMessage(
 
 	// Step 3c: Deribit JSON-RPC subscription format: {"jsonrpc":"2.0","method":"subscription","params":{"channel":"book.BTC-PERPETUAL...","data":{...}}}
 	var deribitMsg struct {
-		Method string `json:"method"`
-		Params struct {
+		Jsonrpc string `json:"jsonrpc"`
+		Method  string `json:"method"`
+		Params  struct {
 			Channel string `json:"channel"`
 		} `json:"params"`
 	}
-	if err := json.Unmarshal(data, &deribitMsg); err == nil && deribitMsg.Method == "subscription" && strings.HasPrefix(deribitMsg.Params.Channel, "book.") {
-		// Extract instrument from channel: "book.BTC-PERPETUAL.none.20.100ms" → "BTC-PERPETUAL"
-		parts := strings.Split(deribitMsg.Params.Channel, ".")
-		if len(parts) >= 2 {
-			instrument := parts[1]
-			for _, p := range pairs {
-				if parser.GetPairSymbol(p) == instrument {
-					rawOB, err := parser.ParseMessage(data, p)
-					return p, rawOB, err
+	if err := json.Unmarshal(data, &deribitMsg); err == nil && deribitMsg.Jsonrpc == "2.0" {
+		if deribitMsg.Method == "subscription" && strings.HasPrefix(deribitMsg.Params.Channel, "book.") {
+			// Extract instrument from channel: "book.BTC-PERPETUAL.none.20.100ms" → "BTC-PERPETUAL"
+			parts := strings.Split(deribitMsg.Params.Channel, ".")
+			if len(parts) >= 2 {
+				instrument := parts[1]
+				for _, p := range pairs {
+					if parser.GetPairSymbol(p) == instrument {
+						rawOB, err := parser.ParseMessage(data, p)
+						return p, rawOB, err
+					}
 				}
 			}
+			return "", nil, nil
 		}
+		// Other Deribit JSON-RPC messages (subscription ack, heartbeat, ping response, etc.)
+		// Log at debug level for troubleshooting
+		log.Debug("deribit non-subscription message",
+			zap.String("method", deribitMsg.Method),
+			zap.String("jsonrpc", deribitMsg.Jsonrpc),
+		)
 		return "", nil, nil
 	}
 

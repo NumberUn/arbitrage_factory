@@ -29,6 +29,7 @@ import (
 type PairSelector struct {
 	restURL    string
 	parserSlug string // "binance" | "mexc" — determines REST endpoint format
+	marketType string // "spot" | "perp" | "futures" — for exchanges with multiple markets
 	config     PairSelectionConfig
 	logger     *zap.Logger
 }
@@ -40,10 +41,11 @@ type tickerInfo struct {
 }
 
 // NewPairSelector creates a new dynamic pair selector
-func NewPairSelector(restURL, parserSlug string, config PairSelectionConfig, logger *zap.Logger) *PairSelector {
+func NewPairSelector(restURL, parserSlug, marketType string, config PairSelectionConfig, logger *zap.Logger) *PairSelector {
 	return &PairSelector{
 		restURL:    restURL,
 		parserSlug: parserSlug,
+		marketType: marketType,
 		config:     config,
 		logger:     logger.With(zap.String("component", "pair_selector")),
 	}
@@ -145,6 +147,10 @@ func (ps *PairSelector) fetchTickers() ([]tickerInfo, error) {
 	case "whitebit":
 		return ps.fetchWhiteBITTickers()
 	case "bingx":
+		// BingX uses different endpoints for spot vs perp
+		if ps.marketType == "perp" || ps.marketType == "futures" {
+			return ps.fetchBingXPerpTickers()
+		}
 		return ps.fetchBingXTickers()
 	case "arkham":
 		return nil, fmt.Errorf("arkham does not support dynamic pair selection yet")
@@ -583,9 +589,8 @@ func (ps *PairSelector) fetchWhiteBITTickers() ([]tickerInfo, error) {
 	return tickers, nil
 }
 
-// fetchBingXTickers fetches from BingX spot or swap ticker endpoint
+// fetchBingXTickers fetches from BingX spot ticker endpoint
 func (ps *PairSelector) fetchBingXTickers() ([]tickerInfo, error) {
-	// Try spot first, then swap
 	endpoint := ps.restURL + "/openApi/spot/v1/ticker/24hr"
 	body, err := ps.httpGet(endpoint)
 	if err != nil {
@@ -600,6 +605,34 @@ func (ps *PairSelector) fetchBingXTickers() ([]tickerInfo, error) {
 	}
 	if err := json.Unmarshal(body, &resp); err != nil {
 		return nil, fmt.Errorf("bingx unmarshal: %w", err)
+	}
+
+	var tickers []tickerInfo
+	for _, item := range resp.Data {
+		vol, _ := strconv.ParseFloat(item.QuoteVolume, 64)
+		// BTC-USDT → BTC/USDT
+		pair := strings.Replace(item.Symbol, "-", "/", 1)
+		tickers = append(tickers, tickerInfo{pair: pair, quoteVolume: vol})
+	}
+	return tickers, nil
+}
+
+// fetchBingXPerpTickers fetches from BingX swap (perpetual) ticker endpoint
+func (ps *PairSelector) fetchBingXPerpTickers() ([]tickerInfo, error) {
+	endpoint := ps.restURL + "/openApi/swap/v2/quote/ticker"
+	body, err := ps.httpGet(endpoint)
+	if err != nil {
+		return nil, err
+	}
+
+	var resp struct {
+		Data []struct {
+			Symbol      string `json:"symbol"`      // "BTC-USDT"
+			QuoteVolume string `json:"quoteVolume"`  // 24h volume in quote
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return nil, fmt.Errorf("bingx perp unmarshal: %w", err)
 	}
 
 	var tickers []tickerInfo
