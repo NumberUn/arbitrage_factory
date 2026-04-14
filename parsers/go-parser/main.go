@@ -727,9 +727,15 @@ func parseWebSocket(
 		return nil
 	})
 
+	// Write-back channel: allows the read loop to request messages be sent
+	// back to the server (e.g., Deribit test_request heartbeat response).
+	// Buffered to avoid blocking the read loop.
+	writeBack := make(chan []byte, 10)
+
 	// Ping goroutine: send keepalive pings every 20 seconds.
 	// Some exchanges (MEXC) require application-level JSON pings like {"method":"PING"}
 	// in addition to / instead of WebSocket-level ping frames.
+	// Also handles write-back messages from the read loop.
 	type AppPinger interface {
 		BuildPingMsg() []byte
 	}
@@ -743,6 +749,12 @@ func parseWebSocket(
 				return
 			case <-ctx.Done():
 				return
+			case msg := <-writeBack:
+				// Send message requested by the read loop (e.g., heartbeat response)
+				if err := conn.WriteMessage(websocket.TextMessage, msg); err != nil {
+					log.Debug("write-back failed", zap.Error(err))
+					return
+				}
 			case <-ticker.C:
 				// Application-level ping (e.g. MEXC)
 				if pinger, ok := parser.(AppPinger); ok {
@@ -812,7 +824,7 @@ func parseWebSocket(
 
 		// Determine which pair this message is for (exchange-specific logic)
 		parseStart := time.Now()
-		pair, rawOB, err := parseDepthMessage(data, pairs, parser, log)
+		pair, rawOB, err := parseDepthMessage(data, pairs, parser, log, writeBack)
 		parseDur := time.Since(parseStart).Nanoseconds()
 		if err != nil {
 			log.Debug("parse error", zap.Error(err))
@@ -1091,15 +1103,22 @@ func parseDepthMessage(
 	pairs []string,
 	parser ExchangeParser,
 	log *zap.Logger,
+	writeBack chan<- []byte,
 ) (string, *RawOrderbook, error) {
-	// Temporary debug: log raw WhiteBIT messages to see exactly what's arriving
-	if _, ok := parser.(*WhiteBITSpotParser); ok {
+	// Temporary debug: log raw messages for exchanges under investigation
+	switch parser.(type) {
+	case *WhiteBITSpotParser:
 		preview := string(data)
-		if len(preview) > 300 {
-			preview = preview[:300]
+		if len(preview) > 500 {
+			preview = preview[:500]
 		}
-		// Use fmt.Printf for guaranteed output (not logger which might filter)
 		fmt.Printf("WHITEBIT_RAW: %s\n", preview)
+	case *CoinExSpotParser, *CoinExFuturesParser:
+		preview := string(data)
+		if len(preview) > 500 {
+			preview = preview[:500]
+		}
+		fmt.Printf("COINEX_RAW: %s\n", preview)
 	}
 
 	// Step 1: Try Binance combined stream format: {"stream":"btcusdt@depth20@100ms","data":{...}}
@@ -1197,20 +1216,42 @@ func parseDepthMessage(
 			}
 			return "", nil, nil
 		}
-		// Other Deribit JSON-RPC messages (subscription ack, heartbeat, ping response, etc.)
+		// Handle Deribit test_request heartbeat — MUST respond with public/test
+		// Without this response, Deribit silently stops sending subscription data.
+		if deribitMsg.Method == "heartbeat" {
+			// Check if it's a test_request (not just an informational heartbeat)
+			var fullMsg struct {
+				Params struct {
+					Type string `json:"type"`
+				} `json:"params"`
+			}
+			if json.Unmarshal(data, &fullMsg) == nil && fullMsg.Params.Type == "test_request" {
+				testResp, _ := json.Marshal(map[string]interface{}{
+					"jsonrpc": "2.0",
+					"id":      9998,
+					"method":  "public/test",
+					"params":  map[string]interface{}{},
+				})
+				// Send response via write-back channel (non-blocking)
+				select {
+				case writeBack <- testResp:
+					fmt.Printf("DERIBIT_RPC: responded to test_request with public/test\n")
+				default:
+					fmt.Printf("DERIBIT_RPC: WARNING write-back channel full, dropped test response\n")
+				}
+			} else {
+				fmt.Printf("DERIBIT_RPC: heartbeat (type=%s)\n", fullMsg.Params.Type)
+			}
+			return "", nil, nil
+		}
+
+		// Other Deribit JSON-RPC messages (subscription ack, ping response, etc.)
 		// Log with fmt.Printf for guaranteed output (not filtered by log level)
 		preview := string(data)
 		if len(preview) > 500 {
 			preview = preview[:500]
 		}
 		fmt.Printf("DERIBIT_RPC: method=%s data=%s\n", deribitMsg.Method, preview)
-
-		// Handle Deribit test_request heartbeat — must respond with public/test
-		if deribitMsg.Method == "heartbeat" {
-			// Deribit sends {"jsonrpc":"2.0","method":"heartbeat","params":{"type":"test_request"}}
-			// We must respond — handled by the ping goroutine's periodic public/ping
-			log.Debug("deribit heartbeat received")
-		}
 		return "", nil, nil
 	}
 
@@ -1251,10 +1292,15 @@ func parseDepthMessage(
 					}
 				}
 				if matchedPair == "" {
-					// Market name found but doesn't match any subscribed pair
-					log.Debug("whitebit market mismatch", zap.String("market", market))
+					// Market name found but doesn't match any subscribed pair — log first few
+					fmt.Printf("WHITEBIT_MATCH: market=%s not in pairs (first3=%v) nparams=%d\n",
+						market, firstN(pairs, 3), len(whitebitMsg.Params))
 				}
+			} else {
+				fmt.Printf("WHITEBIT_MATCH: failed to parse 3rd param, nparams=%d\n", len(whitebitMsg.Params))
 			}
+		} else {
+			fmt.Printf("WHITEBIT_MATCH: only %d params, no market name\n", len(whitebitMsg.Params))
 		}
 
 		// Fallback: if only 2 params or market didn't match, use single-pair routing
@@ -1264,6 +1310,9 @@ func parseDepthMessage(
 
 		if matchedPair != "" {
 			rawOB, err := parser.ParseMessage(data, matchedPair)
+			if err != nil {
+				fmt.Printf("WHITEBIT_PARSE: pair=%s err=%v\n", matchedPair, err)
+			}
 			return matchedPair, rawOB, err
 		}
 		return "", nil, nil
@@ -1350,6 +1399,14 @@ func extractPairFromStream(stream string, pairs []string, parser ExchangeParser)
 		}
 	}
 	return ""
+}
+
+// firstN returns the first n elements of a string slice (or all if shorter)
+func firstN(s []string, n int) []string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n]
 }
 
 // extractQuoteAsset extracts the quote asset from a trading pair
