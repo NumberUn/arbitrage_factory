@@ -94,6 +94,14 @@ async function init() {
   client = await CompositeClient.connect(Network.mainnet());
   subaccountClient = new SubaccountClient(wallet, 0);
   console.log('dYdX v4 CompositeClient connected to mainnet');
+
+  // Pre-fetch market info so SDK can convert sizes to quantums
+  try {
+    const markets = await client.indexerClient.markets.getPerpetualMarkets();
+    console.log(`Pre-fetched ${Object.keys(markets.markets || markets).length} perpetual markets`);
+  } catch (e) {
+    console.warn('Failed to pre-fetch markets (orders may fail):', e.message);
+  }
 }
 
 // Map side string to OrderSide enum
@@ -144,8 +152,8 @@ app.post('/order', async (req, res) => {
         sub,
         market,
         mapSide(side),
-        price || 0,
-        size,
+        Number(price || 0),
+        Number(size),
         clientId,
         goodTilBlock,
         mapTIF(time_in_force || 'ioc'),
@@ -160,8 +168,8 @@ app.post('/order', async (req, res) => {
         market,
         type === 'limit' ? OrderType.LIMIT : OrderType.MARKET,
         mapSide(side),
-        price || 0,
-        size,
+        Number(price || 0),
+        Number(size),
         clientId,
         mapTIF(time_in_force || 'gtc'),
         goodTilTimeInSeconds,
@@ -178,7 +186,7 @@ app.post('/order', async (req, res) => {
       client_id: client_id || '',
       status: 'submitted',
       tx_hash: tx?.hash || '',
-      raw: JSON.stringify(tx),
+      raw: JSON.stringify(tx, (k, v) => typeof v === 'bigint' ? v.toString() : v),
     });
   } catch (err) {
     console.error('PlaceOrder error:', err);

@@ -713,9 +713,50 @@ func (t *TestRunner) testToobit() {
 	}
 	t.log.Info("[TOOBIT] WS orderbook done", zap.Int("updates_received", updates))
 
-	// Skip order placement/cancel — deposit not yet confirmed
-	t.log.Info("[TOOBIT] Skipping order tests (deposit pending)")
-	t.log.Info("========== Toobit Tests Complete ==========")
+	// Test 4+5: Place limit order + cancel (only if we have balance)
+	if balance == nil || balance.Available <= 0 {
+		t.log.Info("[TOOBIT] Skipping order tests (no available balance)")
+		t.log.Info("========== Toobit Tests Complete ==========")
+		return
+	}
+
+	t.log.Info("[TOOBIT] Test 4: Place limit order (far from market)")
+	// Price far below BTC market — will never fill
+	limitPrice := 30000.0
+
+	orderReq := OrderRequest{
+		Symbol:      "BTCUSDT",
+		Side:        SideBuy,
+		Type:        OrderTypeLimit,
+		Size:        0.001,
+		Price:       limitPrice,
+		TimeInForce: TifGTC,
+		ClientID:    fmt.Sprintf("test_%d", time.Now().UnixMilli()),
+	}
+
+	result, err := client.PlaceOrder(ctx, orderReq)
+	if err != nil {
+		t.log.Error("[TOOBIT] PlaceOrder failed", zap.Error(err))
+		t.log.Info("========== Toobit Tests Complete (order failed) ==========")
+		return
+	}
+	t.log.Info("[TOOBIT] order placed",
+		zap.String("order_id", result.OrderID),
+		zap.String("status", result.Status),
+		zap.String("client_id", result.ClientID),
+	)
+
+	// Test 5: Cancel order
+	t.log.Info("[TOOBIT] Test 5: CancelOrder")
+	err = client.CancelOrder(ctx, result.OrderID)
+	if err != nil {
+		t.log.Error("[TOOBIT] CancelOrder failed", zap.Error(err))
+		t.log.Info("========== Toobit Tests Complete (cancel failed) ==========")
+		return
+	}
+	t.log.Info("[TOOBIT] order cancelled", zap.String("order_id", result.OrderID))
+
+	t.log.Info("========== Toobit Tests PASSED ==========")
 }
 
 func newHMACSHA256(secret string) hash.Hash {
