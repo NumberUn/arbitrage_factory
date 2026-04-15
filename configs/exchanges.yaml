@@ -191,10 +191,10 @@ exchanges:
       perp:
         pair_selection:
           mode: dynamic
-          max_pairs: 15
+          max_pairs: 30
           exclude_top_n: 0
           quote_filter: "USD"
-          min_volume_usd: 100000
+          min_volume_usd: 10000
         pairs:
           - BTC/USD
           - ETH/USD

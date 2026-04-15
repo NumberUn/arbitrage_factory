@@ -117,8 +117,8 @@ func (r *TelegramHealthReporter) buildMessage() string {
 	msg := fmt.Sprintf("%s %s\n", overallStatus, location)
 	msg += "Parser HealthCheck:\n"
 	msg += "<pre>\n"
-	msg += fmt.Sprintf("%-15s | %5s | %7s | %6s | %6s\n", "Exchange", "Pairs", "Upd/m", "Last5m", "Ping")
-	msg += "----------------+-------+-------+--------+-------\n"
+	msg += fmt.Sprintf("%-15s | %5s | %7s | %6s | %6s | %4s\n", "Exchange", "Pairs", "Upd/m", "Last5m", "Ping", "Rcon")
+	msg += "----------------+-------+-------+--------+--------+------\n"
 
 	// Collect rows for all market-type combinations
 	type Row struct {
@@ -127,6 +127,7 @@ func (r *TelegramHealthReporter) buildMessage() string {
 		updPerMin   int64
 		last5m      int64
 		pingMs      string
+		reconn      int32
 	}
 
 	var rows []Row
@@ -174,12 +175,19 @@ func (r *TelegramHealthReporter) buildMessage() string {
 			pingMs = fmt.Sprintf("%dms", avgLatency/1000) // convert us to ms
 		}
 
+		// V14: reconnect count from connection tracker
+		var reconn int32
+		if state, ok := GlobalConnTracker.GetState(exchCfg.Slug, strings.ToLower(marketType)); ok {
+			reconn = state.ReconnectCount
+		}
+
 		rows = append(rows, Row{
 			displayName: displayName,
 			pairs:       pairCount,
 			updPerMin:   updPerMin,
 			last5m:      metrics.Last5mMessages,
 			pingMs:      pingMs,
+			reconn:      reconn,
 		})
 	}
 
@@ -190,7 +198,7 @@ func (r *TelegramHealthReporter) buildMessage() string {
 
 	// Format rows
 	for _, row := range rows {
-		line := fmt.Sprintf("%-15s | %5d | %7d | %6d | %6s\n", row.displayName, row.pairs, row.updPerMin, row.last5m, row.pingMs)
+		line := fmt.Sprintf("%-15s | %5d | %7d | %6d | %6s | %4d\n", row.displayName, row.pairs, row.updPerMin, row.last5m, row.pingMs, row.reconn)
 		msg += line
 	}
 

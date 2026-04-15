@@ -475,9 +475,15 @@ func runExchangeParser(
 
 		log.Info("connecting to exchange WebSocket")
 
+		startedAt := time.Now()
 		err := connectAndParse(ctx, exchCfg, exchangeID, parser, config, writer, health, log)
 		if err != nil {
-			log.Error("parser disconnected", zap.Error(err))
+			log.Error("parser disconnected", zap.Error(err), zap.Duration("uptime", time.Since(startedAt)))
+		}
+
+		// V14: reset backoff if connection was healthy (lived > 60s)
+		if time.Since(startedAt) > 60*time.Second {
+			backoff = time.Second
 		}
 
 		// Exponential backoff on reconnect
@@ -573,7 +579,7 @@ func connectAndParse(
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				err := connectAndParseMarket(ctx, exchangeID, marketType, marketCfg, marketParser, exchCfg.Parser, exchCfg.RestURL, config, writer, health, log)
+				err := connectAndParseMarket(ctx, exchangeID, exchCfg.Slug, marketType, marketCfg, marketParser, exchCfg.Parser, exchCfg.RestURL, config, writer, health, log)
 				if err != nil {
 					errChan <- err
 				}
@@ -609,7 +615,7 @@ func connectAndParse(
 		wsURL = parser.GetWSURL()
 	}
 
-	return parseWebSocket(ctx, exchangeID, wsURL, exchCfg.Pairs, parser, config, writer, health, log)
+	return parseWebSocket(ctx, exchangeID, exchCfg.Slug, "default", wsURL, exchCfg.Pairs, parser, config, writer, health, log)
 }
 
 // connectAndParseMarket handles a single market type for an exchange.
@@ -618,6 +624,7 @@ func connectAndParse(
 func connectAndParseMarket(
 	ctx context.Context,
 	exchangeID int,
+	slug string,
 	marketType string,
 	marketCfg MarketConfig,
 	parser ExchangeParser,
@@ -707,13 +714,15 @@ func connectAndParseMarket(
 		wsURL = marketParser.GetWSURL()
 	}
 
-	return parseWebSocket(ctx, exchangeID, wsURL, marketCfg.Pairs, marketParser, config, writer, health, log)
+	return parseWebSocket(ctx, exchangeID, slug, marketType, wsURL, marketCfg.Pairs, marketParser, config, writer, health, log)
 }
 
 // parseWebSocket connects to a WebSocket URL and processes depth messages
 func parseWebSocket(
 	ctx context.Context,
 	exchangeID int,
+	slug string,
+	marketType string,
 	wsURL string,
 	pairs []string,
 	parser ExchangeParser,
@@ -881,6 +890,19 @@ func parseWebSocket(
 	}()
 	defer close(pingStop)
 
+	// Data watchdog (V14): if no depth messages for 60s despite pings/pongs
+	// keeping the connection alive, force-close to trigger reconnect.
+	// Catches "alive but silent" connections where the WS subscription
+	// silently dropped.
+	const dataTimeout = 60 * time.Second
+	watchdog := NewDataWatchdog(dataTimeout, conn, log)
+	watchdog.Start()
+	defer watchdog.Stop()
+
+	// Connection tracking for diagnostics + Telegram health Rcon column
+	GlobalConnTracker.OnConnect(slug, marketType)
+	defer GlobalConnTracker.OnDisconnect(slug, marketType)
+
 	// Debug instrumentation: track processing pipeline performance
 	var (
 		dbgMsgCount      int64
@@ -964,6 +986,8 @@ func parseWebSocket(
 		writer.Add(tob)
 		writeDur := time.Since(writeStart).Nanoseconds()
 		health.RecordLatency(exchangeID, tob.MarketType, tob.LatencyUs)
+		watchdog.Kick()
+		GlobalConnTracker.OnData(slug, marketType)
 
 		// Debug: detect message queue backlog
 		if tob.LatencyUs > 5_000_000 { // > 5 seconds
