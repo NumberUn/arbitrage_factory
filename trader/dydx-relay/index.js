@@ -209,18 +209,16 @@ app.post('/deposit', async (req, res) => {
     const { amount, subaccount: subIdx } = req.body; // amount in USDC (float)
     const sub = new SubaccountClient(wallet, subIdx || 0);
 
-    // amount is in human USDC (e.g. 48.0); quantums = amount * 1e6
-    const quantums = Math.floor((amount || 0) * 1e6);
-    if (quantums <= 0) {
+    // amount is in human USDC (e.g. 48.0); SDK handles conversion to quantums internally
+    if (!amount || amount <= 0) {
       return res.status(400).json({ error: 'amount must be positive USDC value' });
     }
 
-    const tx = await client.depositToSubaccount(sub, quantums.toString());
+    const tx = await client.depositToSubaccount(sub, amount.toString());
 
     res.json({
       status: 'deposited',
       amount_usdc: amount,
-      quantums: quantums,
       tx_hash: tx?.hash || '',
     });
   } catch (err) {
