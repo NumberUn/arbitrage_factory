@@ -463,39 +463,10 @@ func runExchangeParser(
 		return
 	}
 
-	backoff := time.Second
-	maxBackoff := 30 * time.Second
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		default:
-		}
-
-		log.Info("connecting to exchange WebSocket")
-
-		startedAt := time.Now()
-		err := connectAndParse(ctx, exchCfg, exchangeID, parser, config, writer, health, log)
-		if err != nil {
-			log.Error("parser disconnected", zap.Error(err), zap.Duration("uptime", time.Since(startedAt)))
-		}
-
-		// V14: reset backoff if connection was healthy (lived > 60s)
-		if time.Since(startedAt) > 60*time.Second {
-			backoff = time.Second
-		}
-
-		// Exponential backoff on reconnect
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(backoff):
-			backoff = backoff * 2
-			if backoff > maxBackoff {
-				backoff = maxBackoff
-			}
-		}
+	log.Info("starting exchange parser with per-market reconnect loops")
+	err := connectAndParse(ctx, exchCfg, exchangeID, parser, config, writer, health, log)
+	if err != nil {
+		log.Error("exchange parser stopped", zap.Error(err))
 	}
 }
 
@@ -579,9 +550,43 @@ func connectAndParse(
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				err := connectAndParseMarket(ctx, exchangeID, exchCfg.Slug, marketType, marketCfg, marketParser, exchCfg.Parser, exchCfg.RestURL, config, writer, health, log)
-				if err != nil {
-					errChan <- err
+
+				backoff := time.Second
+				maxBackoff := 30 * time.Second
+
+				for {
+					select {
+					case <-ctx.Done():
+						return
+					default:
+					}
+
+					log.Info("connecting market type", zap.String("market", marketType))
+
+					startedAt := time.Now()
+					err := connectAndParseMarket(ctx, exchangeID, exchCfg.Slug, marketType, marketCfg, marketParser, exchCfg.Parser, exchCfg.RestURL, config, writer, health, log)
+					if err != nil {
+						log.Error("market parser disconnected",
+							zap.String("market", marketType),
+							zap.Error(err),
+							zap.Duration("uptime", time.Since(startedAt)),
+						)
+					}
+
+					// Reset backoff if connection was healthy (lived > 60s)
+					if time.Since(startedAt) > 60*time.Second {
+						backoff = time.Second
+					}
+
+					select {
+					case <-ctx.Done():
+						return
+					case <-time.After(backoff):
+						backoff = backoff * 2
+						if backoff > maxBackoff {
+							backoff = maxBackoff
+						}
+					}
 				}
 			}()
 		}
@@ -615,7 +620,36 @@ func connectAndParse(
 		wsURL = parser.GetWSURL()
 	}
 
-	return parseWebSocket(ctx, exchangeID, exchCfg.Slug, "default", wsURL, exchCfg.Pairs, parser, config, writer, health, log)
+	// Legacy reconnect loop
+	backoff := time.Second
+	maxBackoff := 30 * time.Second
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+		}
+
+		startedAt := time.Now()
+		err := parseWebSocket(ctx, exchangeID, exchCfg.Slug, "default", wsURL, exchCfg.Pairs, parser, config, writer, health, log)
+		if err != nil {
+			log.Error("parser disconnected", zap.Error(err), zap.Duration("uptime", time.Since(startedAt)))
+		}
+
+		if time.Since(startedAt) > 60*time.Second {
+			backoff = time.Second
+		}
+
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(backoff):
+			backoff = backoff * 2
+			if backoff > maxBackoff {
+				backoff = maxBackoff
+			}
+		}
+	}
 }
 
 // connectAndParseMarket handles a single market type for an exchange.

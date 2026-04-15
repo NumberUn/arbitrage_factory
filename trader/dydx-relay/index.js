@@ -1,0 +1,249 @@
+// =============================================================================
+// dYdX v4 Order Relay — thin HTTP server wrapping Cosmos SDK signing
+//
+// The Go trader sends plain JSON order requests to this relay.
+// The relay converts them to Cosmos transactions using @dydxprotocol/v4-client-js
+// and broadcasts them to the dYdX chain.
+//
+// ENV (one of these two must be set):
+//   DYDX_MNEMONIC     — BIP39 mnemonic (24 words)
+//   DYDX_PRIVATE_KEY  — raw hex private key (64 chars, optional 0x prefix)
+// Other:
+//   DYDX_ADDRESS   — dydx1... address (for validation)
+//   PORT           — HTTP port (default 3100)
+//
+// Endpoints:
+//   POST /order    — place an order
+//   DELETE /order  — cancel an order
+//   POST /deposit  — deposit USDC from bank balance into subaccount
+//   GET /health    — health check
+// =============================================================================
+
+const express = require('express');
+const {
+  CompositeClient,
+  Network,
+  SubaccountClient,
+  LocalWallet,
+  OrderFlags,
+  OrderSide,
+  OrderTimeInForce,
+  OrderType,
+  BECH32_PREFIX,
+} = require('@dydxprotocol/v4-client-js');
+const { DirectSecp256k1Wallet } = require('@cosmjs/proto-signing');
+const { fromHex } = require('@cosmjs/encoding');
+
+const app = express();
+app.use(express.json());
+
+const PORT = process.env.PORT || 3100;
+const MNEMONIC = process.env.DYDX_MNEMONIC;
+const PRIVATE_KEY = process.env.DYDX_PRIVATE_KEY;
+
+if (!MNEMONIC && !PRIVATE_KEY) {
+  console.error('FATAL: DYDX_MNEMONIC or DYDX_PRIVATE_KEY environment variable required');
+  process.exit(1);
+}
+
+// Build a LocalWallet from a raw hex private key using @cosmjs primitives.
+// Works across v4-client-js versions: tries fromOfflineSigner if available,
+// otherwise constructs LocalWallet fields directly.
+async function walletFromHex(hexKey) {
+  const clean = hexKey.startsWith('0x') ? hexKey.slice(2) : hexKey;
+  if (clean.length !== 64) {
+    throw new Error(`DYDX_PRIVATE_KEY must be 64 hex chars (32 bytes); got ${clean.length}`);
+  }
+  const keyBytes = fromHex(clean);
+  const signer = await DirectSecp256k1Wallet.fromKey(keyBytes, BECH32_PREFIX);
+
+  if (typeof LocalWallet.fromOfflineSigner === 'function') {
+    return await LocalWallet.fromOfflineSigner(signer, BECH32_PREFIX);
+  }
+  // Fallback: construct by mutating a fresh LocalWallet
+  const [account] = await signer.getAccounts();
+  const wallet = new LocalWallet();
+  wallet.offlineSigner = signer;
+  wallet.address = account.address;
+  wallet.pubKey = account.pubkey;
+  return wallet;
+}
+
+let client = null;
+let wallet = null;
+let subaccountClient = null;
+
+// Initialize dYdX client
+async function init() {
+  if (MNEMONIC) {
+    wallet = await LocalWallet.fromMnemonic(MNEMONIC, BECH32_PREFIX);
+    console.log(`Wallet loaded from mnemonic. Address: ${wallet.address}`);
+  } else {
+    wallet = await walletFromHex(PRIVATE_KEY);
+    console.log(`Wallet loaded from hex key. Address: ${wallet.address}`);
+  }
+  if (process.env.DYDX_ADDRESS && wallet.address !== process.env.DYDX_ADDRESS) {
+    throw new Error(`Derived address ${wallet.address} does not match DYDX_ADDRESS env ${process.env.DYDX_ADDRESS}`);
+  }
+
+  client = await CompositeClient.connect(Network.mainnet());
+  subaccountClient = new SubaccountClient(wallet, 0);
+  console.log('dYdX v4 CompositeClient connected to mainnet');
+}
+
+// Map side string to OrderSide enum
+function mapSide(side) {
+  return side === 'buy' ? OrderSide.BUY : OrderSide.SELL;
+}
+
+// Map time_in_force string to OrderTimeInForce
+function mapTIF(tif) {
+  switch (tif) {
+    case 'ioc': return OrderTimeInForce.IOC;
+    case 'fok': return OrderTimeInForce.FOK;
+    case 'gtc': return OrderTimeInForce.GTT;
+    default: return OrderTimeInForce.IOC;
+  }
+}
+
+// POST /order — place a new order
+app.post('/order', async (req, res) => {
+  try {
+    const {
+      market,      // "SOL-USD", "ETH-USD", "BTC-USD"
+      side,        // "buy" or "sell"
+      type,        // "market" or "limit"
+      size,        // float, base units
+      price,       // float, limit price
+      time_in_force, // "ioc", "fok", "gtc"
+      reduce_only, // bool
+      client_id,   // string
+      subaccount,  // int (default 0)
+    } = req.body;
+
+    const subIdx = subaccount || 0;
+    const sub = new SubaccountClient(wallet, subIdx);
+    const clientId = Math.floor(Math.random() * 2147483647); // Random uint32
+
+    // For short-term orders (IOC/FOK), use short-term placement
+    // which avoids on-chain gas fees and is faster
+    const isShortTerm = (time_in_force === 'ioc' || time_in_force === 'fok' || type === 'market');
+
+    let tx;
+    if (isShortTerm) {
+      // Short-term order: placed via MsgPlaceOrder with SHORT_TERM flag
+      // These are matched in-memory by validators, no gas required
+      const goodTilBlock = await client.validatorClient.get.latestBlockHeight() + 10;
+
+      tx = await client.placeShortTermOrder(
+        sub,
+        market,
+        mapSide(side),
+        price || 0,
+        size,
+        clientId,
+        goodTilBlock,
+        mapTIF(time_in_force || 'ioc'),
+        reduce_only || false,
+      );
+    } else {
+      // Long-term/stateful order: placed as a Cosmos transaction
+      const goodTilTimeInSeconds = Math.floor(Date.now() / 1000) + 3600; // 1 hour
+
+      tx = await client.placeOrder(
+        sub,
+        market,
+        type === 'limit' ? OrderType.LIMIT : OrderType.MARKET,
+        mapSide(side),
+        price || 0,
+        size,
+        clientId,
+        mapTIF(time_in_force || 'gtc'),
+        goodTilTimeInSeconds,
+        reduce_only || false,
+      );
+    }
+
+    res.json({
+      order_id: clientId.toString(),
+      client_id: client_id || '',
+      status: 'submitted',
+      tx_hash: tx?.hash || '',
+      raw: JSON.stringify(tx),
+    });
+  } catch (err) {
+    console.error('PlaceOrder error:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// DELETE /order — cancel an order
+app.delete('/order', async (req, res) => {
+  try {
+    const { order_id, subaccount } = req.body;
+    const subIdx = subaccount || 0;
+    const sub = new SubaccountClient(wallet, subIdx);
+
+    // Cancel requires the original clientId and clobPairId
+    // For now, use the order_id as clientId
+    const goodTilBlock = await client.validatorClient.get.latestBlockHeight() + 10;
+
+    const tx = await client.cancelOrder(
+      sub,
+      parseInt(order_id),
+      0, // orderFlags = SHORT_TERM
+      null, // clobPairId will be inferred
+      goodTilBlock,
+    );
+
+    res.json({ status: 'cancelled', tx_hash: tx?.hash || '' });
+  } catch (err) {
+    console.error('CancelOrder error:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// POST /deposit — deposit from bank balance into subaccount for trading
+app.post('/deposit', async (req, res) => {
+  try {
+    const { amount, subaccount: subIdx } = req.body; // amount in USDC (float)
+    const sub = new SubaccountClient(wallet, subIdx || 0);
+
+    // amount is in human USDC (e.g. 48.0); quantums = amount * 1e6
+    const quantums = Math.floor((amount || 0) * 1e6);
+    if (quantums <= 0) {
+      return res.status(400).json({ error: 'amount must be positive USDC value' });
+    }
+
+    const tx = await client.depositToSubaccount(sub, quantums.toString());
+
+    res.json({
+      status: 'deposited',
+      amount_usdc: amount,
+      quantums: quantums,
+      tx_hash: tx?.hash || '',
+    });
+  } catch (err) {
+    console.error('Deposit error:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// GET /health
+app.get('/health', (req, res) => {
+  res.json({
+    status: 'ok',
+    address: wallet?.address || 'not initialized',
+    connected: !!client,
+  });
+});
+
+// Start server
+init().then(() => {
+  app.listen(PORT, () => {
+    console.log(`dYdX relay listening on port ${PORT}`);
+  });
+}).catch(err => {
+  console.error('Init failed:', err);
+  process.exit(1);
+});
