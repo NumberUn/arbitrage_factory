@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -45,10 +46,11 @@ type DYDXClient struct {
 	// Cosmos transactions. If empty, PlaceOrder returns an error.
 	orderRelayURL string
 
-	httpClient *http.Client
-	feeBps     float64
-	symbols    map[string]string // normalized pair → dYdX market ticker
-	log        *zap.Logger
+	httpClient  *http.Client
+	feeBps      float64
+	symbols     map[string]string // normalized pair → dYdX market ticker
+	log         *zap.Logger
+	orderMarkets sync.Map          // orderID (string) → market ticker (string)
 }
 
 // NewDYDXClient creates a dYdX v4 trading client
@@ -165,6 +167,9 @@ func (d *DYDXClient) PlaceOrder(ctx context.Context, req OrderRequest) (*OrderRe
 	result.Timestamp = time.Now()
 	result.RawJSON = string(respBody)
 
+	// Store market for later cancellation
+	d.orderMarkets.Store(result.OrderID, req.Symbol)
+
 	return &result, nil
 }
 
@@ -173,7 +178,14 @@ func (d *DYDXClient) CancelOrder(ctx context.Context, orderID string) error {
 		return fmt.Errorf("dydx: order relay URL not configured")
 	}
 
-	body := fmt.Sprintf(`{"order_id":"%s","address":"%s","subaccount":%d}`, orderID, d.address, d.subaccount)
+	// Look up the market from the stored mapping
+	market := ""
+	if m, ok := d.orderMarkets.Load(orderID); ok {
+		market = m.(string)
+		d.orderMarkets.Delete(orderID)
+	}
+
+	body := fmt.Sprintf(`{"order_id":"%s","address":"%s","subaccount":%d,"market":"%s"}`, orderID, d.address, d.subaccount, market)
 	httpReq, err := http.NewRequestWithContext(ctx, "DELETE", d.orderRelayURL+"/order", strings.NewReader(body))
 	if err != nil {
 		return fmt.Errorf("dydx relay cancel: %w", err)

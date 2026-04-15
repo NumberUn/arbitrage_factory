@@ -77,6 +77,8 @@ async function walletFromHex(hexKey) {
 let client = null;
 let wallet = null;
 let subaccountClient = null;
+let marketsData = {};  // market ticker → clobPairId
+const orderMarkets = new Map();  // clientId → market ticker
 
 // Initialize dYdX client
 async function init() {
@@ -98,7 +100,12 @@ async function init() {
   // Pre-fetch market info so SDK can convert sizes to quantums
   try {
     const markets = await client.indexerClient.markets.getPerpetualMarkets();
-    console.log(`Pre-fetched ${Object.keys(markets.markets || markets).length} perpetual markets`);
+    const mkt = markets.markets || markets;
+    console.log(`Pre-fetched ${Object.keys(mkt).length} perpetual markets`);
+    // Store clobPairId mapping for order cancellations
+    for (const [ticker, info] of Object.entries(mkt)) {
+      marketsData[ticker] = info.clobPairId;
+    }
   } catch (e) {
     console.warn('Failed to pre-fetch markets (orders may fail):', e.message);
   }
@@ -181,6 +188,9 @@ app.post('/order', async (req, res) => {
       );
     }
 
+    // Store market for later cancellation
+    orderMarkets.set(clientId.toString(), market);
+
     res.json({
       order_id: clientId.toString(),
       client_id: client_id || '',
@@ -197,21 +207,34 @@ app.post('/order', async (req, res) => {
 // DELETE /order — cancel an order
 app.delete('/order', async (req, res) => {
   try {
-    const { order_id, subaccount } = req.body;
+    const { order_id, subaccount, market } = req.body;
     const subIdx = subaccount || 0;
     const sub = new SubaccountClient(wallet, subIdx);
 
-    // Cancel requires the original clientId and clobPairId
-    // For now, use the order_id as clientId
+    // Look up market from stored mapping or request body
+    const ticker = orderMarkets.get(order_id) || market;
+    if (!ticker) {
+      return res.status(400).json({ error: 'market/ticker required for cancel (not found in order history)' });
+    }
+
+    // Look up clobPairId from markets data
+    const clobPairId = marketsData[ticker];
+    if (clobPairId === undefined) {
+      return res.status(400).json({ error: `unknown market: ${ticker}` });
+    }
+
     const goodTilBlock = await client.validatorClient.get.latestBlockHeight() + 10;
 
     const tx = await client.cancelOrder(
       sub,
       parseInt(order_id),
       0, // orderFlags = SHORT_TERM
-      null, // clobPairId will be inferred
+      clobPairId,
       goodTilBlock,
     );
+
+    // Clean up
+    orderMarkets.delete(order_id);
 
     res.json({ status: 'cancelled', tx_hash: tx?.hash || '' });
   } catch (err) {

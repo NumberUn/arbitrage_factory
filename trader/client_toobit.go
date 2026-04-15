@@ -177,6 +177,10 @@ func (c *ToobitClient) PlaceOrder(ctx context.Context, req OrderRequest) (*Order
 	}
 	params.Set("timeInForce", tif)
 
+	if req.ClientID != "" {
+		params.Set("newClientOrderId", req.ClientID)
+	}
+
 	respBody, err := c.doRequest(ctx, "POST", "/api/v1/futures/order", params.Encode(), "")
 	if err != nil {
 		return nil, err

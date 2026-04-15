@@ -1,0 +1,163 @@
+package main
+
+import (
+	"context"
+	"flag"
+	"os"
+	"os/signal"
+	"sync"
+	"syscall"
+
+	"go.uber.org/zap"
+)
+
+// =============================================================================
+// Trader entry point
+//
+// Loads config, creates exchange clients, starts price feeds,
+// routes TOB updates to the strategy engine.
+// =============================================================================
+
+func main() {
+	configPath := flag.String("config", "config.yaml", "Path to config file")
+	mode := flag.String("mode", "trade", "Run mode: trade or test")
+	flag.Parse()
+
+	// Logger
+	log, _ := zap.NewProduction()
+	defer log.Sync()
+
+	// Integration test mode
+	if *mode == "test" {
+		runner := NewTestRunner(log)
+		runner.Run()
+		return
+	}
+
+	// Load config
+	cfg, err := LoadConfig(*configPath)
+	if err != nil {
+		log.Fatal("load config", zap.Error(err))
+	}
+
+	// Build exchange clients
+	exchanges := make(map[string]Exchange)
+	feeds := make(map[string]PriceFeed)
+
+	for name, exchCfg := range cfg.Exchanges {
+		if !exchCfg.Enabled {
+			continue
+		}
+		key, secret := GetAPIKey(name)
+
+		switch name {
+		case "DERIBIT":
+			client := NewDeribitClient(key, secret, exchCfg.TakerFee, exchCfg.Symbols, log)
+			exchanges["deribit"] = client
+			feeds["deribit"] = client
+			log.Info("exchange enabled", zap.String("name", "deribit"))
+
+		case "BITMEX":
+			client := NewBitMEXClient(key, secret, exchCfg.TakerFee, exchCfg.Symbols, log)
+			exchanges["bitmex"] = client
+			feeds["bitmex"] = client
+			log.Info("exchange enabled", zap.String("name", "bitmex"))
+
+		case "DYDX":
+			// dYdX uses address from env, not API key/secret
+			address := os.Getenv("DYDX_ADDRESS")
+			relayURL := os.Getenv("DYDX_RELAY_URL")
+			client := NewDYDXClient(address, 0, relayURL, exchCfg.TakerFee, exchCfg.Symbols, log)
+			exchanges["dydx"] = client
+			feeds["dydx"] = client
+			log.Info("exchange enabled", zap.String("name", "dydx"))
+
+		case "TOOBIT":
+			client := NewToobitClient(key, secret, log)
+			if exchCfg.TakerFee > 0 {
+				client.feeBps = exchCfg.TakerFee
+			}
+			exchanges["toobit"] = client
+			feeds["toobit"] = client
+			log.Info("exchange enabled", zap.String("name", "toobit"))
+
+		default:
+			log.Warn("unknown exchange in config", zap.String("name", name))
+		}
+	}
+
+	if len(exchanges) < 2 {
+		log.Fatal("need at least 2 enabled exchanges for arbitrage")
+	}
+
+	// Initialize trade store (SQLite)
+	store, err := NewTradeStore("trades.db", log)
+	if err != nil {
+		log.Fatal("init trade store", zap.Error(err))
+	}
+	defer store.Close()
+
+	// Initialize Telegram reporter
+	botToken := cfg.Telegram.BotToken
+	if botToken == "" {
+		botToken = os.Getenv("TELEGRAM_BOT_TOKEN")
+	}
+	chatID := cfg.Telegram.ChatID
+	if chatID == "" {
+		chatID = os.Getenv("TELEGRAM_CHAT_ID")
+	}
+	telegram := NewTelegramReporter(botToken, chatID, log)
+
+	// Create strategy
+	strategy := NewStrategy(cfg.Strategy, exchanges, store, telegram, log)
+
+	// Context with cancellation
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Start price feeds and route to strategy
+	var wg sync.WaitGroup
+	for exchName, feed := range feeds {
+		// Build symbol list for this exchange
+		symbols := make([]string, 0, len(cfg.Pairs))
+		exch := exchanges[exchName]
+		for _, pair := range cfg.Pairs {
+			symbols = append(symbols, exch.SymbolFor(pair))
+		}
+
+		tobCh, err := feed.Subscribe(ctx, symbols)
+		if err != nil {
+			log.Fatal("subscribe failed", zap.String("exchange", exchName), zap.Error(err))
+		}
+
+		// Build reverse symbol map: exchange symbol → normalized pair
+		revMap := make(map[string]string, len(cfg.Pairs))
+		for _, pair := range cfg.Pairs {
+			revMap[exch.SymbolFor(pair)] = pair
+		}
+
+		wg.Add(1)
+		go func(name string, ch <-chan TopOfBook, rmap map[string]string) {
+			defer wg.Done()
+			for tob := range ch {
+				pair, ok := rmap[tob.Symbol]
+				if !ok {
+					continue
+				}
+				strategy.OnTOBUpdate(ctx, pair, tob)
+			}
+		}(exchName, tobCh, revMap)
+
+		log.Info("price feed started", zap.String("exchange", exchName), zap.Int("symbols", len(symbols)))
+	}
+
+	// Wait for shutdown signal
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	<-sigCh
+
+	log.Info("shutting down...")
+	cancel()
+	wg.Wait()
+	log.Info("shutdown complete")
+}

@@ -1,0 +1,64 @@
+# Trader configuration example
+# API keys come from environment variables:
+#   DERIBIT_API_KEY, DERIBIT_API_SECRET
+#   BITMEX_API_KEY, BITMEX_API_SECRET
+#   DYDX_ADDRESS, DYDX_RELAY_URL
+#   TOOBIT_API_KEY, TOOBIT_API_SECRET
+
+pairs:
+  - "SOL/$"
+  - "ETH/$"
+  - "BTC/$"
+
+exchanges:
+  DERIBIT:
+    enabled: false
+    taker_fee_bps: 5.0
+    maker_fee_bps: 2.0
+    max_position_usd: 5000
+    symbols:
+      "SOL/$": "SOL_USDC-PERPETUAL"
+      "ETH/$": "ETH-PERPETUAL"
+      "BTC/$": "BTC-PERPETUAL"
+
+  DYDX:
+    enabled: true
+    taker_fee_bps: 5.0
+    maker_fee_bps: 2.0
+    max_position_usd: 5000
+    symbols:
+      "SOL/$": "SOL-USD"
+      "ETH/$": "ETH-USD"
+      "BTC/$": "BTC-USD"
+
+  BITMEX:
+    enabled: true
+    taker_fee_bps: 7.5
+    maker_fee_bps: -2.5
+    max_position_usd: 5000
+    symbols:
+      "SOL/$": "SOLUSD"
+      "ETH/$": "ETHUSD"
+      "BTC/$": "XBTUSD"
+
+  TOOBIT:
+    enabled: true
+    taker_fee_bps: 10.0
+    maker_fee_bps: 5.0
+    max_position_usd: 5000
+    symbols:
+      "SOL/$": "SOLUSDT"
+      "ETH/$": "ETHUSDT"
+      "BTC/$": "BTCUSDT"
+
+strategy:
+  min_net_bps: 30.0
+  min_depth_usd: 100
+  order_size_usd: 10
+  max_open_trades: 3
+  cooldown_ms: 2000
+  rebalance_after_n: 10
+
+telegram:
+  bot_token: ""  # Or set TELEGRAM_BOT_TOKEN env
+  chat_id: ""    # Or set TELEGRAM_CHAT_ID env
