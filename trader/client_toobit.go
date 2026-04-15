@@ -326,7 +326,13 @@ func (c *ToobitClient) GetBalance(ctx context.Context, currency string) (*Balanc
 		}
 	}
 
-	return nil, fmt.Errorf("toobit balance: USDT asset not found")
+	// USDT not in response — return zero balance (deposit may be pending)
+	return &Balance{
+		Currency:  "USDT",
+		Total:     0,
+		Available: 0,
+		Timestamp: time.Now(),
+	}, nil
 }
 
 // --- PriceFeed interface (WS orderbook) ---

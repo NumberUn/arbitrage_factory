@@ -37,6 +37,11 @@ const { fromHex } = require('@cosmjs/encoding');
 const app = express();
 app.use(express.json());
 
+// Prevent Node from crashing on unhandled rejections (SDK can throw synchronously inside async)
+process.on('unhandledRejection', (err) => {
+  console.error('Unhandled rejection (process kept alive):', err.message || err);
+});
+
 const PORT = process.env.PORT || 3100;
 const MNEMONIC = process.env.DYDX_MNEMONIC;
 const PRIVATE_KEY = process.env.DYDX_PRIVATE_KEY;
@@ -161,6 +166,10 @@ app.post('/order', async (req, res) => {
         mapTIF(time_in_force || 'gtc'),
         goodTilTimeInSeconds,
         reduce_only || false,
+        false, // triggerPrice
+        false, // marketInfo
+        null,  // currentHeight
+        true,  // postOnly — required for LIMIT+GTT by SDK
       );
     }
 
