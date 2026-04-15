@@ -1,0 +1,369 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/gorilla/websocket"
+	"go.uber.org/zap"
+)
+
+// =============================================================================
+// dYdX v4 client — implements Exchange + PriceFeed interfaces
+//
+// dYdX v4 is a Cosmos-based L1. Order placement requires signing Cosmos
+// transactions (MsgPlaceOrder). For this initial version, we use:
+//   - Indexer REST for positions/balances/fills
+//   - Indexer WS for orderbook streaming
+//   - Order placement via the v4-client library (to be integrated)
+//
+// The order placement is stubbed as an HTTP call to a local order-relay
+// service that wraps the Cosmos SDK signing. This keeps the trader module
+// dependency-light while we build out the full integration.
+//
+// Indexer REST: https://indexer.dydx.trade/v4
+// Indexer WS: wss://indexer.dydx.trade/v4/ws
+// =============================================================================
+
+const (
+	dydxIndexerREST = "https://indexer.dydx.trade/v4"
+	dydxIndexerWS   = "wss://indexer.dydx.trade/v4/ws"
+)
+
+// DYDXClient implements Exchange and PriceFeed for dYdX v4
+type DYDXClient struct {
+	// For order placement — address + mnemonic used by local signer
+	address    string // dydx1... bech32 address
+	subaccount int    // subaccount number (usually 0)
+
+	// Optional: URL of a local order-relay service that signs & broadcasts
+	// Cosmos transactions. If empty, PlaceOrder returns an error.
+	orderRelayURL string
+
+	httpClient *http.Client
+	feeBps     float64
+	symbols    map[string]string // normalized pair → dYdX market ticker
+	log        *zap.Logger
+}
+
+// NewDYDXClient creates a dYdX v4 trading client
+func NewDYDXClient(address string, subaccount int, orderRelayURL string, feeBps float64, symbols map[string]string, log *zap.Logger) *DYDXClient {
+	if symbols == nil {
+		symbols = map[string]string{
+			"BTC/$": "BTC-USD",
+			"ETH/$": "ETH-USD",
+			"SOL/$": "SOL-USD",
+		}
+	}
+	return &DYDXClient{
+		address:       address,
+		subaccount:    subaccount,
+		orderRelayURL: orderRelayURL,
+		httpClient:    &http.Client{Timeout: 10 * time.Second},
+		feeBps:        feeBps,
+		symbols:       symbols,
+		log:           log,
+	}
+}
+
+func (d *DYDXClient) Name() string    { return "dydx" }
+func (d *DYDXClient) FeesBps() float64 { return d.feeBps }
+
+func (d *DYDXClient) SymbolFor(normPair string) string {
+	if s, ok := d.symbols[normPair]; ok {
+		return s
+	}
+	// Fallback: "SOL/$" → "SOL-USD"
+	base := strings.TrimSuffix(normPair, "/$")
+	return base + "-USD"
+}
+
+// --- Indexer REST helpers ---
+
+func (d *DYDXClient) indexerGet(ctx context.Context, path string) (json.RawMessage, error) {
+	url := dydxIndexerREST + path
+
+	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
+	if err != nil {
+		return nil, fmt.Errorf("dydx request: %w", err)
+	}
+
+	resp, err := d.httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("dydx http: %w", err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("dydx read body: %w", err)
+	}
+
+	if resp.StatusCode >= 400 {
+		return nil, fmt.Errorf("dydx GET %s: status %d: %s", path, resp.StatusCode, string(body))
+	}
+
+	return json.RawMessage(body), nil
+}
+
+// --- Exchange interface ---
+
+// PlaceOrder sends an order via the local order-relay service.
+// The relay handles Cosmos transaction signing and broadcasting.
+// Request format: POST {orderRelayURL}/order with JSON body.
+func (d *DYDXClient) PlaceOrder(ctx context.Context, req OrderRequest) (*OrderResult, error) {
+	if d.orderRelayURL == "" {
+		return nil, fmt.Errorf("dydx: order relay URL not configured — cannot place orders without Cosmos signer")
+	}
+
+	relayReq := map[string]interface{}{
+		"market":       req.Symbol,
+		"side":         string(req.Side),
+		"type":         string(req.Type),
+		"size":         req.Size,
+		"price":        req.Price,
+		"time_in_force": string(req.TimeInForce),
+		"reduce_only":  req.ReduceOnly,
+		"client_id":    req.ClientID,
+		"address":      d.address,
+		"subaccount":   d.subaccount,
+	}
+
+	bodyBytes, _ := json.Marshal(relayReq)
+	httpReq, err := http.NewRequestWithContext(ctx, "POST", d.orderRelayURL+"/order", strings.NewReader(string(bodyBytes)))
+	if err != nil {
+		return nil, fmt.Errorf("dydx relay request: %w", err)
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+
+	resp, err := d.httpClient.Do(httpReq)
+	if err != nil {
+		return nil, fmt.Errorf("dydx relay http: %w", err)
+	}
+	defer resp.Body.Close()
+
+	respBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("dydx relay read: %w", err)
+	}
+
+	if resp.StatusCode >= 400 {
+		return nil, fmt.Errorf("dydx relay: status %d: %s", resp.StatusCode, string(respBody))
+	}
+
+	var result OrderResult
+	if err := json.Unmarshal(respBody, &result); err != nil {
+		return nil, fmt.Errorf("dydx relay parse: %w", err)
+	}
+	result.Symbol = req.Symbol
+	result.Side = req.Side
+	result.Timestamp = time.Now()
+	result.RawJSON = string(respBody)
+
+	return &result, nil
+}
+
+func (d *DYDXClient) CancelOrder(ctx context.Context, orderID string) error {
+	if d.orderRelayURL == "" {
+		return fmt.Errorf("dydx: order relay URL not configured")
+	}
+
+	body := fmt.Sprintf(`{"order_id":"%s","address":"%s","subaccount":%d}`, orderID, d.address, d.subaccount)
+	httpReq, err := http.NewRequestWithContext(ctx, "DELETE", d.orderRelayURL+"/order", strings.NewReader(body))
+	if err != nil {
+		return fmt.Errorf("dydx relay cancel: %w", err)
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+
+	resp, err := d.httpClient.Do(httpReq)
+	if err != nil {
+		return fmt.Errorf("dydx relay http: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode >= 400 {
+		respBody, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("dydx relay cancel: status %d: %s", resp.StatusCode, string(respBody))
+	}
+	return nil
+}
+
+func (d *DYDXClient) GetPositions(ctx context.Context) ([]Position, error) {
+	path := fmt.Sprintf("/perpetualPositions?address=%s&subaccountNumber=%d", d.address, d.subaccount)
+	raw, err := d.indexerGet(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+
+	var resp struct {
+		Positions []struct {
+			Market      string `json:"market"`
+			Side        string `json:"side"` // "LONG" or "SHORT"
+			Size        string `json:"size"`
+			EntryPrice  string `json:"entryPrice"`
+			UnrealPnL   string `json:"unrealizedPnl"`
+		} `json:"positions"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return nil, fmt.Errorf("dydx parse positions: %w", err)
+	}
+
+	positions := make([]Position, 0, len(resp.Positions))
+	for _, p := range resp.Positions {
+		side := SideBuy
+		if p.Side == "SHORT" {
+			side = SideSell
+		}
+		size := parseFloat(p.Size)
+		if size == 0 {
+			continue
+		}
+		if size < 0 {
+			size = -size
+		}
+		positions = append(positions, Position{
+			Symbol:        p.Market,
+			Side:          side,
+			Size:          size,
+			EntryPrice:    parseFloat(p.EntryPrice),
+			UnrealizedPnL: parseFloat(p.UnrealPnL),
+			Timestamp:     time.Now(),
+		})
+	}
+	return positions, nil
+}
+
+func (d *DYDXClient) GetBalance(ctx context.Context, currency string) (*Balance, error) {
+	path := fmt.Sprintf("/addresses/%s/subaccountNumber/%d", d.address, d.subaccount)
+	raw, err := d.indexerGet(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+
+	var resp struct {
+		Subaccount struct {
+			Equity     string `json:"equity"`
+			FreeCollat string `json:"freeCollateral"`
+		} `json:"subaccount"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return nil, fmt.Errorf("dydx parse balance: %w", err)
+	}
+
+	return &Balance{
+		Currency:  "USDC",
+		Total:     parseFloat(resp.Subaccount.Equity),
+		Available: parseFloat(resp.Subaccount.FreeCollat),
+		Timestamp: time.Now(),
+	}, nil
+}
+
+// --- PriceFeed interface (Indexer WS) ---
+
+func (d *DYDXClient) Subscribe(ctx context.Context, symbols []string) (<-chan TopOfBook, error) {
+	conn, _, err := websocket.DefaultDialer.DialContext(ctx, dydxIndexerWS, nil)
+	if err != nil {
+		return nil, fmt.Errorf("dydx ws dial: %w", err)
+	}
+
+	ch := make(chan TopOfBook, 256)
+
+	// Subscribe to orderbook for each market
+	for _, sym := range symbols {
+		subMsg := map[string]interface{}{
+			"type":    "subscribe",
+			"channel": "v4_orderbook",
+			"id":      sym,
+		}
+		if err := conn.WriteJSON(subMsg); err != nil {
+			conn.Close()
+			return nil, fmt.Errorf("dydx ws subscribe %s: %w", sym, err)
+		}
+	}
+
+	go func() {
+		defer conn.Close()
+		defer close(ch)
+
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			default:
+			}
+
+			_, msg, err := conn.ReadMessage()
+			if err != nil {
+				if ctx.Err() == nil {
+					d.log.Error("dydx ws read", zap.Error(err))
+				}
+				return
+			}
+
+			var frame struct {
+				Type    string          `json:"type"`
+				Channel string          `json:"channel"`
+				ID      string          `json:"id"` // market ticker
+				Contents json.RawMessage `json:"contents"`
+			}
+			if err := json.Unmarshal(msg, &frame); err != nil {
+				continue
+			}
+			if frame.Channel != "v4_orderbook" {
+				continue
+			}
+
+			// Parse orderbook snapshot or update — extract best bid/ask
+			var book struct {
+				Bids []struct {
+					Price string `json:"price"`
+					Size  string `json:"size"`
+				} `json:"bids"`
+				Asks []struct {
+					Price string `json:"price"`
+					Size  string `json:"size"`
+				} `json:"asks"`
+			}
+			if err := json.Unmarshal(frame.Contents, &book); err != nil {
+				continue
+			}
+
+			tob := TopOfBook{
+				Exchange:  "dydx",
+				Symbol:    frame.ID,
+				Timestamp: time.Now(),
+			}
+			if len(book.Bids) > 0 {
+				tob.BidPrice = parseFloat(book.Bids[0].Price)
+				tob.BidSize = parseFloat(book.Bids[0].Size)
+			}
+			if len(book.Asks) > 0 {
+				tob.AskPrice = parseFloat(book.Asks[0].Price)
+				tob.AskSize = parseFloat(book.Asks[0].Size)
+			}
+
+			// Only emit if we have both sides
+			if tob.BidPrice > 0 && tob.AskPrice > 0 {
+				select {
+				case ch <- tob:
+				default:
+				}
+			}
+		}
+	}()
+
+	return ch, nil
+}
+
+// --- Helpers ---
+
+func parseFloat(s string) float64 {
+	var f float64
+	fmt.Sscanf(s, "%f", &f)
+	return f
+}
