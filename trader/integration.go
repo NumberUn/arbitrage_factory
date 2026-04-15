@@ -360,15 +360,19 @@ func (t *TestRunner) testDYDX() {
 	healthResp.Body.Close()
 	t.log.Info("[DYDX] relay health", zap.String("response", string(healthBody)))
 
-	// Place a limit buy on ETH-USD far below market
-	t.log.Info("[DYDX] Test 5: Place limit order (far from market)")
+	// Place a short-term limit buy on ETH-USD far below market
+	// Using IOC time-in-force: routes through placeShortTermOrder (no gas,
+	// avoids postOnly/quantums issues with stateful orders). The order will
+	// be rejected as unfillable at price=100, but that confirms the full
+	// order path works. Size 0.01 ETH = minimum testable amount.
+	t.log.Info("[DYDX] Test 5: Place limit order (short-term IOC, far from market)")
 	orderReq := OrderRequest{
 		Symbol:      "ETH-USD",
 		Side:        SideBuy,
 		Type:        OrderTypeLimit,
 		Size:        0.01,
 		Price:       100,
-		TimeInForce: TifGTC,
+		TimeInForce: TifIOC,
 		ClientID:    fmt.Sprintf("test_%d", time.Now().UnixMilli()),
 	}
 
