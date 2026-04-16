@@ -73,6 +73,16 @@ func (c *ToobitClient) SymbolFor(normPair string) string {
 	return symbol
 }
 
+// restFuturesSymbol converts WS symbol format to REST futures format
+// "BTCUSDT" → "BTC-SWAP-USDT", "ETHUSDT" → "ETH-SWAP-USDT", "SOLUSDT" → "SOL-SWAP-USDT"
+func restFuturesSymbol(wsSymbol string) string {
+	if strings.HasSuffix(wsSymbol, "USDT") {
+		base := strings.TrimSuffix(wsSymbol, "USDT")
+		return base + "-SWAP-USDT"
+	}
+	return wsSymbol
+}
+
 // --- Auth helpers ---
 
 // sign computes HMAC-SHA256 signature and returns (signature, timestamp)
@@ -160,7 +170,7 @@ func (c *ToobitClient) PlaceOrder(ctx context.Context, req OrderRequest) (*Order
 
 	// Build query params
 	params := url.Values{}
-	params.Set("symbol", req.Symbol)
+	params.Set("symbol", restFuturesSymbol(req.Symbol))
 	params.Set("side", toobitSide)
 	params.Set("type", toobitType)
 	params.Set("quantity", strconv.FormatFloat(req.Size, 'f', 8, 64))

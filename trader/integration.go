@@ -386,14 +386,18 @@ func (t *TestRunner) testDYDX() {
 		zap.String("status", result.Status),
 	)
 
-	// Cancel
-	t.log.Info("[DYDX] Test 6: CancelOrder")
-	err = client.CancelOrder(ctx, result.OrderID)
-	if err != nil {
-		t.log.Error("[DYDX] CancelOrder failed", zap.Error(err))
-		return
+	// Cancel — skip for IOC orders (they auto-expire on chain if unfilled)
+	if orderReq.TimeInForce == TifIOC {
+		t.log.Info("[DYDX] Test 6: CancelOrder — SKIPPED (IOC orders auto-expire)")
+	} else {
+		t.log.Info("[DYDX] Test 6: CancelOrder")
+		err = client.CancelOrder(ctx, result.OrderID)
+		if err != nil {
+			t.log.Error("[DYDX] CancelOrder failed", zap.Error(err))
+			return
+		}
+		t.log.Info("[DYDX] order cancelled", zap.String("order_id", result.OrderID))
 	}
-	t.log.Info("[DYDX] order cancelled", zap.String("order_id", result.OrderID))
 
 	t.log.Info("========== dYdX Tests PASSED ==========")
 }
