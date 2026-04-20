@@ -173,9 +173,6 @@ func TestHyperliquidPerpParser_BuildSubscribeMsg(t *testing.T) {
 	messages := string(result)
 
 	// Verify it's newline-delimited JSON
-	var msgs []map[string]interface{}
-	lines := json.Decoder{}.Decode // Can't easily split and parse, so validate manually
-
 	// Parse first message
 	var msg1 map[string]interface{}
 	msgBytes := []byte(`{"method":"subscribe","subscription":{"coin":"BTC","type":"l2Book"}}`)
@@ -202,7 +199,6 @@ func TestHyperliquidPerpParser_BuildSubscribeMsg(t *testing.T) {
 		t.Errorf("Output missing newline delimiter between messages")
 	}
 
-	_ = msgs // silence unused
 }
 
 // TestHyperliquidPerpParser_BuildSymbolMap tests BuildSymbolMap.

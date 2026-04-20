@@ -245,6 +245,14 @@ func (c *BingXClient) doRequest(ctx context.Context, method, path, queryParams, 
 // --- Exchange interface ---
 
 func (c *BingXClient) PlaceOrder(ctx context.Context, req OrderRequest) (*OrderResult, error) {
+	// Enforce minimum order quantity from contract metadata
+	if info, ok := c.instruments[req.Symbol]; ok && info.TradeMinQuantity > 0 {
+		if req.Size < info.TradeMinQuantity {
+			return nil, fmt.Errorf("bingx place order: qty %.8f is below minimum %.8f for %s",
+				req.Size, info.TradeMinQuantity, req.Symbol)
+		}
+	}
+
 	// Map our side enum to BingX side: buy → "BUY", sell → "SELL"
 	bingxSide := "BUY"
 	if req.Side == SideSell {
