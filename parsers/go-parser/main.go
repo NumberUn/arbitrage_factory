@@ -33,8 +33,17 @@ import (
 //     │     └── per-message: CalcEffectiveTOB → BatchWriter.Add
 //     ├── BatchWriter flush goroutine (periodic DB writes)
 //     ├── Health monitor goroutine (latency tracking, alerts)
+//     ├── SelfCheck goroutine (orderbook quality verification)
 //     └── Signal handler (graceful shutdown)
 // =============================================================================
+
+// globalSelfCheck monitors orderbook quality across all exchanges.
+// Initialized in main(), used in parseWebSocket() to observe every emitted orderbook.
+var globalSelfCheck *SelfCheck
+
+// globalCrossCheck performs periodic HTTP↔WS orderbook comparison across all exchanges.
+// Initialized in main(), parsers register themselves via globalCrossCheck.Register().
+var globalCrossCheck *CrossCheck
 
 func main() {
 	// --- Logger ---
@@ -216,11 +225,21 @@ func main() {
 		}
 	}
 
+	// --- Start SelfCheck monitor (orderbook quality verification) ---
+	globalSelfCheck = NewSelfCheck(logger)
+	go globalSelfCheck.Start(ctx)
+
+	// --- Start CrossCheck monitor (HTTP↔WS orderbook verification) ---
+	globalCrossCheck = NewCrossCheck(logger)
+	go globalCrossCheck.Start(ctx)
+
 	// --- Build exchange map and start Telegram reporter ---
 	exchangeMap := make(map[int]ExchangeConfig)
 
 	// --- Launch per-exchange parsers ---
 	var wg sync.WaitGroup
+
+	skipStatusCheck := os.Getenv("SKIP_STATUS_CHECK") == "1"
 
 	for _, exchCfg := range config.Exchanges {
 		exchCfg := exchCfg // capture for goroutine
@@ -233,6 +252,23 @@ func main() {
 				zap.Error(err),
 			)
 			continue
+		}
+
+		// Check exchange status in DB (carousel rotation sets 'resting' for disabled)
+		if !skipStatusCheck {
+			if realPG, ok := pgConn.(*PGConn); ok {
+				var status string
+				err = realPG.Pool().QueryRow(ctx,
+					"SELECT COALESCE(status, 'active') FROM exchanges WHERE id = $1", exchangeID,
+				).Scan(&status)
+				if err == nil && status != "active" && status != "approved" {
+					logger.Info("exchange not active, skipping (carousel rotation)",
+						zap.String("slug", exchCfg.Slug),
+						zap.String("status", status),
+					)
+					continue
+				}
+			}
 		}
 
 		// Add to exchange map for telegram reporter
@@ -461,6 +497,20 @@ func runExchangeParser(
 	default:
 		log.Error("unknown parser type", zap.String("parser", exchCfg.Parser))
 		return
+	}
+
+	// Register parser with cross-check system
+	if globalCrossCheck != nil {
+		// Collect all pairs from all market types
+		var allPairs []string
+		for _, mktCfg := range exchCfg.Markets {
+			allPairs = append(allPairs, mktCfg.Pairs...)
+		}
+		globalCrossCheck.Register(exchCfg.Slug, parserEntry{
+			parser:  parser,
+			restURL: exchCfg.RestURL,
+			pairs:   allPairs,
+		})
 	}
 
 	log.Info("starting exchange parser with per-market reconnect loops")
@@ -1002,6 +1052,11 @@ func parseWebSocket(
 			rawOB.MarketType = parser.GetMarketType()
 		}
 
+		// Self-check: observe orderbook quality
+		if globalSelfCheck != nil {
+			globalSelfCheck.Observe(rawOB)
+		}
+
 		// Calculate effective top-of-book
 		calcStart := time.Now()
 		tob := CalcEffectiveTOB(rawOB, exchangeID, config.MinDepthUSD, config.MaxInternalLatencyUs)
@@ -1157,6 +1212,11 @@ func parseHTTPPolling(
 					}
 					if rawOB.MarketType == "" {
 						rawOB.MarketType = poller.GetMarketType()
+					}
+
+					// Self-check: observe orderbook quality (HTTP polling path)
+					if globalSelfCheck != nil {
+						globalSelfCheck.Observe(rawOB)
 					}
 
 					// Calculate effective top-of-book
