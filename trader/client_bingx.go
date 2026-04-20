@@ -84,6 +84,13 @@ func NewBingXClient(apiKey, apiSecret string, log *zap.Logger) *BingXClient {
 func (c *BingXClient) Name() string    { return "bingx" }
 func (c *BingXClient) FeesBps() float64 { return c.feeBps }
 
+func (c *BingXClient) MinBaseQty(symbol string) float64 {
+	if info, ok := c.instruments[symbol]; ok {
+		return info.TradeMinQuantity
+	}
+	return 0
+}
+
 func (c *BingXClient) SymbolFor(normPair string) string {
 	// Check predefined mappings first
 	if symbol, ok := c.symbols[normPair]; ok {

@@ -77,6 +77,14 @@ func NewToobitClient(apiKey, apiSecret string, log *zap.Logger) *ToobitClient {
 func (c *ToobitClient) Name() string    { return "toobit" }
 func (c *ToobitClient) FeesBps() float64 { return c.feeBps }
 
+func (c *ToobitClient) MinBaseQty(symbol string) float64 {
+	restSym := restFuturesSymbol(symbol)
+	if info, ok := c.instruments[restSym]; ok && info.ContractSize > 0 && info.MinQty > 0 {
+		return info.MinQty * info.ContractSize
+	}
+	return 0
+}
+
 func (c *ToobitClient) SymbolFor(normPair string) string {
 	// Remove slash: "BTC/USDT" → "BTCUSDT"
 	// Replace "$" with "USDT": "SOL/$" → "SOLUSDT"

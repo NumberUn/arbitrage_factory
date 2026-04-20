@@ -81,8 +81,9 @@ func NewMEXCClient(apiKey, apiSecret string, log *zap.Logger) *MEXCClient {
 	}
 }
 
-func (c *MEXCClient) Name() string    { return "mexc" }
-func (c *MEXCClient) FeesBps() float64 { return c.feeBps }
+func (c *MEXCClient) Name() string         { return "mexc" }
+func (c *MEXCClient) FeesBps() float64     { return c.feeBps }
+func (c *MEXCClient) MinBaseQty(_ string) float64 { return 0 }
 
 // SymbolFor converts normalized pair to MEXC symbol format
 // "BTC/USDT" → "BTC_USDT"

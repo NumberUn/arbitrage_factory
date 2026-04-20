@@ -61,8 +61,9 @@ func NewDeribitClient(apiKey, apiSecret string, feeBps float64, symbols map[stri
 	}
 }
 
-func (d *DeribitClient) Name() string      { return "deribit" }
-func (d *DeribitClient) FeesBps() float64   { return d.feeBps }
+func (d *DeribitClient) Name() string             { return "deribit" }
+func (d *DeribitClient) FeesBps() float64          { return d.feeBps }
+func (d *DeribitClient) MinBaseQty(_ string) float64 { return 0 }
 
 func (d *DeribitClient) SymbolFor(normPair string) string {
 	if s, ok := d.symbols[normPair]; ok {

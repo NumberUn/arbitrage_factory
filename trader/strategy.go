@@ -189,6 +189,13 @@ func (s *Strategy) evaluateDirection(ctx context.Context, pair, sellExch, buyExc
 	proposedBuyUSD := size * buyAsk
 	proposedSellUSD := size * sellBid
 
+	// Reject if size is below either exchange's minimum order quantity
+	buyMinQty := s.exchanges[buyExch].MinBaseQty(s.exchanges[buyExch].SymbolFor(pair))
+	sellMinQty := s.exchanges[sellExch].MinBaseQty(s.exchanges[sellExch].SymbolFor(pair))
+	if (buyMinQty > 0 && size < buyMinQty) || (sellMinQty > 0 && size < sellMinQty) {
+		return // size too small for one or both exchanges
+	}
+
 	if s.cfg.MaxPositionUSD > 0 {
 		s.mu.RLock()
 		buyPos := s.positions[pair][buyExch]

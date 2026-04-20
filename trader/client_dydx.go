@@ -73,8 +73,9 @@ func NewDYDXClient(address string, subaccount int, orderRelayURL string, feeBps 
 	}
 }
 
-func (d *DYDXClient) Name() string    { return "dydx" }
-func (d *DYDXClient) FeesBps() float64 { return d.feeBps }
+func (d *DYDXClient) Name() string         { return "dydx" }
+func (d *DYDXClient) FeesBps() float64     { return d.feeBps }
+func (d *DYDXClient) MinBaseQty(_ string) float64 { return 0 }
 
 func (d *DYDXClient) SymbolFor(normPair string) string {
 	if s, ok := d.symbols[normPair]; ok {

@@ -64,8 +64,9 @@ func NewBitMEXClient(apiKey, apiSecret string, feeBps float64, symbols map[strin
 	}
 }
 
-func (b *BitMEXClient) Name() string    { return "bitmex" }
-func (b *BitMEXClient) FeesBps() float64 { return b.feeBps }
+func (b *BitMEXClient) Name() string         { return "bitmex" }
+func (b *BitMEXClient) FeesBps() float64     { return b.feeBps }
+func (b *BitMEXClient) MinBaseQty(_ string) float64 { return 0 }
 
 func (b *BitMEXClient) SymbolFor(normPair string) string {
 	if s, ok := b.symbols[normPair]; ok {

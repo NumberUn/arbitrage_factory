@@ -33,6 +33,10 @@ type Exchange interface {
 
 	// FeesBps returns taker fee in basis points
 	FeesBps() float64
+
+	// MinBaseQty returns the minimum base quantity for the given symbol.
+	// Returns 0 if no minimum is known (treated as "no constraint").
+	MinBaseQty(symbol string) float64
 }
 
 // PriceFeed delivers real-time top-of-book updates from an exchange.
