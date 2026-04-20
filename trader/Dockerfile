@@ -3,7 +3,7 @@ RUN apk add --no-cache git ca-certificates
 WORKDIR /build
 COPY go.mod ./
 COPY go.sum* ./
-RUN go mod tidy && go mod download
+RUN go mod download
 COPY *.go ./
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
     go build -ldflags="-s -w" -o /trader .
