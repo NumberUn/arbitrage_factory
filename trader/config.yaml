@@ -1,0 +1,36 @@
+# Arbitrage trader configuration — Toobit ↔ BingX
+# API keys loaded from environment variables (TOOBIT_API_KEY, BINGX_API_KEY, etc.)
+
+pairs:
+  - "ETH/$"
+  - "BTC/$"
+  - "SOL/$"
+
+exchanges:
+  TOOBIT:
+    enabled: true
+    taker_fee_bps: 5.0
+    maker_fee_bps: 2.0
+    max_position_usd: 100
+    symbols: {}  # uses client defaults: ETH/$ → ETHUSDT, BTC/$ → BTCUSDT
+
+  BINGX:
+    enabled: true
+    taker_fee_bps: 5.0
+    maker_fee_bps: 2.0
+    max_position_usd: 100
+    symbols: {}  # uses client defaults: ETH/$ → ETH-USDT, BTC/$ → BTC-USDT
+
+strategy:
+  min_net_bps: 3.0          # trigger when net spread > 3 bps (after fees)
+  min_depth_usd: 50         # need at least $50 executable depth
+  order_size_usd: 10        # $10 per leg for initial testing
+  max_open_trades: 5        # max concurrent positions
+  cooldown_ms: 5000         # 5s between trades on same pair
+  rebalance_after_n: 10     # rebalance after 10 one-sided trades
+  max_staleness_ms: 2000    # reject TOB older than 2s (Toobit latency guard)
+  max_position_usd: 50      # max net position per exchange per pair
+
+telegram:
+  bot_token: ""   # from TELEGRAM_BOT_TOKEN env
+  chat_id: ""     # from TELEGRAM_CHAT_ID env

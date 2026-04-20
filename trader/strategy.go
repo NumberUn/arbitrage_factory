@@ -36,6 +36,14 @@ type Strategy struct {
 
 	// Trade counter for rebalance tracking
 	tradeCounts map[string]map[string]int // pair → exchange → one-sided trade count
+
+	// Net position tracking: positive = long, negative = short
+	// Updated after each trade execution
+	positions map[string]map[string]float64 // pair → exchange → net_position_usd
+
+	// Inverted TOB anomaly tracking (bid >= ask)
+	invertedCount map[string]int64     // exchange → total inverted count
+	invertedLast  map[string]time.Time // exchange → last log time (rate limit)
 }
 
 // NewStrategy creates a new forward-only taker strategy
@@ -46,14 +54,40 @@ func NewStrategy(cfg StrategyConfig, exchanges map[string]Exchange, store *Trade
 		log:         log,
 		store:       store,
 		telegram:    telegram,
-		books:       make(map[string]map[string]TopOfBook),
-		cooldown:    make(map[string]time.Time),
-		tradeCounts: make(map[string]map[string]int),
+		books:         make(map[string]map[string]TopOfBook),
+		cooldown:      make(map[string]time.Time),
+		tradeCounts:   make(map[string]map[string]int),
+		positions:     make(map[string]map[string]float64),
+		invertedCount: make(map[string]int64),
+		invertedLast:  make(map[string]time.Time),
 	}
 }
 
 // OnTOBUpdate processes a new top-of-book update and checks for opportunities
 func (s *Strategy) OnTOBUpdate(ctx context.Context, pair string, tob TopOfBook) {
+	// Reject inverted TOB (bid >= ask) — data quality guard
+	if tob.BidPrice > 0 && tob.AskPrice > 0 && tob.BidPrice >= tob.AskPrice {
+		s.mu.Lock()
+		s.invertedCount[tob.Exchange]++
+		count := s.invertedCount[tob.Exchange]
+		lastLog := s.invertedLast[tob.Exchange]
+		// Log at most once per 60 seconds per exchange
+		if time.Since(lastLog) > 60*time.Second {
+			s.invertedLast[tob.Exchange] = time.Now()
+			s.mu.Unlock()
+			s.log.Warn("inverted TOB rejected (bid >= ask)",
+				zap.String("exchange", tob.Exchange),
+				zap.String("symbol", tob.Symbol),
+				zap.Float64("bid", tob.BidPrice),
+				zap.Float64("ask", tob.AskPrice),
+				zap.Int64("total_inverted", count),
+			)
+		} else {
+			s.mu.Unlock()
+		}
+		return
+	}
+
 	s.mu.Lock()
 	if s.books[pair] == nil {
 		s.books[pair] = make(map[string]TopOfBook)
@@ -96,15 +130,24 @@ func (s *Strategy) checkSpread(ctx context.Context, pair, exchA, exchB string) {
 
 	// Check both directions: A.bid vs B.ask and B.bid vs A.ask
 	// Direction 1: buy on B (ask), sell on A (bid)
-	s.evaluateDirection(ctx, pair, exchA, exchB, tobA.BidPrice, tobA.BidSize, tobB.AskPrice, tobB.AskSize)
+	s.evaluateDirection(ctx, pair, exchA, exchB, tobA.BidPrice, tobA.BidSize, tobB.AskPrice, tobB.AskSize, tobA.Timestamp, tobB.Timestamp)
 	// Direction 2: buy on A (ask), sell on B (bid)
-	s.evaluateDirection(ctx, pair, exchB, exchA, tobB.BidPrice, tobB.BidSize, tobA.AskPrice, tobA.AskSize)
+	s.evaluateDirection(ctx, pair, exchB, exchA, tobB.BidPrice, tobB.BidSize, tobA.AskPrice, tobA.AskSize, tobB.Timestamp, tobA.Timestamp)
 }
 
 // evaluateDirection checks one direction of the spread
 // sellExch has the higher bid, buyExch has the lower ask
 func (s *Strategy) evaluateDirection(ctx context.Context, pair, sellExch, buyExch string,
-	sellBid, sellBidSize, buyAsk, buyAskSize float64) {
+	sellBid, sellBidSize, buyAsk, buyAskSize float64, tobSellTime, tobBuyTime time.Time) {
+
+	// Check TOB staleness before proceeding
+	if s.cfg.MaxStalenessMs > 0 {
+		sellStalenessMs := time.Since(tobSellTime).Milliseconds()
+		buyStalenessMs := time.Since(tobBuyTime).Milliseconds()
+		if sellStalenessMs > int64(s.cfg.MaxStalenessMs) || buyStalenessMs > int64(s.cfg.MaxStalenessMs) {
+			return // TOB too stale
+		}
+	}
 
 	if sellBid <= buyAsk {
 		return // No positive spread
@@ -137,6 +180,29 @@ func (s *Strategy) evaluateDirection(ctx context.Context, pair, sellExch, buyExc
 	s.mu.RUnlock()
 	if hasCooldown && time.Since(lastTrade).Milliseconds() < int64(s.cfg.CooldownMs) {
 		return // In cooldown
+	}
+
+	// Check position limits
+	buySize := math.Min(s.cfg.OrderSizeUSD/buyAsk, depthUSD/buyAsk)
+	sellSize := math.Min(s.cfg.OrderSizeUSD/sellBid, depthUSD/sellBid)
+	size := math.Min(buySize, sellSize)
+	proposedBuyUSD := size * buyAsk
+	proposedSellUSD := size * sellBid
+
+	if s.cfg.MaxPositionUSD > 0 {
+		s.mu.RLock()
+		buyPos := s.positions[pair][buyExch]
+		sellPos := s.positions[pair][sellExch]
+		s.mu.RUnlock()
+
+		// Buy exchange: net position + proposed order size must not exceed limit
+		if buyPos+proposedBuyUSD > s.cfg.MaxPositionUSD {
+			return // Would exceed buy position limit
+		}
+		// Sell exchange: net position - proposed order size must not go below -limit
+		if sellPos-proposedSellUSD < -s.cfg.MaxPositionUSD {
+			return // Would exceed sell position limit
+		}
 	}
 
 	signal := SpreadSignal{
@@ -232,12 +298,18 @@ func (s *Strategy) executeTrade(ctx context.Context, sig SpreadSignal) {
 		}
 	}
 
-	// Log results
+	// Log results and check for failure cases
 	if buyErr != nil {
 		s.log.Error("buy leg failed", zap.String("pair", sig.Pair), zap.String("exchange", sig.BuyExch), zap.Error(buyErr))
 	}
 	if sellErr != nil {
 		s.log.Error("sell leg failed", zap.String("pair", sig.Pair), zap.String("exchange", sig.SellExch), zap.Error(sellErr))
+	}
+
+	// Handle both legs failed case
+	if buyErr != nil && sellErr != nil {
+		s.log.Error("both legs failed", zap.String("pair", sig.Pair), zap.String("buy_exch", sig.BuyExch), zap.String("sell_exch", sig.SellExch))
+		return
 	}
 
 	// Extract values safely
@@ -246,7 +318,13 @@ func (s *Strategy) executeTrade(ctx context.Context, sig SpreadSignal) {
 	if buyResult != nil {
 		buyFillPrice = buyResult.FilledPrice
 		buyFilledSize = buyResult.FilledSize
-		buyStatus = "filled"
+		if buyFilledSize == 0 {
+			buyStatus = "unfilled"
+		} else if buyFilledSize < size {
+			buyStatus = "partial"
+		} else {
+			buyStatus = "filled"
+		}
 		buyOrderID = buyResult.OrderID
 	} else if buyErr != nil {
 		buyStatus = "failed"
@@ -256,12 +334,45 @@ func (s *Strategy) executeTrade(ctx context.Context, sig SpreadSignal) {
 	if sellResult != nil {
 		sellFillPrice = sellResult.FilledPrice
 		sellFilledSize = sellResult.FilledSize
-		sellStatus = "filled"
+		if sellFilledSize == 0 {
+			sellStatus = "unfilled"
+		} else if sellFilledSize < size {
+			sellStatus = "partial"
+		} else {
+			sellStatus = "filled"
+		}
 		sellOrderID = sellResult.OrderID
 	} else if sellErr != nil {
 		sellStatus = "failed"
 	} else {
 		sellStatus = "unknown"
+	}
+
+	// Check for single-leg fill (one succeeded, one failed)
+	if (buyResult != nil && buyFilledSize > 0 && sellErr != nil) ||
+		(sellResult != nil && sellFilledSize > 0 && buyErr != nil) {
+		s.log.Warn("single-leg fill, position opened",
+			zap.String("pair", sig.Pair),
+			zap.String("buy_exch", sig.BuyExch),
+			zap.String("sell_exch", sig.SellExch),
+			zap.String("buy_status", buyStatus),
+			zap.String("sell_status", sellStatus),
+			zap.Float64("buy_filled", buyFilledSize),
+			zap.Float64("sell_filled", sellFilledSize),
+		)
+	}
+
+	// Check for significant size mismatch
+	if buyFilledSize > 0 && sellFilledSize > 0 {
+		sizeRatio := math.Min(buyFilledSize, sellFilledSize) / math.Max(buyFilledSize, sellFilledSize)
+		if sizeRatio < 0.8 {
+			s.log.Warn("size mismatch",
+				zap.String("pair", sig.Pair),
+				zap.Float64("buy_filled", buyFilledSize),
+				zap.Float64("sell_filled", sellFilledSize),
+				zap.Float64("ratio", sizeRatio),
+			)
+		}
 	}
 
 	// Compute slippage
@@ -274,13 +385,14 @@ func (s *Strategy) executeTrade(ctx context.Context, sig SpreadSignal) {
 		sellSlippage = (sig.SellPrice - sellResult.FilledPrice) / sig.SellPrice * 10000
 	}
 
-	// Compute realized P&L
+	// Compute realized P&L (only when both legs have fills)
 	realizedBps := 0.0
 	realizedUSD := 0.0
-	if buyResult != nil && sellResult != nil {
-		realizedBps = (sellResult.FilledPrice - buyResult.FilledPrice) / buyResult.FilledPrice * 10000 - s.exchanges[sig.BuyExch].FeesBps() - s.exchanges[sig.SellExch].FeesBps()
-		avgSize := (buyResult.FilledSize + sellResult.FilledSize) / 2
-		realizedUSD = (sellResult.FilledPrice - buyResult.FilledPrice) * avgSize
+	if buyFilledSize > 0 && sellFilledSize > 0 {
+		// Use matched portion (minimum of both fills)
+		matchedSize := math.Min(buyFilledSize, sellFilledSize)
+		realizedBps = (sellFillPrice - buyFillPrice) / buyFillPrice * 10000 - s.exchanges[sig.BuyExch].FeesBps() - s.exchanges[sig.SellExch].FeesBps()
+		realizedUSD = (sellFillPrice - buyFillPrice) * matchedSize
 	}
 
 	if buyResult != nil && sellResult != nil {
@@ -332,6 +444,23 @@ func (s *Strategy) executeTrade(ctx context.Context, sig SpreadSignal) {
 	}
 	if s.telegram != nil {
 		s.telegram.SendTradeReport(record)
+	}
+
+	// Update position tracking after successful execution
+	if buyFilledSize > 0 || sellFilledSize > 0 {
+		s.mu.Lock()
+		if s.positions[sig.Pair] == nil {
+			s.positions[sig.Pair] = make(map[string]float64)
+		}
+		// Buy exchange: add long position (positive)
+		if buyFilledSize > 0 {
+			s.positions[sig.Pair][sig.BuyExch] += buyFilledSize * buyFillPrice
+		}
+		// Sell exchange: add short position (negative)
+		if sellFilledSize > 0 {
+			s.positions[sig.Pair][sig.SellExch] -= sellFilledSize * sellFillPrice
+		}
+		s.mu.Unlock()
 	}
 
 	// Set cooldown

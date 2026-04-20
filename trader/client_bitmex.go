@@ -1,0 +1,382 @@
+package main
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/gorilla/websocket"
+	"go.uber.org/zap"
+)
+
+// =============================================================================
+// BitMEX client — implements Exchange + PriceFeed interfaces
+//
+// Auth: HMAC-SHA256 via api-key, api-expires, api-signature headers
+// Signature = hex(HMAC_SHA256(secret, verb + path + expires + body))
+// Orders: POST /api/v1/order, DELETE /api/v1/order
+// Positions: GET /api/v1/position
+// Balance: GET /api/v1/user/margin
+// WS: wss://ws.bitmex.com/realtime for orderbook
+// Quantities in CONTRACTS (not USD or coins)
+// Rate limit: 60 req/min
+// =============================================================================
+
+const (
+	bitmexRESTBase = "https://www.bitmex.com"
+	bitmexWSURL    = "wss://ws.bitmex.com/realtime"
+)
+
+// BitMEXClient implements Exchange and PriceFeed for BitMEX
+type BitMEXClient struct {
+	apiKey     string
+	apiSecret  string
+	httpClient *http.Client
+	feeBps     float64
+	symbols    map[string]string // normalized pair → exchange symbol
+	log        *zap.Logger
+}
+
+// NewBitMEXClient creates a BitMEX trading client
+func NewBitMEXClient(apiKey, apiSecret string, feeBps float64, symbols map[string]string, log *zap.Logger) *BitMEXClient {
+	if symbols == nil {
+		symbols = map[string]string{
+			"BTC/$": "XBTUSD",
+			"ETH/$": "ETHUSD",
+			"SOL/$": "SOLUSD",
+		}
+	}
+	return &BitMEXClient{
+		apiKey:     apiKey,
+		apiSecret:  apiSecret,
+		httpClient: &http.Client{Timeout: 10 * time.Second},
+		feeBps:     feeBps,
+		symbols:    symbols,
+		log:        log,
+	}
+}
+
+func (b *BitMEXClient) Name() string    { return "bitmex" }
+func (b *BitMEXClient) FeesBps() float64 { return b.feeBps }
+
+func (b *BitMEXClient) SymbolFor(normPair string) string {
+	if s, ok := b.symbols[normPair]; ok {
+		return s
+	}
+	// Fallback: "SOL/$" → "SOLUSD"
+	base := strings.TrimSuffix(normPair, "/$")
+	return base + "USD"
+}
+
+// --- Auth helpers ---
+
+// bitmexSign computes HMAC-SHA256: hex(HMAC(secret, verb + path + expires + body))
+func (b *BitMEXClient) bitmexSign(verb, path string, expires int64, body string) string {
+	payload := verb + path + strconv.FormatInt(expires, 10) + body
+	mac := hmac.New(sha256.New, []byte(b.apiSecret))
+	mac.Write([]byte(payload))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// --- REST helpers ---
+
+func (b *BitMEXClient) doRequest(ctx context.Context, verb, path, body string) (json.RawMessage, error) {
+	url := bitmexRESTBase + path
+
+	var bodyReader io.Reader
+	if body != "" {
+		bodyReader = strings.NewReader(body)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, verb, url, bodyReader)
+	if err != nil {
+		return nil, fmt.Errorf("bitmex request: %w", err)
+	}
+
+	expires := time.Now().Unix() + 5
+	sig := b.bitmexSign(verb, path, expires, body)
+
+	req.Header.Set("api-key", b.apiKey)
+	req.Header.Set("api-expires", strconv.FormatInt(expires, 10))
+	req.Header.Set("api-signature", sig)
+	if body != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+
+	resp, err := b.httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("bitmex http: %w", err)
+	}
+	defer resp.Body.Close()
+
+	respBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("bitmex read body: %w", err)
+	}
+
+	if resp.StatusCode >= 400 {
+		return nil, fmt.Errorf("bitmex %s %s: status %d: %s", verb, path, resp.StatusCode, string(respBody))
+	}
+
+	return json.RawMessage(respBody), nil
+}
+
+// --- Exchange interface ---
+
+func (b *BitMEXClient) PlaceOrder(ctx context.Context, req OrderRequest) (*OrderResult, error) {
+	order := map[string]interface{}{
+		"symbol":   req.Symbol,
+		"side":     bitmexSide(req.Side), // "Buy" or "Sell"
+		"orderQty": req.Size,                        // In contracts
+		"ordType":  "Market",
+	}
+	if req.Type == OrderTypeLimit {
+		order["ordType"] = "Limit"
+		order["price"] = req.Price
+	}
+	if req.TimeInForce == TifIOC {
+		order["timeInForce"] = "ImmediateOrCancel"
+	} else if req.TimeInForce == TifFOK {
+		order["timeInForce"] = "FillOrKill"
+	}
+	if req.ClientID != "" {
+		order["clOrdID"] = req.ClientID
+	}
+
+	bodyBytes, _ := json.Marshal(order)
+	raw, err := b.doRequest(ctx, "POST", "/api/v1/order", string(bodyBytes))
+	if err != nil {
+		return nil, err
+	}
+
+	var resp struct {
+		OrderID   string  `json:"orderID"`
+		ClOrdID   string  `json:"clOrdID"`
+		Symbol    string  `json:"symbol"`
+		Side      string  `json:"side"`
+		CumQty    float64 `json:"cumQty"`
+		AvgPx     float64 `json:"avgPx"`
+		OrdStatus string  `json:"ordStatus"` // "Filled", "New", "PartiallyFilled", "Canceled", "Rejected"
+		Timestamp string  `json:"timestamp"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return nil, fmt.Errorf("bitmex parse order: %w", err)
+	}
+
+	status := mapBitmexStatus(resp.OrdStatus)
+	side := SideBuy
+	if resp.Side == "Sell" {
+		side = SideSell
+	}
+
+	ts, _ := time.Parse(time.RFC3339Nano, resp.Timestamp)
+
+	return &OrderResult{
+		OrderID:     resp.OrderID,
+		ClientID:    resp.ClOrdID,
+		Symbol:      resp.Symbol,
+		Side:        side,
+		FilledSize:  resp.CumQty,
+		FilledPrice: resp.AvgPx,
+		Status:      status,
+		Timestamp:   ts,
+		RawJSON:     string(raw),
+	}, nil
+}
+
+func bitmexSide(s Side) string {
+	if s == SideBuy {
+		return "Buy"
+	}
+	return "Sell"
+}
+
+func mapBitmexStatus(s string) string {
+	switch s {
+	case "Filled":
+		return "filled"
+	case "PartiallyFilled":
+		return "partial"
+	case "Canceled":
+		return "cancelled"
+	case "Rejected":
+		return "rejected"
+	default:
+		return s
+	}
+}
+
+func (b *BitMEXClient) CancelOrder(ctx context.Context, orderID string) error {
+	body := fmt.Sprintf(`{"orderID":"%s"}`, orderID)
+	_, err := b.doRequest(ctx, "DELETE", "/api/v1/order", body)
+	return err
+}
+
+func (b *BitMEXClient) GetPositions(ctx context.Context) ([]Position, error) {
+	raw, err := b.doRequest(ctx, "GET", "/api/v1/position", "")
+	if err != nil {
+		return nil, err
+	}
+
+	var items []struct {
+		Symbol        string  `json:"symbol"`
+		CurrentQty    float64 `json:"currentQty"` // Positive = long, negative = short
+		AvgEntryPrice float64 `json:"avgEntryPrice"`
+		UnrealPnl     float64 `json:"unrealisedPnl"` // In satoshi for XBT
+		LiqPrice      float64 `json:"liquidationPrice"`
+		Timestamp     string  `json:"timestamp"`
+	}
+	if err := json.Unmarshal(raw, &items); err != nil {
+		return nil, fmt.Errorf("bitmex parse positions: %w", err)
+	}
+
+	positions := make([]Position, 0, len(items))
+	for _, item := range items {
+		if item.CurrentQty == 0 {
+			continue
+		}
+		side := SideBuy
+		size := item.CurrentQty
+		if item.CurrentQty < 0 {
+			side = SideSell
+			size = -size
+		}
+		ts, _ := time.Parse(time.RFC3339Nano, item.Timestamp)
+		positions = append(positions, Position{
+			Symbol:        item.Symbol,
+			Side:          side,
+			Size:          size,
+			EntryPrice:    item.AvgEntryPrice,
+			UnrealizedPnL: item.UnrealPnl,
+			LiquidationPx: item.LiqPrice,
+			Timestamp:     ts,
+		})
+	}
+	return positions, nil
+}
+
+func (b *BitMEXClient) GetBalance(ctx context.Context, currency string) (*Balance, error) {
+	raw, err := b.doRequest(ctx, "GET", "/api/v1/user/margin?currency="+currency, "")
+	if err != nil {
+		return nil, err
+	}
+
+	var margin struct {
+		Currency        string  `json:"currency"`
+		MarginBalance   float64 `json:"marginBalance"`   // In satoshi
+		AvailableMargin float64 `json:"availableMargin"` // In satoshi
+		UnrealisedPnl   float64 `json:"unrealisedPnl"`
+	}
+	if err := json.Unmarshal(raw, &margin); err != nil {
+		return nil, fmt.Errorf("bitmex parse margin: %w", err)
+	}
+
+	// BitMEX returns values in satoshi for XBt, convert to BTC
+	divisor := 1.0
+	if margin.Currency == "XBt" {
+		divisor = 1e8
+	}
+
+	return &Balance{
+		Currency:      margin.Currency,
+		Total:         margin.MarginBalance / divisor,
+		Available:     margin.AvailableMargin / divisor,
+		UnrealizedPnL: margin.UnrealisedPnl / divisor,
+		Timestamp:     time.Now(),
+	}, nil
+}
+
+// --- PriceFeed interface (WS orderbook) ---
+
+func (b *BitMEXClient) Subscribe(ctx context.Context, symbols []string) (<-chan TopOfBook, error) {
+	conn, _, err := websocket.DefaultDialer.DialContext(ctx, bitmexWSURL, nil)
+	if err != nil {
+		return nil, fmt.Errorf("bitmex ws dial: %w", err)
+	}
+
+	ch := make(chan TopOfBook, 256)
+
+	// Subscribe to quote (top-of-book) for each symbol
+	args := make([]string, len(symbols))
+	for i, sym := range symbols {
+		args[i] = "quote:" + sym
+	}
+	subMsg := map[string]interface{}{
+		"op":   "subscribe",
+		"args": args,
+	}
+	if err := conn.WriteJSON(subMsg); err != nil {
+		conn.Close()
+		return nil, fmt.Errorf("bitmex ws subscribe: %w", err)
+	}
+
+	go func() {
+		defer conn.Close()
+		defer close(ch)
+
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			default:
+			}
+
+			_, msg, err := conn.ReadMessage()
+			if err != nil {
+				if ctx.Err() == nil {
+					b.log.Error("bitmex ws read", zap.Error(err))
+				}
+				return
+			}
+
+			var frame struct {
+				Table  string `json:"table"`
+				Action string `json:"action"`
+				Data   []struct {
+					Symbol    string  `json:"symbol"`
+					BidPrice  float64 `json:"bidPrice"`
+					BidSize   float64 `json:"bidSize"`
+					AskPrice  float64 `json:"askPrice"`
+					AskSize   float64 `json:"askSize"`
+					Timestamp string  `json:"timestamp"`
+				} `json:"data"`
+			}
+			if err := json.Unmarshal(msg, &frame); err != nil {
+				continue
+			}
+			if frame.Table != "quote" {
+				continue
+			}
+
+			for _, q := range frame.Data {
+				ts, _ := time.Parse(time.RFC3339Nano, q.Timestamp)
+				tob := TopOfBook{
+					Exchange:  "bitmex",
+					Symbol:    q.Symbol,
+					BidPrice:  q.BidPrice,
+					BidSize:   q.BidSize,
+					AskPrice:  q.AskPrice,
+					AskSize:   q.AskSize,
+					Timestamp: ts,
+				}
+				if tob.BidPrice <= 0 || tob.AskPrice <= 0 || tob.BidPrice >= tob.AskPrice {
+					continue
+				}
+				select {
+				case ch <- tob:
+				default:
+				}
+			}
+		}
+	}()
+
+	return ch, nil
+}

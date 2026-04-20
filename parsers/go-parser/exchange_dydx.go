@@ -44,10 +44,16 @@ import (
 // Source: https://dydx.exchange/v4/ws-documentation
 // =============================================================================
 
+// dydxLevel stores size and offset for a price level
+type dydxLevel struct {
+	size   float64
+	offset int64
+}
+
 // dydxBook represents the local state of an order book for a single symbol
 type dydxBook struct {
-	bids map[string]float64 // price_string → size
-	asks map[string]float64 // price_string → size
+	bids map[string]dydxLevel // price_string → {size, offset}
+	asks map[string]dydxLevel // price_string → {size, offset}
 }
 
 // DYDXParser implements ExchangeParser interface for dYdX v4 perpetuals.
@@ -136,21 +142,21 @@ func (p *DYDXParser) handleSubscribed(msg DYDXMessage, pair string) (*RawOrderbo
 
 	// Clear and rebuild book
 	book := &dydxBook{
-		bids: make(map[string]float64, len(contents.Bids)),
-		asks: make(map[string]float64, len(contents.Asks)),
+		bids: make(map[string]dydxLevel, len(contents.Bids)),
+		asks: make(map[string]dydxLevel, len(contents.Asks)),
 	}
 
 	for _, raw := range contents.Bids {
-		price, size := p.parseSubscribedLevel(raw)
+		price, size, offset := p.parseSubscribedLevel(raw)
 		if price != "" && size > 0 {
-			book.bids[price] = size
+			book.bids[price] = dydxLevel{size: size, offset: offset}
 		}
 	}
 
 	for _, raw := range contents.Asks {
-		price, size := p.parseSubscribedLevel(raw)
+		price, size, offset := p.parseSubscribedLevel(raw)
 		if price != "" && size > 0 {
-			book.asks[price] = size
+			book.asks[price] = dydxLevel{size: size, offset: offset}
 		}
 	}
 
@@ -210,57 +216,66 @@ func (p *DYDXParser) handleChannelBatchData(msg DYDXMessage, pair string) (*RawO
 // MUST be called while holding p.mu lock.
 func (p *DYDXParser) applyDelta(book *dydxBook, delta DYDXOrderbookContents) {
 	for _, raw := range delta.Bids {
-		price, size := p.parseDeltaLevel(raw)
+		price, size, offset := p.parseDeltaLevel(raw)
 		if price == "" {
 			continue
 		}
 		if size == 0 {
 			delete(book.bids, price)
 		} else {
-			book.bids[price] = size
+			book.bids[price] = dydxLevel{size: size, offset: offset}
 		}
 	}
 
 	for _, raw := range delta.Asks {
-		price, size := p.parseDeltaLevel(raw)
+		price, size, offset := p.parseDeltaLevel(raw)
 		if price == "" {
 			continue
 		}
 		if size == 0 {
 			delete(book.asks, price)
 		} else {
-			book.asks[price] = size
+			book.asks[price] = dydxLevel{size: size, offset: offset}
 		}
 	}
 }
 
-// parseSubscribedLevel parses {"price":"26854.0","size":"0.556"} object format.
-func (p *DYDXParser) parseSubscribedLevel(raw json.RawMessage) (string, float64) {
+// parseSubscribedLevel parses {"price":"26854.0","size":"0.556","offset":"..."} object format.
+func (p *DYDXParser) parseSubscribedLevel(raw json.RawMessage) (string, float64, int64) {
 	var level struct {
-		Price string `json:"price"`
-		Size  string `json:"size"`
+		Price  string `json:"price"`
+		Size   string `json:"size"`
+		Offset string `json:"offset"`
 	}
 	if err := json.Unmarshal(raw, &level); err != nil {
-		return "", 0
+		return "", 0, 0
 	}
 	size, err := strconv.ParseFloat(level.Size, 64)
 	if err != nil {
-		return "", 0
+		return "", 0, 0
 	}
-	return level.Price, size
+	var offset int64
+	if level.Offset != "" {
+		offset, _ = strconv.ParseInt(level.Offset, 10, 64)
+	}
+	return level.Price, size, offset
 }
 
-// parseDeltaLevel parses ["price","size"] array format from channel_data/batch.
-func (p *DYDXParser) parseDeltaLevel(raw json.RawMessage) (string, float64) {
+// parseDeltaLevel parses ["price","size"] or ["price","size","offset"] array format from channel_data/batch.
+func (p *DYDXParser) parseDeltaLevel(raw json.RawMessage) (string, float64, int64) {
 	var arr []string
 	if err := json.Unmarshal(raw, &arr); err != nil || len(arr) < 2 {
-		return "", 0
+		return "", 0, 0
 	}
 	size, err := strconv.ParseFloat(arr[1], 64)
 	if err != nil {
-		return "", 0
+		return "", 0, 0
 	}
-	return arr[0], size
+	var offset int64
+	if len(arr) >= 3 {
+		offset, _ = strconv.ParseInt(arr[2], 10, 64)
+	}
+	return arr[0], size, offset
 }
 
 // getOrCreateBook returns the book for a symbol, creating an empty one if needed.
@@ -269,40 +284,83 @@ func (p *DYDXParser) getOrCreateBook(symbol string) *dydxBook {
 	book, ok := p.books[symbol]
 	if !ok {
 		book = &dydxBook{
-			bids: make(map[string]float64),
-			asks: make(map[string]float64),
+			bids: make(map[string]dydxLevel),
+			asks: make(map[string]dydxLevel),
 		}
 		p.books[symbol] = book
 	}
 	return book
 }
 
+// sortedLevel is a temporary struct for sorting and uncrossing with offset info.
+type sortedLevel struct {
+	price  float64
+	size   float64
+	offset int64
+}
+
 // buildOrderbookFromState constructs a RawOrderbook from the current local book.
+// Applies uncrossing logic to remove crossed levels.
 // MUST be called while holding p.mu lock.
 func (p *DYDXParser) buildOrderbookFromState(symbol, pair string) *RawOrderbook {
 	book := p.books[symbol]
 
-	bids := make([]OrderLevel, 0, len(book.bids))
-	for priceStr, size := range book.bids {
+	// Build sorted bid levels with offsets
+	bids := make([]sortedLevel, 0, len(book.bids))
+	for priceStr, level := range book.bids {
 		price, err := strconv.ParseFloat(priceStr, 64)
-		if err != nil || size <= 0 {
+		if err != nil || level.size <= 0 {
 			continue
 		}
-		bids = append(bids, OrderLevel{Price: price, Qty: size})
+		bids = append(bids, sortedLevel{price: price, size: level.size, offset: level.offset})
 	}
 
-	asks := make([]OrderLevel, 0, len(book.asks))
-	for priceStr, size := range book.asks {
+	// Build sorted ask levels with offsets
+	asks := make([]sortedLevel, 0, len(book.asks))
+	for priceStr, level := range book.asks {
 		price, err := strconv.ParseFloat(priceStr, 64)
-		if err != nil || size <= 0 {
+		if err != nil || level.size <= 0 {
 			continue
 		}
-		asks = append(asks, OrderLevel{Price: price, Qty: size})
+		asks = append(asks, sortedLevel{price: price, size: level.size, offset: level.offset})
 	}
 
 	// Sort: bids descending, asks ascending
-	sort.Slice(bids, func(i, j int) bool { return bids[i].Price > bids[j].Price })
-	sort.Slice(asks, func(i, j int) bool { return asks[i].Price < asks[j].Price })
+	sort.Slice(bids, func(i, j int) bool { return bids[i].price > bids[j].price })
+	sort.Slice(asks, func(i, j int) bool { return asks[i].price < asks[j].price })
+
+	// Uncross: while best_bid >= best_ask, remove the newer level (higher offset)
+	for len(bids) > 0 && len(asks) > 0 && bids[0].price >= asks[0].price {
+		if bids[0].offset < asks[0].offset {
+			// Ask is newer, remove it
+			asks = asks[1:]
+		} else if bids[0].offset > asks[0].offset {
+			// Bid is newer, remove it
+			bids = bids[1:]
+		} else {
+			// Equal offsets: remove smaller size, or both if equal
+			if bids[0].size < asks[0].size {
+				bids = bids[1:]
+			} else if bids[0].size > asks[0].size {
+				asks = asks[1:]
+			} else {
+				// Equal size and offset: remove both
+				bids = bids[1:]
+				asks = asks[1:]
+			}
+		}
+	}
+
+	// Convert sorted levels back to OrderLevel slices
+	bidLevels := make([]OrderLevel, 0, len(bids))
+	for _, level := range bids {
+		bidLevels = append(bidLevels, OrderLevel{Price: level.price, Qty: level.size})
+	}
+
+	askLevels := make([]OrderLevel, 0, len(asks))
+	for _, level := range asks {
+		askLevels = append(askLevels, OrderLevel{Price: level.price, Qty: level.size})
+	}
 
 	var quoteAsset string
 	parts := strings.Split(pair, "/")
@@ -314,8 +372,8 @@ func (p *DYDXParser) buildOrderbookFromState(symbol, pair string) *RawOrderbook 
 		Exchange:       "dydx",
 		Pair:           pair,
 		TsExchange:     time.Time{},
-		Bids:           bids,
-		Asks:           asks,
+		Bids:           bidLevels,
+		Asks:           askLevels,
 		MarketType:     "PERP",
 		QuoteAsset:     quoteAsset,
 		PushIntervalMs: 0, // dYdX: DEX on Cosmos, no timestamps, irregular push. Rely on ts_local only.

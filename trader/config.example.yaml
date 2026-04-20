@@ -4,6 +4,7 @@
 #   BITMEX_API_KEY, BITMEX_API_SECRET
 #   DYDX_ADDRESS, DYDX_RELAY_URL
 #   TOOBIT_API_KEY, TOOBIT_API_SECRET
+#   MEXC_API_KEY, MEXC_API_SECRET
 
 pairs:
   - "SOL/$"
@@ -50,6 +51,19 @@ exchanges:
       "SOL/$": "SOLUSDT"
       "ETH/$": "ETHUSDT"
       "BTC/$": "BTCUSDT"
+
+  MEXC:
+    enabled: true
+    taker_fee_bps: 2.0
+    maker_fee_bps: 2.0
+    max_position_usd: 5000
+    symbols:
+      "BTC/$": "BTC_USDT"
+      "ETH/$": "ETH_USDT"
+      "SOL/$": "SOL_USDT"
+      "LINK/$": "LINK_USDT"
+      "DOT/$": "DOT_USDT"
+      "AVAX/$": "AVAX_USDT"
 
 strategy:
   min_net_bps: 30.0

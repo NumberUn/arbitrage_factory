@@ -361,6 +361,9 @@ func (d *DYDXClient) Subscribe(ctx context.Context, symbols []string) (<-chan To
 
 			// Only emit if we have both sides
 			if tob.BidPrice > 0 && tob.AskPrice > 0 {
+				if tob.BidPrice <= 0 || tob.AskPrice <= 0 || tob.BidPrice >= tob.AskPrice {
+					continue
+				}
 				select {
 				case ch <- tob:
 				default:

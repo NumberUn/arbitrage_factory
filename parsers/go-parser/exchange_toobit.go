@@ -45,7 +45,7 @@ import (
 type ToobitDepthData struct {
 	Symbol string      `json:"s"` // e.g., "BTCUSDT"
 	Ts     int64       `json:"t"` // timestamp milliseconds
-	V      string      `json:"v"` // volume (unused, kept for compatibility)
+	V      string      `json:"v"` // version/sequence ID for delta ordering
 	Bids   [][]string  `json:"b"` // [["price", "qty"], ...]
 	Asks   [][]string  `json:"a"` // [["price", "qty"], ...]
 }
@@ -63,8 +63,43 @@ type ToobitWsMessage struct {
 
 // toobitBook represents orderbook state for a symbol
 type toobitBook struct {
-	bids map[string]float64 // price_string -> quantity
-	asks map[string]float64 // price_string -> quantity
+	bids          map[string]float64 // price_string -> quantity
+	asks          map[string]float64 // price_string -> quantity
+	version       int64              // version from "v" field in depth updates
+	needsSnapshot bool               // true when book is cleared due to corruption, waiting for f=true
+}
+
+// isCrossed checks if the orderbook is crossed (best_bid >= best_ask).
+// This indicates corrupted state; should not occur in normal orderbook updates.
+func (book *toobitBook) isCrossed() bool {
+	if len(book.bids) == 0 || len(book.asks) == 0 {
+		return false
+	}
+
+	var bestBid float64
+	for priceStr := range book.bids {
+		if price, err := strconv.ParseFloat(priceStr, 64); err == nil {
+			if price > bestBid {
+				bestBid = price
+			}
+		}
+	}
+
+	var bestAsk float64
+	hasAsk := false
+	for priceStr := range book.asks {
+		if price, err := strconv.ParseFloat(priceStr, 64); err == nil {
+			if !hasAsk || price < bestAsk {
+				bestAsk = price
+				hasAsk = true
+			}
+		}
+	}
+
+	if !hasAsk {
+		return false
+	}
+	return bestBid >= bestAsk
 }
 
 // ToobitSpotParser implements ExchangeParser for Toobit spot markets.
@@ -137,8 +172,10 @@ func (p *ToobitSpotParser) ParseMessage(data []byte, pair string) (*RawOrderbook
 	book, exists := p.books[symbol]
 	if !exists {
 		book = &toobitBook{
-			bids: make(map[string]float64),
-			asks: make(map[string]float64),
+			bids:          make(map[string]float64),
+			asks:          make(map[string]float64),
+			version:       0,
+			needsSnapshot: true, // wait for first snapshot
 		}
 		p.books[symbol] = book
 	}
@@ -146,7 +183,7 @@ func (p *ToobitSpotParser) ParseMessage(data []byte, pair string) (*RawOrderbook
 	// Process each depth update (typically only one per message)
 	for _, depthUpdate := range msg.Data {
 		if msg.IsSnapshot {
-			// Full snapshot: replace entire book
+			// Full snapshot: replace entire book and update version
 			book.bids = make(map[string]float64)
 			book.asks = make(map[string]float64)
 
@@ -175,8 +212,39 @@ func (p *ToobitSpotParser) ParseMessage(data []byte, pair string) (*RawOrderbook
 					book.asks[level[0]] = qty
 				}
 			}
+
+			// Parse version from snapshot
+			if v, err := strconv.ParseInt(depthUpdate.V, 10, 64); err == nil {
+				book.version = v
+			}
+			book.needsSnapshot = false
+
+			// Validate snapshot is not crossed
+			if book.isCrossed() {
+				// Corrupt snapshot: clear and force re-snapshot
+				book.bids = make(map[string]float64)
+				book.asks = make(map[string]float64)
+				book.version = 0
+				book.needsSnapshot = true
+			}
 		} else {
-			// Delta update: apply incremental changes
+			// Delta update: only apply if we have a valid snapshot and are not waiting for one
+			if book.needsSnapshot {
+				continue // skip delta, waiting for snapshot
+			}
+
+			// Parse version from delta
+			newVersion, err := strconv.ParseInt(depthUpdate.V, 10, 64)
+			if err != nil {
+				continue // skip if version is unparseable
+			}
+
+			// Skip stale deltas (version must be > last known version)
+			if newVersion <= book.version {
+				continue
+			}
+
+			// Apply delta incremental changes
 			for _, level := range depthUpdate.Bids {
 				if len(level) < 2 {
 					continue
@@ -205,6 +273,18 @@ func (p *ToobitSpotParser) ParseMessage(data []byte, pair string) (*RawOrderbook
 				} else {
 					book.asks[level[0]] = qty
 				}
+			}
+
+			// Update version after applying delta
+			book.version = newVersion
+
+			// Validate book is not crossed after delta
+			if book.isCrossed() {
+				// Corrupt state: clear and force re-snapshot
+				book.bids = make(map[string]float64)
+				book.asks = make(map[string]float64)
+				book.version = 0
+				book.needsSnapshot = true
 			}
 		}
 	}
@@ -401,14 +481,17 @@ func (p *ToobitPerpParser) ParseMessage(data []byte, pair string) (*RawOrderbook
 	book, exists := p.books[symbol]
 	if !exists {
 		book = &toobitBook{
-			bids: make(map[string]float64),
-			asks: make(map[string]float64),
+			bids:          make(map[string]float64),
+			asks:          make(map[string]float64),
+			version:       0,
+			needsSnapshot: true, // wait for first snapshot
 		}
 		p.books[symbol] = book
 	}
 
 	for _, depthUpdate := range msg.Data {
 		if msg.IsSnapshot {
+			// Full snapshot: replace entire book and update version
 			book.bids = make(map[string]float64)
 			book.asks = make(map[string]float64)
 
@@ -437,7 +520,39 @@ func (p *ToobitPerpParser) ParseMessage(data []byte, pair string) (*RawOrderbook
 					book.asks[level[0]] = qty
 				}
 			}
+
+			// Parse version from snapshot
+			if v, err := strconv.ParseInt(depthUpdate.V, 10, 64); err == nil {
+				book.version = v
+			}
+			book.needsSnapshot = false
+
+			// Validate snapshot is not crossed
+			if book.isCrossed() {
+				// Corrupt snapshot: clear and force re-snapshot
+				book.bids = make(map[string]float64)
+				book.asks = make(map[string]float64)
+				book.version = 0
+				book.needsSnapshot = true
+			}
 		} else {
+			// Delta update: only apply if we have a valid snapshot and are not waiting for one
+			if book.needsSnapshot {
+				continue // skip delta, waiting for snapshot
+			}
+
+			// Parse version from delta
+			newVersion, err := strconv.ParseInt(depthUpdate.V, 10, 64)
+			if err != nil {
+				continue // skip if version is unparseable
+			}
+
+			// Skip stale deltas (version must be > last known version)
+			if newVersion <= book.version {
+				continue
+			}
+
+			// Apply delta incremental changes
 			for _, level := range depthUpdate.Bids {
 				if len(level) < 2 {
 					continue
@@ -466,6 +581,18 @@ func (p *ToobitPerpParser) ParseMessage(data []byte, pair string) (*RawOrderbook
 				} else {
 					book.asks[level[0]] = qty
 				}
+			}
+
+			// Update version after applying delta
+			book.version = newVersion
+
+			// Validate book is not crossed after delta
+			if book.isCrossed() {
+				// Corrupt state: clear and force re-snapshot
+				book.bids = make(map[string]float64)
+				book.asks = make(map[string]float64)
+				book.version = 0
+				book.needsSnapshot = true
 			}
 		}
 	}

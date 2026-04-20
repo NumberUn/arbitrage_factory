@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -36,29 +37,40 @@ const (
 	toobitWSURL    = "wss://stream.toobit.com/quote/ws/v1"
 )
 
+// ToobitInstrumentInfo holds minimum quantity constraints from exchangeInfo
+type ToobitInstrumentInfo struct {
+	Symbol       string
+	ContractSize float64 // Base asset per contract (e.g., 0.001 for BTC); 0 for spot
+	MinQty       float64 // Minimum quantity in contract count (LOT_SIZE minQty for futures)
+	StepSize     float64 // Quantity step in contract count (LOT_SIZE stepSize for futures)
+	MinNotional  float64 // Minimum notional value in USDT (MIN_NOTIONAL minNotional)
+}
+
 // ToobitClient implements Exchange and PriceFeed for Toobit
 type ToobitClient struct {
-	apiKey     string
-	apiSecret  string
-	baseURL    string
-	wsURL      string
-	httpClient *http.Client
-	feeBps     float64
-	symbols    map[string]string // normalized pair → exchange symbol
-	log        *zap.Logger
+	apiKey      string
+	apiSecret   string
+	baseURL     string
+	wsURL       string
+	httpClient  *http.Client
+	feeBps      float64
+	symbols     map[string]string // normalized pair → exchange symbol
+	instruments map[string]ToobitInstrumentInfo // REST futures symbol → contract info
+	log         *zap.Logger
 }
 
 // NewToobitClient creates a Toobit trading client
 func NewToobitClient(apiKey, apiSecret string, log *zap.Logger) *ToobitClient {
 	return &ToobitClient{
-		apiKey:     apiKey,
-		apiSecret:  apiSecret,
-		baseURL:    toobitRESTBase,
-		wsURL:      toobitWSURL,
-		httpClient: &http.Client{Timeout: 10 * time.Second},
-		feeBps:     10.0, // 0.10% taker fee — Toobit standard
-		symbols:    nil,  // Use dynamic mapping
-		log:        log,
+		apiKey:      apiKey,
+		apiSecret:   apiSecret,
+		baseURL:     toobitRESTBase,
+		wsURL:       toobitWSURL,
+		httpClient:  &http.Client{Timeout: 10 * time.Second},
+		feeBps:      10.0, // 0.10% taker fee — Toobit standard
+		symbols:     nil,  // Use dynamic mapping
+		instruments: make(map[string]ToobitInstrumentInfo),
+		log:         log,
 	}
 }
 
@@ -81,6 +93,161 @@ func restFuturesSymbol(wsSymbol string) string {
 		return base + "-SWAP-USDT"
 	}
 	return wsSymbol
+}
+
+// Init fetches exchangeInfo from Toobit and populates the instrument cache
+func (c *ToobitClient) Init(ctx context.Context) error {
+	fullURL := c.baseURL + "/api/v1/exchangeInfo"
+
+	req, err := http.NewRequestWithContext(ctx, "GET", fullURL, nil)
+	if err != nil {
+		return fmt.Errorf("toobit exchangeInfo request: %w", err)
+	}
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("toobit exchangeInfo http: %w", err)
+	}
+	defer resp.Body.Close()
+
+	respBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return fmt.Errorf("toobit exchangeInfo read body: %w", err)
+	}
+
+	if resp.StatusCode >= 400 {
+		c.log.Warn("toobit exchangeInfo status error",
+			zap.Int("status", resp.StatusCode),
+			zap.String("body", string(respBody)),
+		)
+		// Don't fail — allow client to continue without instrument info
+		return nil
+	}
+
+	var exchangeInfoResp struct {
+		Symbols []struct {
+			Symbol string `json:"symbol"`
+			Filters []struct {
+				FilterType  string `json:"filterType"`
+				MinQty      string `json:"minQty,omitempty"`
+				StepSize    string `json:"stepSize,omitempty"`
+				MinNotional string `json:"minNotional,omitempty"`
+			} `json:"filters"`
+		} `json:"symbols"`
+		Contracts []struct {
+			Symbol             string `json:"symbol"`
+			ContractMultiplier string `json:"contractMultiplier"`
+			Filters            []struct {
+				FilterType  string `json:"filterType"`
+				MinQty      string `json:"minQty,omitempty"`
+				StepSize    string `json:"stepSize,omitempty"`
+				MinNotional string `json:"minNotional,omitempty"`
+			} `json:"filters"`
+		} `json:"contracts"`
+	}
+
+	if err := json.Unmarshal(respBody, &exchangeInfoResp); err != nil {
+		c.log.Warn("toobit exchangeInfo parse error", zap.Error(err))
+		// Don't fail — allow client to continue
+		return nil
+	}
+
+	// Parse spot symbols (if needed for spot trading in future)
+	for _, sym := range exchangeInfoResp.Symbols {
+		info := ToobitInstrumentInfo{
+			Symbol:       sym.Symbol,
+			ContractSize: 0, // 0 indicates spot
+		}
+
+		for _, filter := range sym.Filters {
+			if filter.FilterType == "LOT_SIZE" {
+				if filter.MinQty != "" {
+					minQty, _ := strconv.ParseFloat(filter.MinQty, 64)
+					info.MinQty = minQty
+				}
+				if filter.StepSize != "" {
+					stepSize, _ := strconv.ParseFloat(filter.StepSize, 64)
+					info.StepSize = stepSize
+				}
+			} else if filter.FilterType == "MIN_NOTIONAL" {
+				if filter.MinNotional != "" {
+					minNotional, _ := strconv.ParseFloat(filter.MinNotional, 64)
+					info.MinNotional = minNotional
+				}
+			}
+		}
+
+		// Store under REST futures format key
+		restSymbol := restFuturesSymbol(sym.Symbol)
+		c.instruments[restSymbol] = info
+	}
+
+	// Parse contracts (futures) section — overwrites spot entries if symbol collision
+	for _, contract := range exchangeInfoResp.Contracts {
+		info := ToobitInstrumentInfo{
+			Symbol: contract.Symbol,
+		}
+
+		// Parse contractMultiplier
+		if contract.ContractMultiplier != "" {
+			contractSize, _ := strconv.ParseFloat(contract.ContractMultiplier, 64)
+			info.ContractSize = contractSize
+		}
+
+		// Parse filters (MinQty/StepSize/MinNotional are in contract count units)
+		for _, filter := range contract.Filters {
+			if filter.FilterType == "LOT_SIZE" {
+				if filter.MinQty != "" {
+					minQty, _ := strconv.ParseFloat(filter.MinQty, 64)
+					info.MinQty = minQty
+				}
+				if filter.StepSize != "" {
+					stepSize, _ := strconv.ParseFloat(filter.StepSize, 64)
+					info.StepSize = stepSize
+				}
+			} else if filter.FilterType == "MIN_NOTIONAL" {
+				if filter.MinNotional != "" {
+					minNotional, _ := strconv.ParseFloat(filter.MinNotional, 64)
+					info.MinNotional = minNotional
+				}
+			}
+		}
+
+		// Store under contract symbol directly (already in REST format like "BTC-SWAP-USDT")
+		c.instruments[contract.Symbol] = info
+	}
+
+	// Log summary for major symbols
+	if info, ok := c.instruments["BTC-SWAP-USDT"]; ok {
+		c.log.Info("toobit instrument info",
+			zap.String("symbol", "BTC-SWAP-USDT"),
+			zap.Float64("contract_size", info.ContractSize),
+			zap.Float64("min_qty", info.MinQty),
+			zap.Float64("step_size", info.StepSize),
+			zap.Float64("min_notional", info.MinNotional),
+		)
+	}
+	if info, ok := c.instruments["ETH-SWAP-USDT"]; ok {
+		c.log.Info("toobit instrument info",
+			zap.String("symbol", "ETH-SWAP-USDT"),
+			zap.Float64("contract_size", info.ContractSize),
+			zap.Float64("min_qty", info.MinQty),
+			zap.Float64("step_size", info.StepSize),
+			zap.Float64("min_notional", info.MinNotional),
+		)
+	}
+	if info, ok := c.instruments["SOL-SWAP-USDT"]; ok {
+		c.log.Info("toobit instrument info",
+			zap.String("symbol", "SOL-SWAP-USDT"),
+			zap.Float64("contract_size", info.ContractSize),
+			zap.Float64("min_qty", info.MinQty),
+			zap.Float64("step_size", info.StepSize),
+			zap.Float64("min_notional", info.MinNotional),
+		)
+	}
+
+	c.log.Info("toobit exchangeInfo loaded", zap.Int("instruments", len(c.instruments)))
+	return nil
 }
 
 // --- Auth helpers ---
@@ -153,27 +320,109 @@ func (c *ToobitClient) doRequest(ctx context.Context, method, path, queryParams,
 	return respBody, nil
 }
 
+// adjustQuantity ensures contract quantity respects minimum constraints.
+// For futures: qty is in contract count, MinQty/StepSize are also in contract count.
+// MIN_NOTIONAL is in USDT and must be checked against notional = qty * contractSize * price.
+// Returns (adjusted qty in contract count, was_adjusted boolean)
+func (c *ToobitClient) adjustQuantity(symbol string, qty float64, price float64) (float64, bool) {
+	info, ok := c.instruments[symbol]
+	if !ok {
+		c.log.Warn("toobit: instrument not found",
+			zap.String("symbol", symbol),
+		)
+		return qty, false
+	}
+
+	// Compute minimum required by qty constraint (in contract count)
+	minByQty := info.MinQty
+
+	// Compute minimum required by notional constraint
+	minByNotional := 0.0
+	if info.MinNotional > 0 && price > 0 && info.ContractSize > 0 {
+		// notional = qty * contractSize * price
+		// so: qty >= minNotional / (contractSize * price)
+		minByNotional = info.MinNotional / (info.ContractSize * price)
+	}
+
+	// Required minimum is the maximum of all constraints
+	required := qty
+	if minByQty > required {
+		required = minByQty
+	}
+	if minByNotional > required {
+		required = minByNotional
+	}
+
+	// Round up to next multiple of stepSize if specified
+	if info.StepSize > 0 && required > 0 {
+		required = math.Ceil(required/info.StepSize) * info.StepSize
+	}
+
+	// Check if adjustment is needed
+	const epsilon = 1e-9
+	if required <= qty+epsilon {
+		return qty, false
+	}
+
+	c.log.Info("toobit: adjusted order quantity",
+		zap.String("symbol", symbol),
+		zap.Float64("original_qty", qty),
+		zap.Float64("adjusted_qty", required),
+		zap.Float64("min_qty", info.MinQty),
+		zap.Float64("min_notional_usdt", info.MinNotional),
+	)
+
+	return required, true
+}
+
 // --- Exchange interface ---
 
 func (c *ToobitClient) PlaceOrder(ctx context.Context, req OrderRequest) (*OrderResult, error) {
-	// Map our side enum to Toobit side enum: buy → "BUY_OPEN", sell → "SELL_OPEN"
+	// Map our side enum to Toobit side enum: buy → "BUY_OPEN"/"BUY_CLOSE", sell → "SELL_OPEN"/"SELL_CLOSE"
 	toobitSide := "BUY_OPEN"
 	if req.Side == SideSell {
 		toobitSide = "SELL_OPEN"
 	}
+	if req.ReduceOnly {
+		if req.Side == SideBuy {
+			toobitSide = "BUY_CLOSE"
+		} else {
+			toobitSide = "SELL_CLOSE"
+		}
+	}
 
-	// Map order type
-	toobitType := "MARKET"
-	if req.Type == OrderTypeLimit {
-		toobitType = "LIMIT"
+	// Map order type. Toobit futures uses type=LIMIT+priceType=MARKET for market orders;
+	// bare type=MARKET is rejected with error -1116.
+	toobitType := "LIMIT"
+	isMarket := req.Type == OrderTypeMarket
+
+	// Convert base asset units to contract count
+	restSymbol := restFuturesSymbol(req.Symbol)
+	size := req.Size
+	info, ok := c.instruments[restSymbol]
+	if ok && info.ContractSize > 0 {
+		// size is in base asset units (e.g., 0.001 BTC)
+		// Convert to contract count: qty_contracts = size / contractSize
+		contracts := size / info.ContractSize
+		// Round up to nearest contract (Toobit rejects fractional contract qty < 1)
+		contracts = math.Max(math.Ceil(contracts), 1.0)
+		size = contracts
+	}
+
+	// Adjust quantity to respect minimum constraints (now in contract count)
+	if adjusted, changed := c.adjustQuantity(restSymbol, size, req.Price); changed {
+		size = adjusted
 	}
 
 	// Build query params
 	params := url.Values{}
-	params.Set("symbol", restFuturesSymbol(req.Symbol))
+	params.Set("symbol", restSymbol)
 	params.Set("side", toobitSide)
 	params.Set("type", toobitType)
-	params.Set("quantity", strconv.FormatFloat(req.Size, 'f', 8, 64))
+	if isMarket {
+		params.Set("priceType", "MARKET")
+	}
+	params.Set("quantity", strconv.FormatFloat(size, 'f', 8, 64))
 	if req.Type == OrderTypeLimit {
 		params.Set("price", strconv.FormatFloat(req.Price, 'f', 8, 64))
 	}
@@ -196,31 +445,64 @@ func (c *ToobitClient) PlaceOrder(ctx context.Context, req OrderRequest) (*Order
 		return nil, err
 	}
 
-	var resp struct {
-		OrderID     string  `json:"orderId"`
-		ClientID    string  `json:"clientOrderId"`
-		Symbol      string  `json:"symbol"`
-		Side        string  `json:"side"`
-		Type        string  `json:"type"`
-		Price       string  `json:"price"`
-		OrigQty     string  `json:"origQty"`
-		Status      string  `json:"status"`
-		Timestamp   int64   `json:"timestamp"`
+	type orderResp struct {
+		OrderID     string `json:"orderId"`
+		ClientID    string `json:"clientOrderId"`
+		Symbol      string `json:"symbol"`
+		Side        string `json:"side"`
+		Type        string `json:"type"`
+		Price       string `json:"price"`
+		AvgPrice    string `json:"avgPrice"`
+		OrigQty     string `json:"origQty"`
+		ExecutedQty string `json:"executedQty"`
+		Status      string `json:"status"`
+		Timestamp   int64  `json:"timestamp"`
 	}
+	var resp orderResp
 	if err := json.Unmarshal(respBody, &resp); err != nil {
 		return nil, fmt.Errorf("toobit parse order: %w", err)
 	}
 
+	// For market orders (priceType=MARKET), Toobit returns PENDING_NEW immediately.
+	// Poll up to 5 times (300ms apart) until status is terminal.
+	if isMarket && resp.OrderID != "" {
+		for i := 0; i < 5; i++ {
+			s := resp.Status
+			if s == "FILLED" || s == "filled" || s == "CANCELLED" || s == "cancelled" || s == "REJECTED" || s == "rejected" {
+				break
+			}
+			time.Sleep(300 * time.Millisecond)
+			qp := url.Values{}
+			qp.Set("orderId", resp.OrderID)
+			qp.Set("symbol", restSymbol)
+			body, err := c.doRequest(ctx, "GET", "/api/v1/futures/order", qp.Encode(), "")
+			if err != nil {
+				break
+			}
+			var polled orderResp
+			if err := json.Unmarshal(body, &polled); err != nil {
+				break
+			}
+			resp = polled
+		}
+	}
+
 	side := SideBuy
-	if toobitSide == "SELL_OPEN" {
+	if toobitSide == "SELL_OPEN" || toobitSide == "SELL_CLOSE" {
 		side = SideSell
 	}
 
-	// Parse quantity
-	filledSize, _ := strconv.ParseFloat(resp.OrigQty, 64)
+	// Parse quantity: prefer executedQty for filled size
+	filledSize, _ := strconv.ParseFloat(resp.ExecutedQty, 64)
+	if filledSize == 0 {
+		filledSize, _ = strconv.ParseFloat(resp.OrigQty, 64)
+	}
 
-	// Parse price (filled price equals order price for taker)
-	filledPrice, _ := strconv.ParseFloat(resp.Price, 64)
+	// Parse fill price: avgPrice is set after fill, fall back to price
+	filledPrice, _ := strconv.ParseFloat(resp.AvgPrice, 64)
+	if filledPrice == 0 {
+		filledPrice, _ = strconv.ParseFloat(resp.Price, 64)
+	}
 
 	// Map status
 	status := resp.Status
@@ -255,6 +537,142 @@ func (c *ToobitClient) CancelOrder(ctx context.Context, orderID string) error {
 
 	_, err := c.doRequest(ctx, "DELETE", "/api/v1/futures/order", params.Encode(), "")
 	return err
+}
+
+func (c *ToobitClient) PlaceSpotOrder(ctx context.Context, req OrderRequest) (*OrderResult, error) {
+	// Map our side enum to Toobit spot side: buy → "BUY", sell → "SELL"
+	toobitSide := "BUY"
+	if req.Side == SideSell {
+		toobitSide = "SELL"
+	}
+
+	// Map order type. Toobit spot (like futures) uses type=LIMIT+priceType=MARKET for market orders.
+	toobitType := "LIMIT"
+	isMarket := req.Type == OrderTypeMarket
+
+	// For spot, size is already in base asset units (no contract conversion needed)
+	size := req.Size
+
+	// Adjust quantity to respect minimum constraints
+	if adjusted, changed := c.adjustQuantity(req.Symbol, size, req.Price); changed {
+		size = adjusted
+	}
+
+	// Build query params
+	params := url.Values{}
+	params.Set("symbol", req.Symbol)
+	params.Set("side", toobitSide)
+	params.Set("type", toobitType)
+	if isMarket {
+		params.Set("priceType", "MARKET")
+	}
+	params.Set("quantity", strconv.FormatFloat(size, 'f', 8, 64))
+	// LIMIT type always needs a price; for priceType=MARKET the exchange uses it as a cap/floor only
+	if req.Price > 0 {
+		params.Set("price", strconv.FormatFloat(req.Price, 'f', 2, 64))
+	}
+
+	// Map time-in-force
+	tif := "GTC"
+	if req.TimeInForce == TifIOC {
+		tif = "IOC"
+	} else if req.TimeInForce == TifFOK {
+		tif = "FOK"
+	}
+	params.Set("timeInForce", tif)
+
+	if req.ClientID != "" {
+		params.Set("newClientOrderId", req.ClientID)
+	}
+
+	respBody, err := c.doRequest(ctx, "POST", "/api/v1/spot/order", params.Encode(), "")
+	if err != nil {
+		return nil, err
+	}
+
+	type orderResp struct {
+		OrderID     string `json:"orderId"`
+		ClientID    string `json:"clientOrderId"`
+		Symbol      string `json:"symbol"`
+		Side        string `json:"side"`
+		Type        string `json:"type"`
+		Price       string `json:"price"`
+		AvgPrice    string `json:"avgPrice"`
+		OrigQty     string `json:"origQty"`
+		ExecutedQty string `json:"executedQty"`
+		Status      string `json:"status"`
+		Timestamp   int64  `json:"timestamp"`
+	}
+	var resp orderResp
+	if err := json.Unmarshal(respBody, &resp); err != nil {
+		return nil, fmt.Errorf("toobit parse spot order: %w", err)
+	}
+
+	// For market orders, poll up to 5 times (300ms apart) until status is terminal
+	if isMarket && resp.OrderID != "" {
+		for i := 0; i < 5; i++ {
+			s := resp.Status
+			if s == "FILLED" || s == "filled" || s == "CANCELLED" || s == "cancelled" || s == "REJECTED" || s == "rejected" {
+				break
+			}
+			time.Sleep(300 * time.Millisecond)
+			qp := url.Values{}
+			qp.Set("orderId", resp.OrderID)
+			qp.Set("symbol", req.Symbol)
+			body, err := c.doRequest(ctx, "GET", "/api/v1/spot/order", qp.Encode(), "")
+			if err != nil {
+				break
+			}
+			var polled orderResp
+			if err := json.Unmarshal(body, &polled); err != nil {
+				break
+			}
+			resp = polled
+		}
+	}
+
+	side := SideBuy
+	if toobitSide == "SELL" {
+		side = SideSell
+	}
+
+	// Parse quantity: prefer executedQty for filled size
+	filledSize, _ := strconv.ParseFloat(resp.ExecutedQty, 64)
+	if filledSize == 0 {
+		filledSize, _ = strconv.ParseFloat(resp.OrigQty, 64)
+	}
+
+	// Parse fill price: avgPrice is set after fill, fall back to price
+	filledPrice, _ := strconv.ParseFloat(resp.AvgPrice, 64)
+	if filledPrice == 0 {
+		filledPrice, _ = strconv.ParseFloat(resp.Price, 64)
+	}
+
+	// Map status
+	status := resp.Status
+	if resp.Status == "filled" || resp.Status == "FILLED" {
+		status = "filled"
+	} else if resp.Status == "partial" || resp.Status == "PARTIAL_FILLED" {
+		status = "partial"
+	} else if resp.Status == "cancelled" || resp.Status == "CANCELLED" {
+		status = "cancelled"
+	} else if resp.Status == "rejected" || resp.Status == "REJECTED" {
+		status = "rejected"
+	}
+
+	ts := time.UnixMilli(resp.Timestamp)
+
+	return &OrderResult{
+		OrderID:     resp.OrderID,
+		ClientID:    resp.ClientID,
+		Symbol:      resp.Symbol,
+		Side:        side,
+		FilledSize:  filledSize,
+		FilledPrice: filledPrice,
+		Status:      status,
+		Timestamp:   ts,
+		RawJSON:     string(respBody),
+	}, nil
 }
 
 func (c *ToobitClient) GetPositions(ctx context.Context) ([]Position, error) {
@@ -347,6 +765,41 @@ func (c *ToobitClient) GetBalance(ctx context.Context, currency string) (*Balanc
 		Available: 0,
 		Timestamp: time.Now(),
 	}, nil
+}
+
+func (c *ToobitClient) GetSpotBalance(ctx context.Context) (map[string]float64, error) {
+	respBody, err := c.doRequest(ctx, "GET", "/api/v1/account", "", "")
+	if err != nil {
+		return nil, err
+	}
+
+	// Toobit (Binance-compatible) returns {"balances": [...]} or bare array
+	type balItem struct {
+		Asset  string `json:"asset"`
+		Free   string `json:"free"`
+		Locked string `json:"locked"`
+	}
+	var items []balItem
+
+	// Try wrapped format first: {"balances": [...]}
+	var wrapped struct {
+		Balances []balItem `json:"balances"`
+	}
+	if err := json.Unmarshal(respBody, &wrapped); err == nil && len(wrapped.Balances) > 0 {
+		items = wrapped.Balances
+	} else if err := json.Unmarshal(respBody, &items); err != nil {
+		return nil, fmt.Errorf("toobit parse account: %w (raw: %.200s)", err, string(respBody))
+	}
+
+	balances := make(map[string]float64)
+	for _, item := range items {
+		free, _ := strconv.ParseFloat(item.Free, 64)
+		if free > 0 {
+			balances[item.Asset] = free
+		}
+	}
+
+	return balances, nil
 }
 
 // --- PriceFeed interface (WS orderbook) ---
@@ -461,6 +914,9 @@ func (c *ToobitClient) Subscribe(ctx context.Context, symbols []string) (<-chan 
 					AskPrice:  bestAsk,
 					AskSize:   askSize,
 					Timestamp: time.UnixMilli(d.Timestamp),
+				}
+				if tob.BidPrice <= 0 || tob.AskPrice <= 0 || tob.BidPrice >= tob.AskPrice {
+					continue
 				}
 				select {
 				case ch <- tob:

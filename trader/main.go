@@ -44,6 +44,10 @@ func main() {
 	exchanges := make(map[string]Exchange)
 	feeds := make(map[string]PriceFeed)
 
+	// Create context for initialization
+	initCtx, initCancel := context.WithCancel(context.Background())
+	defer initCancel()
+
 	for name, exchCfg := range cfg.Exchanges {
 		if !exchCfg.Enabled {
 			continue
@@ -77,9 +81,36 @@ func main() {
 			if exchCfg.TakerFee > 0 {
 				client.feeBps = exchCfg.TakerFee
 			}
+			if err := client.Init(initCtx); err != nil {
+				log.Warn("toobit init failed", zap.Error(err))
+			}
 			exchanges["toobit"] = client
 			feeds["toobit"] = client
 			log.Info("exchange enabled", zap.String("name", "toobit"))
+
+		case "MEXC":
+			client := NewMEXCClient(key, secret, log)
+			if exchCfg.TakerFee > 0 {
+				client.feeBps = exchCfg.TakerFee
+			}
+			if err := client.Init(initCtx); err != nil {
+				log.Warn("mexc init failed", zap.Error(err))
+			}
+			exchanges["mexc"] = client
+			feeds["mexc"] = client
+			log.Info("exchange enabled", zap.String("name", "mexc"))
+
+		case "BINGX":
+			client := NewBingXClient(key, secret, log)
+			if exchCfg.TakerFee > 0 {
+				client.feeBps = exchCfg.TakerFee
+			}
+			if err := client.Init(initCtx); err != nil {
+				log.Warn("bingx init failed", zap.Error(err))
+			}
+			exchanges["bingx"] = client
+			feeds["bingx"] = client
+			log.Info("exchange enabled", zap.String("name", "bingx"))
 
 		default:
 			log.Warn("unknown exchange in config", zap.String("name", name))

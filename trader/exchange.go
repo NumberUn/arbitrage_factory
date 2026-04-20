@@ -1,0 +1,44 @@
+package main
+
+import "context"
+
+// =============================================================================
+// Exchange is the interface every trading client must implement.
+//
+// The strategy engine talks to exchanges only through this interface.
+// Each method either places/cancels orders or queries state.
+// Market data (WS orderbook) is handled separately via PriceFeed.
+// =============================================================================
+
+// Exchange is the authenticated trading interface
+type Exchange interface {
+	// Name returns the exchange identifier ("deribit", "dydx", "bitmex")
+	Name() string
+
+	// PlaceOrder submits an order and blocks until fill/reject
+	PlaceOrder(ctx context.Context, req OrderRequest) (*OrderResult, error)
+
+	// CancelOrder cancels a single order by exchange ID
+	CancelOrder(ctx context.Context, orderID string) error
+
+	// GetPositions returns all open positions
+	GetPositions(ctx context.Context) ([]Position, error)
+
+	// GetBalance returns account balance for the given currency
+	GetBalance(ctx context.Context, currency string) (*Balance, error)
+
+	// SymbolFor converts a normalized pair ("SOL/$") to exchange-native symbol
+	// e.g. "SOL/$" → "SOL_USDC-PERPETUAL" (Deribit) or "SOLUSD" (dYdX)
+	SymbolFor(normPair string) string
+
+	// FeesBps returns taker fee in basis points
+	FeesBps() float64
+}
+
+// PriceFeed delivers real-time top-of-book updates from an exchange.
+// Each exchange client also implements this to stream its own orderbook.
+type PriceFeed interface {
+	// Subscribe starts streaming TOB for the given symbols.
+	// Updates are pushed to the returned channel.
+	Subscribe(ctx context.Context, symbols []string) (<-chan TopOfBook, error)
+}

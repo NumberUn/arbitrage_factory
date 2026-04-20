@@ -65,6 +65,18 @@ func (t *TestRunner) Run() {
 			t.testDeribit()
 		case "toobit":
 			t.testToobit()
+		case "toobit-taker":
+			t.testToobitTaker()
+		case "toobit-spot":
+			t.testToobitSpot()
+		case "bitmex-taker":
+			t.testBitMEXTaker()
+		case "dydx-taker":
+			t.testDYDXTaker()
+		case "mexc":
+			t.testMEXC()
+		case "bingx-taker":
+			t.testBingXTaker()
 		default:
 			t.log.Warn("unknown exchange", zap.String("name", exch))
 		}
@@ -660,6 +672,11 @@ func (t *TestRunner) testToobit() {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
+	// Initialize instrument info
+	if err := client.Init(ctx); err != nil {
+		t.log.Warn("[TOOBIT] Init failed", zap.Error(err))
+	}
+
 	// Test 1: Get balance
 	t.log.Info("[TOOBIT] Test 1: GetBalance")
 	balance, err := client.GetBalance(ctx, "USDT")
@@ -761,6 +778,1106 @@ func (t *TestRunner) testToobit() {
 	t.log.Info("[TOOBIT] order cancelled", zap.String("order_id", result.OrderID))
 
 	t.log.Info("========== Toobit Tests PASSED ==========")
+}
+
+// ===== MEXC Tests =====
+
+func (t *TestRunner) testMEXC() {
+	t.log.Info("========== MEXC Integration Tests ==========")
+
+	key := os.Getenv("MEXC_API_KEY")
+	secret := os.Getenv("MEXC_API_SECRET")
+	if key == "" || secret == "" {
+		t.log.Error("MEXC_API_KEY/SECRET not set, skipping")
+		return
+	}
+
+	client := NewMEXCClient(key, secret, t.log)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	// Initialize instrument info
+	if err := client.Init(ctx); err != nil {
+		t.log.Warn("[MEXC] Init failed", zap.Error(err))
+	}
+
+	// Test 1: Get balance
+	t.log.Info("[MEXC] Test 1: GetBalance")
+	balance, err := client.GetBalance(ctx, "USDT")
+	if err != nil {
+		t.log.Error("[MEXC] GetBalance failed", zap.Error(err))
+		// Don't return — balance might be 0 or deposit pending, try other tests
+	} else {
+		t.log.Info("[MEXC] balance",
+			zap.String("currency", balance.Currency),
+			zap.Float64("total", balance.Total),
+			zap.Float64("available", balance.Available),
+		)
+	}
+
+	// Test 2: Get positions
+	t.log.Info("[MEXC] Test 2: GetPositions")
+	positions, err := client.GetPositions(ctx)
+	if err != nil {
+		t.log.Error("[MEXC] GetPositions failed", zap.Error(err))
+	} else {
+		t.log.Info("[MEXC] positions", zap.Int("count", len(positions)))
+		for _, p := range positions {
+			t.log.Info("[MEXC] position",
+				zap.String("symbol", p.Symbol),
+				zap.String("side", string(p.Side)),
+				zap.Float64("size", p.Size),
+			)
+		}
+	}
+
+	// Test 3: WS orderbook — subscribe to BTC_USDT, ETH_USDT, SOL_USDT depth, wait for at least 3 updates
+	t.log.Info("[MEXC] Test 3: WS orderbook (BTC_USDT, ETH_USDT, SOL_USDT)")
+	wsCtx, wsCancel := context.WithTimeout(ctx, 10*time.Second)
+	defer wsCancel()
+
+	tobCh, err := client.Subscribe(wsCtx, []string{"BTC_USDT", "ETH_USDT", "SOL_USDT"})
+	if err != nil {
+		t.log.Error("[MEXC] WS subscribe failed", zap.Error(err))
+		return
+	}
+
+	updates := 0
+	for tob := range tobCh {
+		updates++
+		t.log.Info("[MEXC] TOB update",
+			zap.String("symbol", tob.Symbol),
+			zap.Float64("bid", tob.BidPrice),
+			zap.Float64("ask", tob.AskPrice),
+			zap.Float64("bid_size", tob.BidSize),
+			zap.Float64("ask_size", tob.AskSize),
+		)
+		if updates >= 3 {
+			break
+		}
+	}
+	t.log.Info("[MEXC] WS orderbook done", zap.Int("updates_received", updates))
+
+	if updates == 0 {
+		t.log.Warn("[MEXC] no TOB updates received")
+	}
+
+	// Test 4+5: Place limit order + cancel (only if we have balance)
+	if balance == nil || balance.Available <= 0 {
+		t.log.Info("[MEXC] Skipping order tests (no available balance)")
+		t.log.Info("========== MEXC Tests Complete ==========")
+		return
+	}
+
+	t.log.Info("[MEXC] Test 4: Place limit order (far from market)")
+	// Price far below BTC market — will never fill
+	limitPrice := 30000.0
+
+	orderReq := OrderRequest{
+		Symbol:      "BTC_USDT",
+		Side:        SideBuy,
+		Type:        OrderTypeLimit,
+		Size:        0.001,
+		Price:       limitPrice,
+		TimeInForce: TifGTC,
+		ClientID:    fmt.Sprintf("test_%d", time.Now().UnixMilli()),
+	}
+
+	result, err := client.PlaceOrder(ctx, orderReq)
+	if err != nil {
+		t.log.Error("[MEXC] PlaceOrder failed", zap.Error(err))
+		t.log.Info("========== MEXC Tests Complete (order failed) ==========")
+		return
+	}
+	t.log.Info("[MEXC] order placed",
+		zap.String("order_id", result.OrderID),
+		zap.String("status", result.Status),
+		zap.String("client_id", result.ClientID),
+	)
+
+	// Test 5: Cancel order
+	t.log.Info("[MEXC] Test 5: CancelOrder")
+	err = client.CancelOrder(ctx, result.OrderID)
+	if err != nil {
+		t.log.Error("[MEXC] CancelOrder failed", zap.Error(err))
+		t.log.Info("========== MEXC Tests Complete (cancel failed) ==========")
+		return
+	}
+	t.log.Info("[MEXC] order cancelled", zap.String("order_id", result.OrderID))
+
+	t.log.Info("========== MEXC Tests PASSED ==========")
+}
+
+// ===== Toobit Taker Round-Trip Tests =====
+
+func (t *TestRunner) testToobitTaker() {
+	t.log.Info("========== Toobit Taker Round-Trip Tests ==========")
+
+	key := os.Getenv("TOOBIT_API_KEY")
+	secret := os.Getenv("TOOBIT_API_SECRET")
+	if key == "" || secret == "" {
+		t.log.Error("TOOBIT_API_KEY/SECRET not set, skipping")
+		return
+	}
+
+	client := NewToobitClient(key, secret, t.log)
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+
+	// Initialize instrument info
+	if err := client.Init(ctx); err != nil {
+		t.log.Warn("[TOOBIT-TAKER] Init failed", zap.Error(err))
+	}
+
+	// Define test pairs: BTC=0.001, ETH=0.01, SOL=1.0 (base asset units)
+	pairs := []struct {
+		symbol   string
+		size     float64
+		display  string
+	}{
+		{"BTCUSDT", 0.001, "BTC/$"},
+		{"ETHUSDT", 0.01, "ETH/$"},
+		{"SOLUSDT", 1.0, "SOL/$"},
+	}
+
+	pass := 0
+	fail := 0
+	ts := time.Now().UnixMilli()
+
+	for _, pair := range pairs {
+		// Subscribe to WS and get mid price with 10s timeout
+		wsCtx, wsCancel := context.WithTimeout(ctx, 10*time.Second)
+		tobCh, err := client.Subscribe(wsCtx, []string{pair.symbol})
+		if err != nil {
+			t.log.Error("[TOOBIT-TAKER] WS subscribe failed",
+				zap.String("pair", pair.display),
+				zap.Error(err))
+			wsCancel()
+			fail++
+			continue
+		}
+
+		var mid float64
+		priceOK := false
+		for tob := range tobCh {
+			if tob.BidPrice > 0 && tob.AskPrice > 0 {
+				mid = (tob.BidPrice + tob.AskPrice) / 2
+				priceOK = true
+				break
+			}
+		}
+		wsCancel()
+
+		if !priceOK {
+			t.log.Error("[TOOBIT-TAKER] no price data within timeout",
+				zap.String("pair", pair.display))
+			fail++
+			continue
+		}
+
+		t.log.Info("[TOOBIT-TAKER] pair subscription",
+			zap.String("pair", pair.display),
+			zap.Float64("mid", mid))
+
+		// Place MARKET BUY IOC
+		buyReq := OrderRequest{
+			Symbol:      pair.symbol,
+			Side:        SideBuy,
+			Type:        OrderTypeMarket,
+			Size:        pair.size,
+			TimeInForce: TifIOC,
+			ClientID:    fmt.Sprintf("taker_buy_%s_%d", pair.display, ts),
+		}
+
+		buyResult, err := client.PlaceOrder(ctx, buyReq)
+		if err != nil {
+			t.log.Error("[TOOBIT-TAKER RESULT]",
+				zap.String("pair", pair.display),
+				zap.String("leg", "buy"),
+				zap.String("status", "FAIL"),
+				zap.Error(err))
+			fail++
+			continue
+		}
+
+		buyFillPrice := buyResult.FilledPrice
+		buyStatus := buyResult.Status
+
+		// Sleep 500ms
+		time.Sleep(500 * time.Millisecond)
+
+		// Place MARKET SELL IOC (close position, ReduceOnly=true)
+		sellReq := OrderRequest{
+			Symbol:      pair.symbol,
+			Side:        SideSell,
+			Type:        OrderTypeMarket,
+			Size:        pair.size,
+			TimeInForce: TifIOC,
+			ReduceOnly:  true,
+			ClientID:    fmt.Sprintf("taker_sell_%s_%d", pair.display, ts),
+		}
+
+		sellResult, err := client.PlaceOrder(ctx, sellReq)
+		if err != nil {
+			t.log.Error("[TOOBIT-TAKER RESULT]",
+				zap.String("pair", pair.display),
+				zap.String("leg", "sell"),
+				zap.String("status", "FAIL"),
+				zap.Error(err))
+
+			// Check positions to see if we're stuck with an open position
+			positions, err := client.GetPositions(ctx)
+			if err != nil {
+				t.log.Warn("[TOOBIT-TAKER] GetPositions failed after sell error",
+					zap.String("pair", pair.display),
+					zap.Error(err))
+			} else {
+				for _, pos := range positions {
+					if pos.Symbol == restFuturesSymbol(pair.symbol) && pos.Size > 0 {
+						t.log.Warn("[TOOBIT-TAKER] position still open after sell error",
+							zap.String("pair", pair.display),
+							zap.String("symbol", pos.Symbol),
+							zap.Float64("size", pos.Size))
+					}
+				}
+			}
+
+			fail++
+			continue
+		}
+
+		sellFillPrice := sellResult.FilledPrice
+		sellStatus := sellResult.Status
+
+		// Sleep 500ms
+		time.Sleep(500 * time.Millisecond)
+
+		// GetPositions to verify no open position
+		positions, err := client.GetPositions(ctx)
+		if err != nil {
+			t.log.Warn("[TOOBIT-TAKER] GetPositions failed",
+				zap.String("pair", pair.display),
+				zap.Error(err))
+		}
+
+		positionClean := true
+		for _, pos := range positions {
+			if pos.Symbol == restFuturesSymbol(pair.symbol) && pos.Size > 0 {
+				positionClean = false
+				t.log.Warn("[TOOBIT-TAKER] position not closed",
+					zap.String("pair", pair.display),
+					zap.String("symbol", pos.Symbol),
+					zap.Float64("size", pos.Size))
+				break
+			}
+		}
+
+		// Compute slippage metrics
+		buySlippageBps := (buyFillPrice - mid) / mid * 10000
+		sellSlippageBps := (mid - sellFillPrice) / mid * 10000
+		rtCostBps := buySlippageBps + sellSlippageBps
+
+		// Log result
+		t.log.Info("[TOOBIT-TAKER RESULT]",
+			zap.String("pair", pair.display),
+			zap.Float64("mid", mid),
+			zap.Float64("buy_fill", buyFillPrice),
+			zap.Float64("sell_fill", sellFillPrice),
+			zap.Float64("buy_slip_bps", buySlippageBps),
+			zap.Float64("sell_slip_bps", sellSlippageBps),
+			zap.Float64("rt_cost_bps", rtCostBps),
+			zap.String("buy_status", buyStatus),
+			zap.String("sell_status", sellStatus),
+			zap.Bool("position_clean", positionClean))
+
+		// Determine if cycle passed
+		if buyStatus == "filled" && sellStatus == "filled" && positionClean {
+			pass++
+		} else {
+			fail++
+		}
+	}
+
+	t.log.Info("[TOOBIT-TAKER SUMMARY]",
+		zap.Int("total", len(pairs)),
+		zap.Int("pass", pass),
+		zap.Int("fail", fail))
+
+	t.log.Info("========== Toobit Taker Tests Complete ==========")
+}
+
+// ===== Toobit Spot Round-Trip Tests =====
+
+func (t *TestRunner) testToobitSpot() {
+	t.log.Info("========== Toobit Spot Round-Trip Tests ==========")
+
+	key := os.Getenv("TOOBIT_API_KEY")
+	secret := os.Getenv("TOOBIT_API_SECRET")
+	if key == "" || secret == "" {
+		t.log.Error("TOOBIT_API_KEY/SECRET not set, skipping")
+		return
+	}
+
+	client := NewToobitClient(key, secret, t.log)
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+
+	// Initialize instrument info
+	if err := client.Init(ctx); err != nil {
+		t.log.Warn("[TOOBIT-SPOT] Init failed", zap.Error(err))
+	}
+
+	// Get spot balance
+	t.log.Info("[TOOBIT-SPOT] Test 1: GetSpotBalance")
+	balances, err := client.GetSpotBalance(ctx)
+	if err != nil {
+		t.log.Error("[TOOBIT-SPOT] GetSpotBalance failed", zap.Error(err))
+		return
+	}
+
+	// Log all non-zero assets
+	t.log.Info("[TOOBIT-SPOT] spot balances")
+	for asset, free := range balances {
+		t.log.Info("[TOOBIT-SPOT] asset balance",
+			zap.String("asset", asset),
+			zap.Float64("free", free))
+	}
+
+	// Cleanup: if ETH balance > 0.001, sell it first (leftover from a previous failed run)
+	if ethBalance := balances["ETH"]; ethBalance > 0.001 {
+		t.log.Warn("[TOOBIT-SPOT] Cleanup: selling leftover ETH", zap.Float64("eth", ethBalance))
+		cleanCtx, cleanCancel := context.WithTimeout(ctx, 20*time.Second)
+		cleanCh, err := client.Subscribe(cleanCtx, []string{"ETHUSDT"})
+		var cleanMid float64
+		if err == nil {
+			for tob := range cleanCh {
+				if tob.BidPrice > 0 {
+					cleanMid = (tob.BidPrice + tob.AskPrice) / 2
+					break
+				}
+			}
+		}
+		cleanCancel()
+		if cleanMid > 0 {
+			cleanSize := math.Floor(ethBalance*10000) / 10000
+			cleanReq := OrderRequest{
+				Symbol:      "ETHUSDT",
+				Side:        SideSell,
+				Type:        OrderTypeMarket,
+				Size:        cleanSize,
+				Price:       math.Round(cleanMid*0.99*100) / 100,
+				TimeInForce: TifIOC,
+				ClientID:    fmt.Sprintf("spot_cleanup_%d", time.Now().UnixMilli()),
+			}
+			_, err = client.PlaceSpotOrder(ctx, cleanReq)
+			if err != nil {
+				t.log.Warn("[TOOBIT-SPOT] Cleanup sell failed", zap.Error(err))
+			} else {
+				t.log.Info("[TOOBIT-SPOT] Cleanup sell placed")
+			}
+			time.Sleep(1 * time.Second)
+			// Refresh balances
+			balances, err = client.GetSpotBalance(ctx)
+			if err != nil {
+				t.log.Error("[TOOBIT-SPOT] GetSpotBalance after cleanup failed", zap.Error(err))
+				return
+			}
+		}
+	}
+
+	// Check USDT balance >= $10
+	usdtBalance := balances["USDT"]
+	if usdtBalance < 10.0 {
+		t.log.Error("[TOOBIT-SPOT] insufficient USDT balance",
+			zap.Float64("balance", usdtBalance),
+			zap.String("required", "$10.00"))
+		t.log.Info("========== Toobit Spot Tests SKIPPED (insufficient balance) ==========")
+		return
+	}
+
+	// Get mid price for ETH/USDT via WS
+	t.log.Info("[TOOBIT-SPOT] Test 2: Subscribe to ETH/USDT price feed")
+	wsCtx, wsCancel := context.WithTimeout(ctx, 10*time.Second)
+	tobCh, err := client.Subscribe(wsCtx, []string{"ETHUSDT"})
+	if err != nil {
+		t.log.Error("[TOOBIT-SPOT] WS subscribe failed", zap.Error(err))
+		wsCancel()
+		t.log.Info("========== Toobit Spot Tests SKIPPED (WS failed) ==========")
+		return
+	}
+
+	var midPrice float64
+	priceOK := false
+	for tob := range tobCh {
+		if tob.BidPrice > 0 && tob.AskPrice > 0 {
+			midPrice = (tob.BidPrice + tob.AskPrice) / 2
+			priceOK = true
+			break
+		}
+	}
+	wsCancel()
+
+	if !priceOK {
+		t.log.Error("[TOOBIT-SPOT] no price data within timeout")
+		t.log.Info("========== Toobit Spot Tests SKIPPED (no price) ==========")
+		return
+	}
+
+	t.log.Info("[TOOBIT-SPOT] ETH/USDT mid price", zap.Float64("mid", midPrice))
+
+	// Calculate ETH buy size: $10 / mid price, rounded to 4 decimals (safely above $5 min notional)
+	buySize := 10.0 / midPrice
+	buySize = math.Round(buySize*10000) / 10000
+
+	t.log.Info("[TOOBIT-SPOT] Test 3: Place market BUY",
+		zap.Float64("size_eth", buySize),
+		zap.Float64("notional_usd", buySize*midPrice))
+
+	// Place MARKET BUY as aggressive LIMIT+IOC: price=mid*1.01 ensures fill above ask
+	buyReq := OrderRequest{
+		Symbol:      "ETHUSDT",
+		Side:        SideBuy,
+		Type:        OrderTypeMarket,
+		Size:        buySize,
+		Price:       math.Round(midPrice*1.01*100) / 100,
+		TimeInForce: TifIOC,
+		ClientID:    fmt.Sprintf("spot_buy_%d", time.Now().UnixMilli()),
+	}
+
+	buyResult, err := client.PlaceSpotOrder(ctx, buyReq)
+	if err != nil {
+		t.log.Error("[TOOBIT-SPOT] PlaceSpotOrder (buy) failed", zap.Error(err))
+		t.log.Info("========== Toobit Spot Tests SKIPPED (buy failed) ==========")
+		return
+	}
+
+	buyFillPrice := buyResult.FilledPrice
+	buyStatus := buyResult.Status
+
+	t.log.Info("[TOOBIT-SPOT] buy order result",
+		zap.String("order_id", buyResult.OrderID),
+		zap.Float64("filled_price", buyFillPrice),
+		zap.String("status", buyStatus))
+
+	// Wait 1 second
+	time.Sleep(1 * time.Second)
+
+	// Sell amount = filled size less 0.1% fee buffer (fees deducted from received ETH)
+	sellSize := math.Floor(buyResult.FilledSize*0.999*10000) / 10000
+	if sellSize <= 0 {
+		sellSize = buySize
+	}
+
+	// Place MARKET SELL (sell what we bought)
+	t.log.Info("[TOOBIT-SPOT] Test 4: Place market SELL",
+		zap.Float64("size_eth", sellSize))
+
+	// Place MARKET SELL as aggressive LIMIT+IOC: price=mid*0.99 ensures fill below bid
+	sellReq := OrderRequest{
+		Symbol:      "ETHUSDT",
+		Side:        SideSell,
+		Type:        OrderTypeMarket,
+		Size:        sellSize,
+		Price:       math.Round(midPrice*0.99*100) / 100,
+		TimeInForce: TifIOC,
+		ClientID:    fmt.Sprintf("spot_sell_%d", time.Now().UnixMilli()),
+	}
+
+	sellResult, err := client.PlaceSpotOrder(ctx, sellReq)
+	if err != nil {
+		t.log.Error("[TOOBIT-SPOT] PlaceSpotOrder (sell) failed", zap.Error(err))
+		t.log.Info("========== Toobit Spot Tests SKIPPED (sell failed) ==========")
+		return
+	}
+
+	sellFillPrice := sellResult.FilledPrice
+	sellStatus := sellResult.Status
+
+	t.log.Info("[TOOBIT-SPOT] sell order result",
+		zap.String("order_id", sellResult.OrderID),
+		zap.Float64("filled_price", sellFillPrice),
+		zap.String("status", sellStatus))
+
+	// Wait 1 second
+	time.Sleep(1 * time.Second)
+
+	// Check final spot balance
+	t.log.Info("[TOOBIT-SPOT] Test 5: Verify final balance")
+	finalBalances, err := client.GetSpotBalance(ctx)
+	if err != nil {
+		t.log.Warn("[TOOBIT-SPOT] GetSpotBalance failed after round trip", zap.Error(err))
+	}
+	if finalBalances != nil {
+		finalUSDT := finalBalances["USDT"]
+		finalETH := finalBalances["ETH"]
+		t.log.Info("[TOOBIT-SPOT] final balances",
+			zap.Float64("usdt", finalUSDT),
+			zap.Float64("eth", finalETH))
+	}
+
+	// Calculate slippage metrics
+	buySlippageBps := (buyFillPrice - midPrice) / midPrice * 10000
+	sellSlippageBps := (midPrice - sellFillPrice) / midPrice * 10000
+	rtCostBps := buySlippageBps + sellSlippageBps
+
+	// Log RESULT line
+	t.log.Info("[TOOBIT-SPOT RESULT]",
+		zap.String("symbol", "ETH/USDT"),
+		zap.Float64("mid", midPrice),
+		zap.Float64("buy_fill", buyFillPrice),
+		zap.Float64("sell_fill", sellFillPrice),
+		zap.Float64("buy_slip_bps", buySlippageBps),
+		zap.Float64("sell_slip_bps", sellSlippageBps),
+		zap.Float64("rt_cost_bps", rtCostBps),
+		zap.String("buy_status", buyStatus),
+		zap.String("sell_status", sellStatus))
+
+	t.log.Info("========== Toobit Spot Tests Complete ==========")
+}
+
+// ===== BitMEX Taker Round-Trip Tests =====
+
+func (t *TestRunner) testBitMEXTaker() {
+	t.log.Info("========== BitMEX Taker Round-Trip Tests ==========")
+
+	key := os.Getenv("BITMEX_API_KEY")
+	secret := os.Getenv("BITMEX_API_SECRET")
+	if key == "" || secret == "" {
+		t.log.Error("BITMEX_API_KEY/SECRET not set, skipping")
+		return
+	}
+
+	client := NewBitMEXClient(key, secret, 7.5, nil, t.log)
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+
+	// Get XBTUSD instrument info
+	instrument, err := bitmexGetInstrument(ctx, "XBTUSD")
+	if err != nil {
+		t.log.Error("[BITMEX-TAKER] fetch instrument failed", zap.Error(err))
+		return
+	}
+	t.log.Info("[BITMEX-TAKER] XBTUSD instrument",
+		zap.Float64("lotSize", instrument.LotSize),
+		zap.Float64("tickSize", instrument.TickSize),
+		zap.Float64("lastPrice", instrument.LastPrice))
+
+	// Size: max(lotSize, 100) contracts — 100 contracts = ~$100 notional at 100x
+	orderSize := instrument.LotSize
+	if orderSize < 100 {
+		orderSize = 100
+	}
+
+	// Subscribe to WS and get mid price
+	wsCtx, wsCancel := context.WithTimeout(ctx, 10*time.Second)
+	tobCh, err := client.Subscribe(wsCtx, []string{"XBTUSD"})
+	if err != nil {
+		t.log.Error("[BITMEX-TAKER] WS subscribe failed", zap.Error(err))
+		wsCancel()
+		return
+	}
+
+	var mid float64
+	priceOK := false
+	for tob := range tobCh {
+		if tob.BidPrice > 0 && tob.AskPrice > 0 {
+			mid = (tob.BidPrice + tob.AskPrice) / 2
+			priceOK = true
+			break
+		}
+	}
+	wsCancel()
+
+	if !priceOK {
+		t.log.Error("[BITMEX-TAKER] no price data within timeout")
+		return
+	}
+
+	t.log.Info("[BITMEX-TAKER] XBTUSD subscription",
+		zap.Float64("mid", mid))
+
+	// Place MARKET BUY
+	buyReq := OrderRequest{
+		Symbol:      "XBTUSD",
+		Side:        SideBuy,
+		Type:        OrderTypeMarket,
+		Size:        orderSize,
+		ClientID:    fmt.Sprintf("bitmex_buy_%d", time.Now().UnixMilli()),
+	}
+
+	buyResult, err := client.PlaceOrder(ctx, buyReq)
+	if err != nil {
+		t.log.Error("[BITMEX-TAKER RESULT]",
+			zap.String("status", "FAIL"),
+			zap.String("leg", "buy"),
+			zap.Error(err))
+		return
+	}
+
+	buyFillPrice := buyResult.FilledPrice
+	buyStatus := buyResult.Status
+
+	t.log.Info("[BITMEX-TAKER] buy order result",
+		zap.String("order_id", buyResult.OrderID),
+		zap.Float64("filled_price", buyFillPrice),
+		zap.String("status", buyStatus))
+
+	// Sleep 500ms
+	time.Sleep(500 * time.Millisecond)
+
+	// Place MARKET SELL (close position)
+	sellReq := OrderRequest{
+		Symbol:      "XBTUSD",
+		Side:        SideSell,
+		Type:        OrderTypeMarket,
+		Size:        orderSize,
+		ClientID:    fmt.Sprintf("bitmex_sell_%d", time.Now().UnixMilli()),
+	}
+
+	sellResult, err := client.PlaceOrder(ctx, sellReq)
+	if err != nil {
+		t.log.Error("[BITMEX-TAKER RESULT]",
+			zap.String("status", "FAIL"),
+			zap.String("leg", "sell"),
+			zap.Error(err))
+
+		// Check positions
+		positions, err := client.GetPositions(ctx)
+		if err != nil {
+			t.log.Warn("[BITMEX-TAKER] GetPositions failed after sell error", zap.Error(err))
+		} else {
+			for _, pos := range positions {
+				if pos.Symbol == "XBTUSD" && pos.Size > 0 {
+					t.log.Warn("[BITMEX-TAKER] position still open after sell error",
+						zap.String("symbol", pos.Symbol),
+						zap.Float64("size", pos.Size))
+				}
+			}
+		}
+		return
+	}
+
+	sellFillPrice := sellResult.FilledPrice
+	sellStatus := sellResult.Status
+
+	t.log.Info("[BITMEX-TAKER] sell order result",
+		zap.String("order_id", sellResult.OrderID),
+		zap.Float64("filled_price", sellFillPrice),
+		zap.String("status", sellStatus))
+
+	// Sleep 500ms
+	time.Sleep(500 * time.Millisecond)
+
+	// Verify no open position
+	positions, err := client.GetPositions(ctx)
+	if err != nil {
+		t.log.Warn("[BITMEX-TAKER] GetPositions failed", zap.Error(err))
+	}
+
+	positionClean := true
+	for _, pos := range positions {
+		if pos.Symbol == "XBTUSD" && pos.Size > 0 {
+			positionClean = false
+			t.log.Warn("[BITMEX-TAKER] position not closed",
+				zap.String("symbol", pos.Symbol),
+				zap.Float64("size", pos.Size))
+			break
+		}
+	}
+
+	// Compute slippage metrics
+	buySlippageBps := (buyFillPrice - mid) / mid * 10000
+	sellSlippageBps := (mid - sellFillPrice) / mid * 10000
+	rtCostBps := buySlippageBps + sellSlippageBps
+
+	// Log result
+	t.log.Info("[BITMEX-TAKER RESULT]",
+		zap.String("symbol", "BTC/USD"),
+		zap.Float64("mid", mid),
+		zap.Float64("buy_fill", buyFillPrice),
+		zap.Float64("sell_fill", sellFillPrice),
+		zap.Float64("buy_slip_bps", buySlippageBps),
+		zap.Float64("sell_slip_bps", sellSlippageBps),
+		zap.Float64("rt_cost_bps", rtCostBps),
+		zap.String("buy_status", buyStatus),
+		zap.String("sell_status", sellStatus),
+		zap.Bool("position_clean", positionClean))
+
+	t.log.Info("========== BitMEX Taker Tests Complete ==========")
+}
+
+// ===== dYdX Taker Round-Trip Tests =====
+
+func (t *TestRunner) testDYDXTaker() {
+	t.log.Info("========== dYdX Taker Round-Trip Tests ==========")
+
+	address := os.Getenv("DYDX_ADDRESS")
+	relayURL := os.Getenv("DYDX_RELAY_URL")
+	if address == "" {
+		t.log.Error("DYDX_ADDRESS not set, skipping")
+		return
+	}
+
+	if relayURL == "" {
+		t.log.Info("[DYDX-TAKER] relay not configured, skipping taker test")
+		return
+	}
+
+	client := NewDYDXClient(address, 0, relayURL, 5.0, nil, t.log)
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+
+	// Subscribe to BTC-USD and get mid price
+	wsCtx, wsCancel := context.WithTimeout(ctx, 10*time.Second)
+	tobCh, err := client.Subscribe(wsCtx, []string{"BTC-USD"})
+	if err != nil {
+		t.log.Error("[DYDX-TAKER] WS subscribe failed", zap.Error(err))
+		wsCancel()
+		return
+	}
+
+	var mid float64
+	priceOK := false
+	for tob := range tobCh {
+		if tob.BidPrice > 0 && tob.AskPrice > 0 {
+			mid = (tob.BidPrice + tob.AskPrice) / 2
+			priceOK = true
+			break
+		}
+	}
+	wsCancel()
+
+	if !priceOK {
+		t.log.Error("[DYDX-TAKER] no price data within timeout")
+		return
+	}
+
+	t.log.Info("[DYDX-TAKER] BTC-USD subscription",
+		zap.Float64("mid", mid))
+
+	// Size: 0.001 BTC, or 0.0001 BTC if 0.001 * mid > $100
+	size := 0.001
+	notional := size * mid
+	if notional > 100 {
+		size = 0.0001
+		t.log.Warn("[DYDX-TAKER] reducing size to 0.0001 BTC due to high notional",
+			zap.Float64("notional", notional))
+	}
+
+	// Place MARKET BUY IOC
+	buyReq := OrderRequest{
+		Symbol:      "BTC-USD",
+		Side:        SideBuy,
+		Type:        OrderTypeMarket,
+		Size:        size,
+		TimeInForce: TifIOC,
+		ClientID:    fmt.Sprintf("dydx_buy_%d", time.Now().UnixMilli()),
+	}
+
+	buyResult, err := client.PlaceOrder(ctx, buyReq)
+	if err != nil {
+		t.log.Error("[DYDX-TAKER RESULT]",
+			zap.String("status", "FAIL"),
+			zap.String("leg", "buy"),
+			zap.Error(err))
+		return
+	}
+
+	buyFillPrice := buyResult.FilledPrice
+	buyStatus := buyResult.Status
+
+	t.log.Info("[DYDX-TAKER] buy order result",
+		zap.String("order_id", buyResult.OrderID),
+		zap.Float64("filled_price", buyFillPrice),
+		zap.String("status", buyStatus))
+
+	// Sleep 500ms
+	time.Sleep(500 * time.Millisecond)
+
+	// Place MARKET SELL IOC (ReduceOnly=true to close position)
+	sellReq := OrderRequest{
+		Symbol:      "BTC-USD",
+		Side:        SideSell,
+		Type:        OrderTypeMarket,
+		Size:        size,
+		TimeInForce: TifIOC,
+		ReduceOnly:  true,
+		ClientID:    fmt.Sprintf("dydx_sell_%d", time.Now().UnixMilli()),
+	}
+
+	sellResult, err := client.PlaceOrder(ctx, sellReq)
+	if err != nil {
+		t.log.Error("[DYDX-TAKER RESULT]",
+			zap.String("status", "FAIL"),
+			zap.String("leg", "sell"),
+			zap.Error(err))
+
+		// Check positions
+		positions, err := client.GetPositions(ctx)
+		if err != nil {
+			t.log.Warn("[DYDX-TAKER] GetPositions failed after sell error", zap.Error(err))
+		} else {
+			for _, pos := range positions {
+				if pos.Symbol == "BTC-USD" && pos.Size > 0 {
+					t.log.Warn("[DYDX-TAKER] position still open after sell error",
+						zap.String("symbol", pos.Symbol),
+						zap.Float64("size", pos.Size))
+				}
+			}
+		}
+		return
+	}
+
+	sellFillPrice := sellResult.FilledPrice
+	sellStatus := sellResult.Status
+
+	t.log.Info("[DYDX-TAKER] sell order result",
+		zap.String("order_id", sellResult.OrderID),
+		zap.Float64("filled_price", sellFillPrice),
+		zap.String("status", sellStatus))
+
+	// Sleep 500ms
+	time.Sleep(500 * time.Millisecond)
+
+	// Verify no open position
+	positions, err := client.GetPositions(ctx)
+	if err != nil {
+		t.log.Warn("[DYDX-TAKER] GetPositions failed", zap.Error(err))
+	}
+
+	positionClean := true
+	for _, pos := range positions {
+		if pos.Symbol == "BTC-USD" && pos.Size > 0 {
+			positionClean = false
+			t.log.Warn("[DYDX-TAKER] position not closed",
+				zap.String("symbol", pos.Symbol),
+				zap.Float64("size", pos.Size))
+			break
+		}
+	}
+
+	// Compute slippage metrics
+	buySlippageBps := (buyFillPrice - mid) / mid * 10000
+	sellSlippageBps := (mid - sellFillPrice) / mid * 10000
+	rtCostBps := buySlippageBps + sellSlippageBps
+
+	// Log result
+	t.log.Info("[DYDX-TAKER RESULT]",
+		zap.String("symbol", "BTC/USD"),
+		zap.Float64("mid", mid),
+		zap.Float64("buy_fill", buyFillPrice),
+		zap.Float64("sell_fill", sellFillPrice),
+		zap.Float64("buy_slip_bps", buySlippageBps),
+		zap.Float64("sell_slip_bps", sellSlippageBps),
+		zap.Float64("rt_cost_bps", rtCostBps),
+		zap.String("buy_status", buyStatus),
+		zap.String("sell_status", sellStatus),
+		zap.Bool("position_clean", positionClean))
+
+	t.log.Info("========== dYdX Taker Tests Complete ==========")
+}
+
+// ===== BingX Taker Round-Trip Tests =====
+
+func (t *TestRunner) testBingXTaker() {
+	t.log.Info("========== BingX Taker Round-Trip Tests ==========")
+
+	key := os.Getenv("BINGX_API_KEY")
+	secret := os.Getenv("BINGX_API_SECRET")
+	if key == "" || secret == "" {
+		t.log.Error("BINGX_API_KEY/SECRET not set, skipping")
+		return
+	}
+
+	client := NewBingXClient(key, secret, t.log)
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+
+	// Initialize instrument info
+	if err := client.Init(ctx); err != nil {
+		t.log.Warn("[BINGX-TAKER] Init failed", zap.Error(err))
+	}
+
+	// Get balance
+	t.log.Info("[BINGX-TAKER] Test 1: GetBalance")
+	balance, err := client.GetBalance(ctx, "USDT")
+	if err != nil {
+		t.log.Error("[BINGX-TAKER] GetBalance failed", zap.Error(err))
+		return
+	}
+	t.log.Info("[BINGX-TAKER] balance",
+		zap.String("currency", balance.Currency),
+		zap.Float64("total", balance.Total),
+		zap.Float64("available", balance.Available),
+	)
+
+	// Subscribe to ETH-USDT for mid price
+	t.log.Info("[BINGX-TAKER] Test 2: Subscribe to ETH-USDT")
+	wsCtx, wsCancel := context.WithTimeout(ctx, 10*time.Second)
+	tobCh, err := client.Subscribe(wsCtx, []string{"ETH-USDT"})
+	if err != nil {
+		t.log.Error("[BINGX-TAKER] WS subscribe failed", zap.Error(err))
+		wsCancel()
+		return
+	}
+
+	var mid float64
+	priceOK := false
+	for tob := range tobCh {
+		if tob.BidPrice > 0 && tob.AskPrice > 0 {
+			mid = (tob.BidPrice + tob.AskPrice) / 2
+			priceOK = true
+			break
+		}
+	}
+	wsCancel()
+
+	if !priceOK {
+		t.log.Error("[BINGX-TAKER] no price data within timeout")
+		return
+	}
+
+	t.log.Info("[BINGX-TAKER] price subscription",
+		zap.Float64("mid", mid))
+
+	// Calculate size: ~$10 worth of ETH
+	// If ETH is $2000, then size = 10 / 2000 = 0.005 ETH
+	size := 10.0 / mid
+	if size < 0.001 {
+		size = 0.001
+	}
+
+	// Place MARKET BUY IOC
+	t.log.Info("[BINGX-TAKER] Test 3: Place market BUY")
+	buyReq := OrderRequest{
+		Symbol:      "ETH-USDT",
+		Side:        SideBuy,
+		Type:        OrderTypeMarket,
+		Size:        size,
+		TimeInForce: TifIOC,
+		ClientID:    fmt.Sprintf("bingx_buy_%d", time.Now().UnixMilli()),
+	}
+
+	buyResult, err := client.PlaceOrder(ctx, buyReq)
+	if err != nil {
+		t.log.Error("[BINGX-TAKER RESULT]",
+			zap.String("pair", "ETH/$"),
+			zap.String("leg", "buy"),
+			zap.String("status", "FAIL"),
+			zap.Error(err))
+		return
+	}
+
+	buyFillPrice := buyResult.FilledPrice
+	buyStatus := buyResult.Status
+
+	t.log.Info("[BINGX-TAKER] buy order placed",
+		zap.String("order_id", buyResult.OrderID),
+		zap.String("status", buyStatus),
+		zap.Float64("fill_price", buyFillPrice),
+	)
+
+	// Sleep 1s
+	time.Sleep(1 * time.Second)
+
+	// Place MARKET SELL IOC (close position, ReduceOnly=true)
+	t.log.Info("[BINGX-TAKER] Test 4: Place market SELL")
+	sellReq := OrderRequest{
+		Symbol:      "ETH-USDT",
+		Side:        SideSell,
+		Type:        OrderTypeMarket,
+		Size:        size,
+		TimeInForce: TifIOC,
+		ReduceOnly:  true,
+		ClientID:    fmt.Sprintf("bingx_sell_%d", time.Now().UnixMilli()),
+	}
+
+	sellResult, err := client.PlaceOrder(ctx, sellReq)
+	if err != nil {
+		t.log.Error("[BINGX-TAKER RESULT]",
+			zap.String("pair", "ETH/$"),
+			zap.String("leg", "sell"),
+			zap.String("status", "FAIL"),
+			zap.Error(err))
+
+		// Check positions to see if we're stuck
+		positions, err := client.GetPositions(ctx)
+		if err != nil {
+			t.log.Warn("[BINGX-TAKER] GetPositions failed after sell error", zap.Error(err))
+		} else {
+			for _, pos := range positions {
+				if pos.Symbol == "ETH-USDT" && pos.Size > 0 {
+					t.log.Warn("[BINGX-TAKER] position still open after sell error",
+						zap.String("symbol", pos.Symbol),
+						zap.Float64("size", pos.Size))
+				}
+			}
+		}
+		return
+	}
+
+	sellFillPrice := sellResult.FilledPrice
+	sellStatus := sellResult.Status
+
+	t.log.Info("[BINGX-TAKER] sell order placed",
+		zap.String("order_id", sellResult.OrderID),
+		zap.String("status", sellStatus),
+		zap.Float64("fill_price", sellFillPrice),
+	)
+
+	// Sleep 1s
+	time.Sleep(1 * time.Second)
+
+	// GetPositions to verify no open position
+	t.log.Info("[BINGX-TAKER] Test 5: Verify positions closed")
+	positions, err := client.GetPositions(ctx)
+	if err != nil {
+		t.log.Warn("[BINGX-TAKER] GetPositions failed", zap.Error(err))
+	}
+
+	positionClean := true
+	for _, pos := range positions {
+		if pos.Symbol == "ETH-USDT" && pos.Size > 0 {
+			positionClean = false
+			t.log.Warn("[BINGX-TAKER] position not closed",
+				zap.String("symbol", pos.Symbol),
+				zap.Float64("size", pos.Size))
+			break
+		}
+	}
+
+	// Compute slippage metrics
+	buySlippageBps := (buyFillPrice - mid) / mid * 10000
+	sellSlippageBps := (mid - sellFillPrice) / mid * 10000
+	rtCostBps := buySlippageBps + sellSlippageBps
+
+	// Log result
+	t.log.Info("[BINGX-TAKER RESULT]",
+		zap.String("pair", "ETH/$"),
+		zap.Float64("mid", mid),
+		zap.Float64("buy_fill", buyFillPrice),
+		zap.Float64("sell_fill", sellFillPrice),
+		zap.Float64("buy_slip_bps", buySlippageBps),
+		zap.Float64("sell_slip_bps", sellSlippageBps),
+		zap.Float64("rt_cost_bps", rtCostBps),
+		zap.String("buy_status", buyStatus),
+		zap.String("sell_status", sellStatus),
+		zap.Bool("position_clean", positionClean))
+
+	// Determine pass/fail
+	passed := buyStatus == "filled" && sellStatus == "filled" && positionClean
+	result := "PASSED"
+	if !passed {
+		result = "FAILED"
+	}
+
+	t.log.Info("[BINGX-TAKER SUMMARY]",
+		zap.String("result", result),
+		zap.Bool("buy_filled", buyStatus == "filled"),
+		zap.Bool("sell_filled", sellStatus == "filled"),
+		zap.Bool("position_closed", positionClean))
+
+	t.log.Info("========== BingX Taker Tests Complete ==========")
 }
 
 func newHMACSHA256(secret string) hash.Hash {
