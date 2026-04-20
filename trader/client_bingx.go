@@ -470,135 +470,167 @@ func (c *BingXClient) GetBalance(ctx context.Context, currency string) (*Balance
 // --- PriceFeed interface (WS orderbook) ---
 
 func (c *BingXClient) Subscribe(ctx context.Context, symbols []string) (<-chan TopOfBook, error) {
-	conn, _, err := websocket.DefaultDialer.DialContext(ctx, c.wsURL, nil)
-	if err != nil {
-		return nil, fmt.Errorf("bingx ws dial: %w", err)
-	}
-
 	ch := make(chan TopOfBook, 256)
 
-	// Subscribe to depth for each symbol
-	for _, symbol := range symbols {
-		subMsg := map[string]interface{}{
-			"id":       "1",
-			"reqType":  "sub",
-			"dataType": symbol + "@depth5@100ms",
-		}
-		if err := conn.WriteJSON(subMsg); err != nil {
-			conn.Close()
-			return nil, fmt.Errorf("bingx ws subscribe: %w", err)
-		}
-	}
-
 	go func() {
-		defer conn.Close()
 		defer close(ch)
-
+		backoff := time.Second
 		for {
-			select {
-			case <-ctx.Done():
+			if ctx.Err() != nil {
 				return
-			default:
 			}
-
-			_, msg, err := conn.ReadMessage()
+			conn, _, err := websocket.DefaultDialer.DialContext(ctx, c.wsURL, nil)
 			if err != nil {
-				if ctx.Err() == nil {
-					c.log.Error("bingx ws read", zap.Error(err))
+				if ctx.Err() != nil {
+					return
 				}
+				c.log.Error("bingx ws dial", zap.Error(err), zap.Duration("retry_in", backoff))
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(backoff):
+				}
+				if backoff < 30*time.Second {
+					backoff *= 2
+				}
+				continue
+			}
+			backoff = time.Second // reset on successful connect
+
+			// Subscribe to depth for each symbol
+			subErr := false
+			for _, symbol := range symbols {
+				subMsg := map[string]interface{}{
+					"id":       "1",
+					"reqType":  "sub",
+					"dataType": symbol + "@depth5@100ms",
+				}
+				if err := conn.WriteJSON(subMsg); err != nil {
+					c.log.Error("bingx ws subscribe", zap.Error(err))
+					subErr = true
+					break
+				}
+			}
+			if subErr {
+				conn.Close()
+				continue
+			}
+
+			c.log.Info("bingx ws connected", zap.Strings("symbols", symbols))
+
+			// inner read loop
+			for {
+				select {
+				case <-ctx.Done():
+					conn.Close()
+					return
+				default:
+				}
+
+				_, msg, err := conn.ReadMessage()
+				if err != nil {
+					if ctx.Err() == nil {
+						c.log.Error("bingx ws read", zap.Error(err))
+					}
+					conn.Close()
+					break
+				}
+
+				// BingX compresses all WS messages with gzip
+				reader, gzErr := gzip.NewReader(bytes.NewReader(msg))
+				if gzErr == nil {
+					decompressed, readErr := io.ReadAll(reader)
+					reader.Close()
+					if readErr == nil {
+						msg = decompressed
+					}
+				}
+				// If gzip fails, msg is used as-is (may be uncompressed)
+
+				// Handle ping — BingX sends "Ping" text, expects "Pong"
+				if string(msg) == "Ping" {
+					conn.WriteMessage(websocket.TextMessage, []byte("Pong"))
+					continue
+				}
+
+				// Parse depth message
+				var frame struct {
+					Code     int    `json:"code"`
+					DataType string `json:"dataType"`
+					Data     struct {
+						Bids [][]interface{} `json:"bids"` // [["price", "qty"], ...]
+						Asks [][]interface{} `json:"asks"` // [["price", "qty"], ...]
+					} `json:"data"`
+				}
+				if err := json.Unmarshal(msg, &frame); err != nil {
+					continue
+				}
+
+				if frame.Code != 0 || frame.DataType == "" {
+					continue
+				}
+
+				// Extract symbol from dataType: "BTC-USDT@depth5@100ms" → "BTC-USDT"
+				parts := strings.Split(frame.DataType, "@")
+				if len(parts) < 1 {
+					continue
+				}
+				symbol := parts[0]
+
+				// Extract best bid and ask
+				var bestBid, bestAsk float64
+				var bidSize, askSize float64
+
+				if len(frame.Data.Bids) > 0 {
+					if len(frame.Data.Bids[0]) >= 2 {
+						if bidPrice, ok := frame.Data.Bids[0][0].(string); ok {
+							bestBid, _ = strconv.ParseFloat(bidPrice, 64)
+						} else if bidPrice, ok := frame.Data.Bids[0][0].(float64); ok {
+							bestBid = bidPrice
+						}
+						if bidQty, ok := frame.Data.Bids[0][1].(string); ok {
+							bidSize, _ = strconv.ParseFloat(bidQty, 64)
+						} else if bidQty, ok := frame.Data.Bids[0][1].(float64); ok {
+							bidSize = bidQty
+						}
+					}
+				}
+
+				if len(frame.Data.Asks) > 0 {
+					if len(frame.Data.Asks[0]) >= 2 {
+						if askPrice, ok := frame.Data.Asks[0][0].(string); ok {
+							bestAsk, _ = strconv.ParseFloat(askPrice, 64)
+						} else if askPrice, ok := frame.Data.Asks[0][0].(float64); ok {
+							bestAsk = askPrice
+						}
+						if askQty, ok := frame.Data.Asks[0][1].(string); ok {
+							askSize, _ = strconv.ParseFloat(askQty, 64)
+						} else if askQty, ok := frame.Data.Asks[0][1].(float64); ok {
+							askSize = askQty
+						}
+					}
+				}
+
+				tob := TopOfBook{
+					Exchange:  "bingx",
+					Symbol:    symbol,
+					BidPrice:  bestBid,
+					BidSize:   bidSize,
+					AskPrice:  bestAsk,
+					AskSize:   askSize,
+					Timestamp: time.Now(),
+				}
+				if tob.BidPrice <= 0 || tob.AskPrice <= 0 || tob.BidPrice >= tob.AskPrice {
+					continue
+				}
+				select {
+				case ch <- tob:
+				default:
+				}
+			}
+			// if here: inner loop broke due to error, outer loop will reconnect
+			if ctx.Err() != nil {
 				return
-			}
-
-			// BingX compresses all WS messages with gzip
-			reader, gzErr := gzip.NewReader(bytes.NewReader(msg))
-			if gzErr == nil {
-				decompressed, readErr := io.ReadAll(reader)
-				reader.Close()
-				if readErr == nil {
-					msg = decompressed
-				}
-			}
-			// If gzip fails, msg is used as-is (may be uncompressed)
-
-			// Handle ping — BingX sends "Ping" text, expects "Pong"
-			if string(msg) == "Ping" {
-				conn.WriteMessage(websocket.TextMessage, []byte("Pong"))
-				continue
-			}
-
-			// Parse depth message
-			var frame struct {
-				Code     int    `json:"code"`
-				DataType string `json:"dataType"`
-				Data     struct {
-					Bids [][]interface{} `json:"bids"` // [["price", "qty"], ...]
-					Asks [][]interface{} `json:"asks"` // [["price", "qty"], ...]
-				} `json:"data"`
-			}
-			if err := json.Unmarshal(msg, &frame); err != nil {
-				continue
-			}
-
-			if frame.Code != 0 || frame.DataType == "" {
-				continue
-			}
-
-			// Extract symbol from dataType: "BTC-USDT@depth5@100ms" → "BTC-USDT"
-			parts := strings.Split(frame.DataType, "@")
-			if len(parts) < 1 {
-				continue
-			}
-			symbol := parts[0]
-
-			// Extract best bid and ask
-			var bestBid, bestAsk float64
-			var bidSize, askSize float64
-
-			if len(frame.Data.Bids) > 0 {
-				if len(frame.Data.Bids[0]) >= 2 {
-					if bidPrice, ok := frame.Data.Bids[0][0].(string); ok {
-						bestBid, _ = strconv.ParseFloat(bidPrice, 64)
-					} else if bidPrice, ok := frame.Data.Bids[0][0].(float64); ok {
-						bestBid = bidPrice
-					}
-					if bidQty, ok := frame.Data.Bids[0][1].(string); ok {
-						bidSize, _ = strconv.ParseFloat(bidQty, 64)
-					} else if bidQty, ok := frame.Data.Bids[0][1].(float64); ok {
-						bidSize = bidQty
-					}
-				}
-			}
-
-			if len(frame.Data.Asks) > 0 {
-				if len(frame.Data.Asks[0]) >= 2 {
-					if askPrice, ok := frame.Data.Asks[0][0].(string); ok {
-						bestAsk, _ = strconv.ParseFloat(askPrice, 64)
-					} else if askPrice, ok := frame.Data.Asks[0][0].(float64); ok {
-						bestAsk = askPrice
-					}
-					if askQty, ok := frame.Data.Asks[0][1].(string); ok {
-						askSize, _ = strconv.ParseFloat(askQty, 64)
-					} else if askQty, ok := frame.Data.Asks[0][1].(float64); ok {
-						askSize = askQty
-					}
-				}
-			}
-
-			tob := TopOfBook{
-				Exchange:  "bingx",
-				Symbol:    symbol,
-				BidPrice:  bestBid,
-				BidSize:   bidSize,
-				AskPrice:  bestAsk,
-				AskSize:   askSize,
-				Timestamp: time.Now(),
-			}
-			if tob.BidPrice <= 0 || tob.AskPrice <= 0 || tob.BidPrice >= tob.AskPrice {
-				continue
-			}
-			select {
-			case ch <- tob:
-			default:
 			}
 		}
 	}()

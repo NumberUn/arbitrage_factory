@@ -805,123 +805,155 @@ func (c *ToobitClient) GetSpotBalance(ctx context.Context) (map[string]float64, 
 // --- PriceFeed interface (WS orderbook) ---
 
 func (c *ToobitClient) Subscribe(ctx context.Context, symbols []string) (<-chan TopOfBook, error) {
-	conn, _, err := websocket.DefaultDialer.DialContext(ctx, c.wsURL, nil)
-	if err != nil {
-		return nil, fmt.Errorf("toobit ws dial: %w", err)
-	}
-
 	ch := make(chan TopOfBook, 256)
 
-	// Subscribe to depth for each symbol
-	for _, symbol := range symbols {
-		subMsg := map[string]interface{}{
-			"symbol": symbol,
-			"topic":  "depth",
-			"event":  "sub",
-			"params": map[string]interface{}{
-				"binary": false,
-			},
-		}
-		if err := conn.WriteJSON(subMsg); err != nil {
-			conn.Close()
-			return nil, fmt.Errorf("toobit ws subscribe: %w", err)
-		}
-	}
-
 	go func() {
-		defer conn.Close()
 		defer close(ch)
-
+		backoff := time.Second
 		for {
-			select {
-			case <-ctx.Done():
+			if ctx.Err() != nil {
 				return
-			default:
 			}
-
-			_, msg, err := conn.ReadMessage()
+			conn, _, err := websocket.DefaultDialer.DialContext(ctx, c.wsURL, nil)
 			if err != nil {
-				if ctx.Err() == nil {
-					c.log.Error("toobit ws read", zap.Error(err))
+				if ctx.Err() != nil {
+					return
 				}
-				return
-			}
-
-			// Handle ping/pong
-			var pingMsg map[string]interface{}
-			if err := json.Unmarshal(msg, &pingMsg); err == nil {
-				if _, ok := pingMsg["ping"]; ok {
-					pongMsg := map[string]interface{}{
-						"pong": pingMsg["ping"],
-					}
-					_ = conn.WriteJSON(pongMsg)
-					continue
-				}
-			}
-
-			// Parse depth message
-			var frame struct {
-				Symbol   string `json:"symbol"`
-				Topic    string `json:"topic"`
-				Data     []struct {
-					Symbol   string        `json:"s"`
-					Timestamp int64         `json:"t"`
-					Bids     []interface{} `json:"b"` // [["price", "qty"], ...]
-					Asks     []interface{} `json:"a"` // [["price", "qty"], ...]
-				} `json:"data"`
-				Final  bool  `json:"f"`
-				SendTime int64 `json:"sendTime"`
-			}
-			if err := json.Unmarshal(msg, &frame); err != nil {
-				continue
-			}
-			if frame.Topic != "depth" {
-				continue
-			}
-
-			for _, d := range frame.Data {
-				// Extract best bid (first in array) and best ask (first in array)
-				var bestBid, bestAsk float64
-				var bidSize, askSize float64
-
-				if len(d.Bids) > 0 {
-					if bidArr, ok := d.Bids[0].([]interface{}); ok && len(bidArr) >= 2 {
-						if bidPrice, ok := bidArr[0].(string); ok {
-							bestBid, _ = strconv.ParseFloat(bidPrice, 64)
-						}
-						if bidQty, ok := bidArr[1].(string); ok {
-							bidSize, _ = strconv.ParseFloat(bidQty, 64)
-						}
-					}
-				}
-
-				if len(d.Asks) > 0 {
-					if askArr, ok := d.Asks[0].([]interface{}); ok && len(askArr) >= 2 {
-						if askPrice, ok := askArr[0].(string); ok {
-							bestAsk, _ = strconv.ParseFloat(askPrice, 64)
-						}
-						if askQty, ok := askArr[1].(string); ok {
-							askSize, _ = strconv.ParseFloat(askQty, 64)
-						}
-					}
-				}
-
-				tob := TopOfBook{
-					Exchange:  "toobit",
-					Symbol:    d.Symbol,
-					BidPrice:  bestBid,
-					BidSize:   bidSize,
-					AskPrice:  bestAsk,
-					AskSize:   askSize,
-					Timestamp: time.UnixMilli(d.Timestamp),
-				}
-				if tob.BidPrice <= 0 || tob.AskPrice <= 0 || tob.BidPrice >= tob.AskPrice {
-					continue
-				}
+				c.log.Error("toobit ws dial", zap.Error(err), zap.Duration("retry_in", backoff))
 				select {
-				case ch <- tob:
+				case <-ctx.Done():
+					return
+				case <-time.After(backoff):
+				}
+				if backoff < 30*time.Second {
+					backoff *= 2
+				}
+				continue
+			}
+			backoff = time.Second // reset on successful connect
+
+			// Subscribe to depth for each symbol
+			subErr := false
+			for _, symbol := range symbols {
+				subMsg := map[string]interface{}{
+					"symbol": symbol,
+					"topic":  "depth",
+					"event":  "sub",
+					"params": map[string]interface{}{
+						"binary": false,
+					},
+				}
+				if err := conn.WriteJSON(subMsg); err != nil {
+					c.log.Error("toobit ws subscribe", zap.Error(err))
+					subErr = true
+					break
+				}
+			}
+			if subErr {
+				conn.Close()
+				continue
+			}
+
+			c.log.Info("toobit ws connected", zap.Strings("symbols", symbols))
+
+			// inner read loop
+			for {
+				select {
+				case <-ctx.Done():
+					conn.Close()
+					return
 				default:
 				}
+
+				_, msg, err := conn.ReadMessage()
+				if err != nil {
+					if ctx.Err() == nil {
+						c.log.Error("toobit ws read", zap.Error(err))
+					}
+					conn.Close()
+					break
+				}
+
+				// Handle ping/pong
+				var pingMsg map[string]interface{}
+				if err := json.Unmarshal(msg, &pingMsg); err == nil {
+					if _, ok := pingMsg["ping"]; ok {
+						pongMsg := map[string]interface{}{
+							"pong": pingMsg["ping"],
+						}
+						_ = conn.WriteJSON(pongMsg)
+						continue
+					}
+				}
+
+				// Parse depth message
+				var frame struct {
+					Symbol   string `json:"symbol"`
+					Topic    string `json:"topic"`
+					Data     []struct {
+						Symbol    string        `json:"s"`
+						Timestamp int64         `json:"t"`
+						Bids      []interface{} `json:"b"` // [["price", "qty"], ...]
+						Asks      []interface{} `json:"a"` // [["price", "qty"], ...]
+					} `json:"data"`
+					Final    bool  `json:"f"`
+					SendTime int64 `json:"sendTime"`
+				}
+				if err := json.Unmarshal(msg, &frame); err != nil {
+					continue
+				}
+				if frame.Topic != "depth" {
+					continue
+				}
+
+				for _, d := range frame.Data {
+					// Extract best bid (first in array) and best ask (first in array)
+					var bestBid, bestAsk float64
+					var bidSize, askSize float64
+
+					if len(d.Bids) > 0 {
+						if bidArr, ok := d.Bids[0].([]interface{}); ok && len(bidArr) >= 2 {
+							if bidPrice, ok := bidArr[0].(string); ok {
+								bestBid, _ = strconv.ParseFloat(bidPrice, 64)
+							}
+							if bidQty, ok := bidArr[1].(string); ok {
+								bidSize, _ = strconv.ParseFloat(bidQty, 64)
+							}
+						}
+					}
+
+					if len(d.Asks) > 0 {
+						if askArr, ok := d.Asks[0].([]interface{}); ok && len(askArr) >= 2 {
+							if askPrice, ok := askArr[0].(string); ok {
+								bestAsk, _ = strconv.ParseFloat(askPrice, 64)
+							}
+							if askQty, ok := askArr[1].(string); ok {
+								askSize, _ = strconv.ParseFloat(askQty, 64)
+							}
+						}
+					}
+
+					tob := TopOfBook{
+						Exchange:  "toobit",
+						Symbol:    d.Symbol,
+						BidPrice:  bestBid,
+						BidSize:   bidSize,
+						AskPrice:  bestAsk,
+						AskSize:   askSize,
+						Timestamp: time.UnixMilli(d.Timestamp),
+					}
+					if tob.BidPrice <= 0 || tob.AskPrice <= 0 || tob.BidPrice >= tob.AskPrice {
+						continue
+					}
+					select {
+					case ch <- tob:
+					default:
+					}
+				}
+			}
+			// if here: inner loop broke due to error, outer loop will reconnect
+			if ctx.Err() != nil {
+				return
 			}
 		}
 	}()
