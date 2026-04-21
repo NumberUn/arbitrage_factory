@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -272,16 +271,19 @@ func (c *BingXClient) PlaceOrder(ctx context.Context, req OrderRequest) (*OrderR
 		bingxType = "MARKET"
 	}
 
-	// Build query params
-	params := url.Values{}
-	params.Set("symbol", req.Symbol)
-	params.Set("side", bingxSide)
-	params.Set("type", bingxType)
-	params.Set("quantity", strconv.FormatFloat(req.Size, 'f', 8, 64))
+	// Build query string manually (no url.Values.Encode) to avoid percent-encoding
+	// characters like '-' in "BTC-USDT" that BingX does not expect encoded.
+	quantity := strconv.FormatFloat(req.Size, 'f', -1, 64)
+	queryParts := []string{
+		"symbol=" + req.Symbol,
+		"side=" + bingxSide,
+		"type=" + bingxType,
+		"quantity=" + quantity,
+	}
 
 	// Only add price for limit orders
 	if req.Type == OrderTypeLimit {
-		params.Set("price", strconv.FormatFloat(req.Price, 'f', 8, 64))
+		queryParts = append(queryParts, "price="+strconv.FormatFloat(req.Price, 'f', -1, 64))
 	}
 
 	// positionSide for Hedge mode:
@@ -290,23 +292,24 @@ func (c *BingXClient) PlaceOrder(ctx context.Context, req OrderRequest) (*OrderR
 	// ReduceOnly flips the logic: SELL(close long)→LONG, BUY(close short)→SHORT
 	if req.ReduceOnly {
 		if req.Side == SideSell {
-			params.Set("positionSide", "LONG") // closing a long
+			queryParts = append(queryParts, "positionSide=LONG") // closing a long
 		} else {
-			params.Set("positionSide", "SHORT") // closing a short
+			queryParts = append(queryParts, "positionSide=SHORT") // closing a short
 		}
 	} else {
 		if req.Side == SideBuy {
-			params.Set("positionSide", "LONG") // opening a long
+			queryParts = append(queryParts, "positionSide=LONG") // opening a long
 		} else {
-			params.Set("positionSide", "SHORT") // opening a short
+			queryParts = append(queryParts, "positionSide=SHORT") // opening a short
 		}
 	}
 
 	if req.ClientID != "" {
-		params.Set("clientOrderId", req.ClientID)
+		queryParts = append(queryParts, "clientOrderId="+req.ClientID)
 	}
 
-	respBody, err := c.doRequest(ctx, "POST", "/openApi/swap/v2/trade/order", params.Encode(), "")
+	rawQuery := strings.Join(queryParts, "&")
+	respBody, err := c.doRequest(ctx, "POST", "/openApi/swap/v2/trade/order", rawQuery, "")
 	if err != nil {
 		return nil, fmt.Errorf("bingx place order: %w", err)
 	}
@@ -372,10 +375,7 @@ func (c *BingXClient) PlaceOrder(ctx context.Context, req OrderRequest) (*OrderR
 }
 
 func (c *BingXClient) CancelOrder(ctx context.Context, orderID string) error {
-	params := url.Values{}
-	params.Set("orderId", orderID)
-
-	_, err := c.doRequest(ctx, "DELETE", "/openApi/swap/v2/trade/order", params.Encode(), "")
+	_, err := c.doRequest(ctx, "DELETE", "/openApi/swap/v2/trade/order", "orderId="+orderID, "")
 	return err
 }
 

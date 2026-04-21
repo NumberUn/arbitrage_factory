@@ -430,9 +430,9 @@ func (c *ToobitClient) PlaceOrder(ctx context.Context, req OrderRequest) (*Order
 	if isMarket {
 		params.Set("priceType", "MARKET")
 	}
-	params.Set("quantity", strconv.FormatFloat(size, 'f', 8, 64))
+	params.Set("quantity", strconv.FormatFloat(size, 'f', -1, 64))
 	if req.Type == OrderTypeLimit {
-		params.Set("price", strconv.FormatFloat(req.Price, 'f', 8, 64))
+		params.Set("price", strconv.FormatFloat(req.Price, 'f', -1, 64))
 	}
 
 	// Map time-in-force

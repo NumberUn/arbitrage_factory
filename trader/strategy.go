@@ -44,7 +44,18 @@ type Strategy struct {
 	// Inverted TOB anomaly tracking (bid >= ask)
 	invertedCount map[string]int64     // exchange → total inverted count
 	invertedLast  map[string]time.Time // exchange → last log time (rate limit)
+
+	// Circuit breaker: per-exchange consecutive failure tracking
+	exchFailures      map[string]int       // exchange → consecutive failure count
+	exchDisabledUntil map[string]time.Time // exchange → disabled-until time
+	exchCooldownDur   map[string]time.Duration // exchange → current cooldown duration (doubles on repeat failure)
 }
+
+const (
+	circuitBreakerThreshold   = 3
+	circuitBreakerCooldown    = 5 * time.Minute
+	circuitBreakerMaxCooldown = 30 * time.Minute
+)
 
 // NewStrategy creates a new forward-only taker strategy
 func NewStrategy(cfg StrategyConfig, exchanges map[string]Exchange, store *TradeStore, telegram *TelegramReporter, log *zap.Logger) *Strategy {
@@ -54,12 +65,59 @@ func NewStrategy(cfg StrategyConfig, exchanges map[string]Exchange, store *Trade
 		log:         log,
 		store:       store,
 		telegram:    telegram,
-		books:         make(map[string]map[string]TopOfBook),
-		cooldown:      make(map[string]time.Time),
-		tradeCounts:   make(map[string]map[string]int),
-		positions:     make(map[string]map[string]float64),
-		invertedCount: make(map[string]int64),
-		invertedLast:  make(map[string]time.Time),
+		books:             make(map[string]map[string]TopOfBook),
+		cooldown:          make(map[string]time.Time),
+		tradeCounts:       make(map[string]map[string]int),
+		positions:         make(map[string]map[string]float64),
+		invertedCount:     make(map[string]int64),
+		invertedLast:      make(map[string]time.Time),
+		exchFailures:      make(map[string]int),
+		exchDisabledUntil: make(map[string]time.Time),
+		exchCooldownDur:   make(map[string]time.Duration),
+	}
+}
+
+// isExchangeDisabled returns true if the exchange is currently circuit-broken.
+// Must NOT be called with s.mu held.
+func (s *Strategy) isExchangeDisabled(exchName string) bool {
+	s.mu.RLock()
+	until := s.exchDisabledUntil[exchName]
+	s.mu.RUnlock()
+	return time.Now().Before(until)
+}
+
+// recordExchangeResult updates circuit-breaker state after a PlaceOrder call.
+// Must NOT be called with s.mu held.
+func (s *Strategy) recordExchangeResult(exchName string, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if err == nil {
+		// Success: reset failure counter
+		s.exchFailures[exchName] = 0
+		return
+	}
+
+	s.exchFailures[exchName]++
+	if s.exchFailures[exchName] >= circuitBreakerThreshold {
+		// Determine cooldown: double previous duration, cap at max
+		prev := s.exchCooldownDur[exchName]
+		if prev == 0 {
+			prev = circuitBreakerCooldown
+		} else {
+			prev *= 2
+			if prev > circuitBreakerMaxCooldown {
+				prev = circuitBreakerMaxCooldown
+			}
+		}
+		s.exchCooldownDur[exchName] = prev
+		s.exchDisabledUntil[exchName] = time.Now().Add(prev)
+		s.exchFailures[exchName] = 0 // reset counter; next failure cycle starts fresh
+		s.log.Warn("exchange disabled by circuit breaker",
+			zap.String("exchange", exchName),
+			zap.Duration("cooldown", prev),
+			zap.Time("until", s.exchDisabledUntil[exchName]),
+		)
 	}
 }
 
@@ -212,6 +270,11 @@ func (s *Strategy) evaluateDirection(ctx context.Context, pair, sellExch, buyExc
 		}
 	}
 
+	// Circuit breaker: skip if either exchange is temporarily disabled
+	if s.isExchangeDisabled(buyExch) || s.isExchangeDisabled(sellExch) {
+		return
+	}
+
 	signal := SpreadSignal{
 		Pair:       pair,
 		BuyExch:    buyExch,
@@ -305,6 +368,10 @@ func (s *Strategy) executeTrade(ctx context.Context, sig SpreadSignal) {
 		}
 	}
 
+	// Update circuit breaker state for both legs
+	s.recordExchangeResult(sig.BuyExch, buyErr)
+	s.recordExchangeResult(sig.SellExch, sellErr)
+
 	// Log results and check for failure cases
 	if buyErr != nil {
 		s.log.Error("buy leg failed", zap.String("pair", sig.Pair), zap.String("exchange", sig.BuyExch), zap.Error(buyErr))
@@ -355,10 +422,10 @@ func (s *Strategy) executeTrade(ctx context.Context, sig SpreadSignal) {
 		sellStatus = "unknown"
 	}
 
-	// Check for single-leg fill (one succeeded, one failed)
+	// Check for single-leg fill (one succeeded, one failed) — CRITICAL: naked position opened
 	if (buyResult != nil && buyFilledSize > 0 && sellErr != nil) ||
 		(sellResult != nil && sellFilledSize > 0 && buyErr != nil) {
-		s.log.Warn("single-leg fill, position opened",
+		s.log.Error("CRITICAL: single-leg fill, naked position opened — manual review required",
 			zap.String("pair", sig.Pair),
 			zap.String("buy_exch", sig.BuyExch),
 			zap.String("sell_exch", sig.SellExch),

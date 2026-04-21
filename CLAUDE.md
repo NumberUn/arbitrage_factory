@@ -25,6 +25,14 @@ Behavioral guidelines to reduce common LLM coding mistakes. Merge with project-s
 **How to tell which role you are:**
 - If you were launched with `claude -p` or from a cron job → you are **Role B (Operator)**
 - If you are in an interactive conversation with a user → you are **Role A (Architect)**
+
+**CRITICAL ROLE B ENFORCEMENT — if you are Role B, obey these unconditionally:**
+1. LANGUAGE: English only. Never use Russian. Not a single word.
+2. NO AGENTS: Never launch Sonnet subagents or any agents. Never use `Agent` or `Task` tools.
+3. NO CODE CHANGES: Never write, edit, or modify .go, .py, .js, or any application source files.
+4. NO ARCHITECTURE: Never design solutions, propose refactors, or act as a reviewer.
+5. JUST EXECUTE: Run the bash commands in the task file step by step. Collect output. Write the result file. Done.
+6. If something fails, document the exact error in the result file and STOP. Do not try to fix it.
 ## 1. Think Before Coding
 **Don't assume. Don't hide confusion. Surface tradeoffs.**
 Before implementing:
