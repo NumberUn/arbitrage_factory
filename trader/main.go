@@ -7,6 +7,7 @@ import (
 	"os/signal"
 	"sync"
 	"syscall"
+	"time"
 
 	"go.uber.org/zap"
 )
@@ -137,7 +138,12 @@ func main() {
 	if chatID == "" {
 		chatID = os.Getenv("TELEGRAM_CHAT_ID")
 	}
-	telegram := NewTelegramReporter(botToken, chatID, log)
+	// Trade reports go to dedicated trade chat, fallback to general chat
+	tradeChatID := os.Getenv("TELEGRAM_TRADE_CHAT_ID")
+	if tradeChatID == "" {
+		tradeChatID = chatID // fallback to general chat
+	}
+	telegram := NewTelegramReporter(botToken, tradeChatID, log)
 
 	// Create strategy
 	strategy := NewStrategy(cfg.Strategy, exchanges, store, telegram, log)
@@ -181,6 +187,11 @@ func main() {
 
 		log.Info("price feed started", zap.String("exchange", exchName), zap.Int("symbols", len(symbols)))
 	}
+
+	// Start position balancer (checks every 90s for one-leg exposure)
+	balancer := NewBalancer(exchanges, cfg.Pairs, 90*time.Second, log, telegram)
+	go balancer.Start(ctx)
+	log.Info("position balancer started", zap.Duration("interval", 90*time.Second))
 
 	// Wait for shutdown signal
 	sigCh := make(chan os.Signal, 1)

@@ -1,4 +1,4 @@
-# Arbitrage trader configuration — Toobit ↔ BingX
+# Arbitrage trader configuration — 4 core exchanges: Toobit, BingX, BitMEX, dYdX
 # API keys loaded from environment variables (TOOBIT_API_KEY, BINGX_API_KEY, etc.)
 
 pairs:
@@ -20,6 +20,20 @@ exchanges:
     maker_fee_bps: 2.0
     max_position_usd: 100
     symbols: {}  # uses client defaults: ETH/$ → ETH-USDT, BTC/$ → BTC-USDT
+
+  BITMEX:
+    enabled: true
+    taker_fee_bps: 7.5
+    maker_fee_bps: 2.5
+    max_position_usd: 100
+    symbols: {}  # BTC/$ → XBTUSD, ETH/$ → ETHUSD, SOL/$ → SOLUSD
+
+  DYDX:
+    enabled: true
+    taker_fee_bps: 5.0
+    maker_fee_bps: 1.0
+    max_position_usd: 100
+    symbols: {}  # BTC/$ → BTC-USD, ETH/$ → ETH-USD, SOL/$ → SOL-USD
 
 strategy:
   min_net_bps: 3.0          # trigger when net spread > 3 bps (after fees)

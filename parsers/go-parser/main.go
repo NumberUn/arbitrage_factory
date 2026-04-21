@@ -298,12 +298,16 @@ func main() {
 	}
 
 	// --- Start hourly arb analyzer ---
+	tradeChatID := os.Getenv("TELEGRAM_TRADE_CHAT_ID")
+	if tradeChatID == "" {
+		tradeChatID = telegramChatID
+	}
 	if telegramToken != "" && telegramChatID != "" && !dryRun {
 		realPG := pgConn.(*PGConn)
 		arbAnalyzer := NewArbAnalyzer(realPG.Pool(), logger)
 		go func() {
 			// Run first report immediately on startup (DB already has data)
-			runArbReport(ctx, arbAnalyzer, telegramToken, telegramChatID, logger)
+			runArbReport(ctx, arbAnalyzer, telegramToken, tradeChatID, logger)
 
 			// Then every hour at HH:02 (2 min past the hour to ensure full hour of data)
 			now := time.Now().UTC()
@@ -314,7 +318,7 @@ func main() {
 			case <-ctx.Done():
 				return
 			case <-time.After(initialDelay):
-				runArbReport(ctx, arbAnalyzer, telegramToken, telegramChatID, logger)
+				runArbReport(ctx, arbAnalyzer, telegramToken, tradeChatID, logger)
 			}
 
 			ticker := time.NewTicker(time.Hour)
@@ -325,7 +329,7 @@ func main() {
 				case <-ctx.Done():
 					return
 				case <-ticker.C:
-					runArbReport(ctx, arbAnalyzer, telegramToken, telegramChatID, logger)
+					runArbReport(ctx, arbAnalyzer, telegramToken, tradeChatID, logger)
 				}
 			}
 		}()
@@ -339,7 +343,7 @@ func main() {
 				return
 			case <-time.After(30 * time.Second):
 				logger.Info("running daily arb report on startup (for yesterday's data)")
-				runDailyArbReport(ctx, arbAnalyzer, telegramToken, telegramChatID, logger)
+				runDailyArbReport(ctx, arbAnalyzer, telegramToken, tradeChatID, logger)
 			}
 
 			now := time.Now().UTC()
@@ -358,7 +362,7 @@ func main() {
 			case <-ctx.Done():
 				return
 			case <-time.After(initialDelay):
-				runDailyArbReport(ctx, arbAnalyzer, telegramToken, telegramChatID, logger)
+				runDailyArbReport(ctx, arbAnalyzer, telegramToken, tradeChatID, logger)
 			}
 
 			ticker := time.NewTicker(24 * time.Hour)
@@ -369,7 +373,7 @@ func main() {
 				case <-ctx.Done():
 					return
 				case <-ticker.C:
-					runDailyArbReport(ctx, arbAnalyzer, telegramToken, telegramChatID, logger)
+					runDailyArbReport(ctx, arbAnalyzer, telegramToken, tradeChatID, logger)
 				}
 			}
 		}()

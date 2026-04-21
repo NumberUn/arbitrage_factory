@@ -75,6 +75,7 @@ services:
       MAX_INTERNAL_LATENCY_MS: ${MAX_INTERNAL_LATENCY_MS:-50}
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
       TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
+      TELEGRAM_TRADE_CHAT_ID: ${TELEGRAM_TRADE_CHAT_ID:-}
       SERVER_LOCATION: ${SERVER_LOCATION:-unknown}
     volumes:
       - ./configs/exchanges.yaml:/app/configs/exchanges.yaml:ro
@@ -191,6 +192,7 @@ services:
       DYDX_RELAY_URL: ${DYDX_RELAY_URL:-}
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
       TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
+      TELEGRAM_TRADE_CHAT_ID: ${TELEGRAM_TRADE_CHAT_ID:-}
     volumes:
       - ./trader/config.yaml:/app/configs/config.yaml:ro
       - trader_data:/data
