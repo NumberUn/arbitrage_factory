@@ -77,6 +77,17 @@ func NewStrategy(cfg StrategyConfig, exchanges map[string]Exchange, store *Trade
 	}
 }
 
+// GetCircuitBreakerStatus returns a snapshot of the current disabled-until times per exchange.
+func (s *Strategy) GetCircuitBreakerStatus() map[string]time.Time {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	result := make(map[string]time.Time, len(s.exchDisabledUntil))
+	for k, v := range s.exchDisabledUntil {
+		result[k] = v
+	}
+	return result
+}
+
 // isExchangeDisabled returns true if the exchange is currently circuit-broken.
 // Must NOT be called with s.mu held.
 func (s *Strategy) isExchangeDisabled(exchName string) bool {

@@ -193,6 +193,11 @@ func main() {
 	go balancer.Start(ctx)
 	log.Info("position balancer started", zap.Duration("interval", 90*time.Second))
 
+	// Start HTML report scheduler (hourly at :05, daily at 00:05)
+	reportScheduler := NewReportScheduler(store, exchanges, strategy, balancer, telegram, botToken, tradeChatID, log)
+	reportScheduler.Start(ctx)
+	log.Info("report scheduler started")
+
 	// Wait for shutdown signal
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)

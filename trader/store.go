@@ -180,3 +180,123 @@ func (ts *TradeStore) Close() error {
 	}
 	return nil
 }
+
+// TradeStats holds aggregate statistics for a set of trades.
+type TradeStats struct {
+	TotalTrades     int
+	HedgedTrades    int     // both buy_status='filled' AND sell_status='filled'
+	SingleLegTrades int     // one side 'failed'
+	WinRate         float64 // % of hedged trades with realized_bps > 0
+	AvgProfitBps    float64 // average realized_bps of hedged trades
+	TotalPnLUSD     float64 // sum of realized_usd
+}
+
+// GetTradesSince returns all trades recorded since the given time.
+func (ts *TradeStore) GetTradesSince(since time.Time) ([]TradeRecord, error) {
+	query := `
+	SELECT id, pair, buy_exch, sell_exch,
+		exp_buy_price, exp_sell_price, exp_spread_bps, exp_net_bps,
+		act_buy_price, act_sell_price, buy_filled_size, sell_filled_size,
+		buy_status, sell_status,
+		buy_slippage_bps, sell_slippage_bps,
+		realized_bps, realized_usd,
+		detect_to_order_ms, buy_order_ms, sell_order_ms,
+		buy_fee_bps, sell_fee_bps,
+		timestamp,
+		buy_order_id, sell_order_id
+	FROM trades
+	WHERE timestamp >= ?
+	ORDER BY timestamp ASC
+	`
+
+	rows, err := ts.db.Query(query, since)
+	if err != nil {
+		return nil, fmt.Errorf("query trades since %s: %w", since, err)
+	}
+	defer rows.Close()
+
+	var records []TradeRecord
+	for rows.Next() {
+		var r TradeRecord
+		if err := rows.Scan(
+			&r.ID, &r.Pair, &r.BuyExch, &r.SellExch,
+			&r.ExpBuyPrice, &r.ExpSellPrice, &r.ExpSpreadBps, &r.ExpNetBps,
+			&r.ActBuyPrice, &r.ActSellPrice, &r.BuyFilledSize, &r.SellFilledSize,
+			&r.BuyStatus, &r.SellStatus,
+			&r.BuySlippageBps, &r.SellSlippageBps,
+			&r.RealizedBps, &r.RealizedUSD,
+			&r.DetectToOrderMs, &r.BuyOrderMs, &r.SellOrderMs,
+			&r.BuyFeeBps, &r.SellFeeBps,
+			&r.Timestamp,
+			&r.BuyOrderID, &r.SellOrderID,
+		); err != nil {
+			return nil, fmt.Errorf("scan trade row: %w", err)
+		}
+		records = append(records, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate trade rows: %w", err)
+	}
+	return records, nil
+}
+
+// GetTradeStats returns aggregate statistics for trades since the given time.
+func (ts *TradeStore) GetTradeStats(since time.Time) (*TradeStats, error) {
+	var stats TradeStats
+
+	// Total trades and total PnL
+	err := ts.db.QueryRow(`
+		SELECT COUNT(*), COALESCE(SUM(realized_usd), 0)
+		FROM trades
+		WHERE timestamp >= ?
+	`, since).Scan(&stats.TotalTrades, &stats.TotalPnLUSD)
+	if err != nil {
+		return nil, fmt.Errorf("query total trades: %w", err)
+	}
+
+	// Hedged trades (both legs filled)
+	err = ts.db.QueryRow(`
+		SELECT COUNT(*)
+		FROM trades
+		WHERE timestamp >= ?
+		  AND buy_status = 'filled'
+		  AND sell_status = 'filled'
+	`, since).Scan(&stats.HedgedTrades)
+	if err != nil {
+		return nil, fmt.Errorf("query hedged trades: %w", err)
+	}
+
+	// Single-leg trades (one side failed)
+	err = ts.db.QueryRow(`
+		SELECT COUNT(*)
+		FROM trades
+		WHERE timestamp >= ?
+		  AND (buy_status = 'failed' OR sell_status = 'failed')
+		  AND NOT (buy_status = 'failed' AND sell_status = 'failed')
+	`, since).Scan(&stats.SingleLegTrades)
+	if err != nil {
+		return nil, fmt.Errorf("query single-leg trades: %w", err)
+	}
+
+	// Win rate and avg profit bps among hedged trades
+	if stats.HedgedTrades > 0 {
+		var winners int
+		var avgBps float64
+		err = ts.db.QueryRow(`
+			SELECT
+				SUM(CASE WHEN realized_bps > 0 THEN 1 ELSE 0 END),
+				AVG(realized_bps)
+			FROM trades
+			WHERE timestamp >= ?
+			  AND buy_status = 'filled'
+			  AND sell_status = 'filled'
+		`, since).Scan(&winners, &avgBps)
+		if err != nil {
+			return nil, fmt.Errorf("query hedged trade stats: %w", err)
+		}
+		stats.WinRate = float64(winners) / float64(stats.HedgedTrades) * 100
+		stats.AvgProfitBps = avgBps
+	}
+
+	return &stats, nil
+}
