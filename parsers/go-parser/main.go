@@ -310,8 +310,9 @@ func main() {
 		realPG := pgConn.(*PGConn)
 		arbAnalyzer := NewArbAnalyzer(realPG.Pool(), logger)
 		go func() {
-			// Run first report immediately on startup (DB already has data)
+			// Run both hourly and daily reports immediately on startup (DB already has data)
 			runArbReport(ctx, arbAnalyzer, telegramToken, reportChatID, logger)
+			runDailyArbReport(ctx, arbAnalyzer, telegramToken, reportChatID, logger)
 
 			// Then every hour at HH:02 (2 min past the hour to ensure full hour of data)
 			now := time.Now().UTC()

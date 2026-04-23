@@ -76,6 +76,7 @@ services:
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
       TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
       TELEGRAM_TRADE_CHAT_ID: ${TELEGRAM_TRADE_CHAT_ID:-}
+      TELEGRAM_REPORT_CHAT_ID: ${TELEGRAM_REPORT_CHAT_ID:-}
       SERVER_LOCATION: ${SERVER_LOCATION:-unknown}
     volumes:
       - ./configs/exchanges.yaml:/app/configs/exchanges.yaml:ro
@@ -193,6 +194,7 @@ services:
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
       TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
       TELEGRAM_TRADE_CHAT_ID: ${TELEGRAM_TRADE_CHAT_ID:-}
+      TELEGRAM_REPORT_CHAT_ID: ${TELEGRAM_REPORT_CHAT_ID:-}
     volumes:
       - ./trader/config.yaml:/app/configs/config.yaml:ro
       - trader_data:/data

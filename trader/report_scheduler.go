@@ -44,7 +44,12 @@ func (rs *ReportScheduler) Start(ctx context.Context) {
 }
 
 func (rs *ReportScheduler) runLoop(ctx context.Context) {
-	// Fire every minute; send report at :05 past each hour (daily at 00:05 UTC).
+	// Send both reports immediately on startup so the user sees them right away
+	now := time.Now().UTC()
+	rs.generateAndSend(ctx, "Hourly", now.Add(-1*time.Hour), now)
+	rs.generateAndSend(ctx, "Daily", now.Add(-24*time.Hour), now)
+
+	// Then fire every minute; send report at :05 past each hour (daily at 00:05 UTC).
 	ticker := time.NewTicker(1 * time.Minute)
 	defer ticker.Stop()
 
@@ -52,14 +57,14 @@ func (rs *ReportScheduler) runLoop(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case now := <-ticker.C:
-			if now.Minute() == 5 {
-				if now.Hour() == 0 {
+		case t := <-ticker.C:
+			if t.Minute() == 5 {
+				if t.Hour() == 0 {
 					// Daily report: covers last 24h
-					rs.generateAndSend(ctx, "Daily", now.Add(-24*time.Hour), now)
+					rs.generateAndSend(ctx, "Daily", t.Add(-24*time.Hour), t)
 				}
 				// Hourly report: covers last hour
-				rs.generateAndSend(ctx, "Hourly", now.Add(-1*time.Hour), now)
+				rs.generateAndSend(ctx, "Hourly", t.Add(-1*time.Hour), t)
 			}
 		}
 	}
