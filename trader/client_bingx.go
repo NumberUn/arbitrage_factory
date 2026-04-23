@@ -318,7 +318,7 @@ func (c *BingXClient) PlaceOrder(ctx context.Context, req OrderRequest) (*OrderR
 		Code int `json:"code"`
 		Data struct {
 			Order struct {
-				OrderID     string `json:"orderId"`
+				OrderID     json.Number `json:"orderId"`
 				ClientID    string `json:"clientOrderId"`
 				Symbol      string `json:"symbol"`
 				Side        string `json:"side"`
@@ -362,7 +362,7 @@ func (c *BingXClient) PlaceOrder(ctx context.Context, req OrderRequest) (*OrderR
 	ts := time.UnixMilli(order.Timestamp)
 
 	return &OrderResult{
-		OrderID:     order.OrderID,
+		OrderID:     order.OrderID.String(),
 		ClientID:    order.ClientID,
 		Symbol:      order.Symbol,
 		Side:        side,

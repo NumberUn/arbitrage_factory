@@ -109,20 +109,24 @@ func (b *Balancer) checkAndRebalance(ctx context.Context) {
 			zap.Float64("imbalance_usd", imbalanceUSD),
 		)
 
-		// Find the exchange carrying the largest absolute position — that is the
-		// one we close against to bring the aggregate back toward zero.
-		var targetName string
-		var targetExch Exchange
-		var largestAbs float64
+		// Build a ranked list of exchanges by descending absolute position so we
+		// can fall back to the next-best candidate if the top one is unreachable.
+		type exchPos struct {
+			name string
+			pos  float64
+		}
+		ranked := make([]exchPos, 0, len(positions))
 		for name, pos := range positions {
-			if math.Abs(pos) > largestAbs {
-				largestAbs = math.Abs(pos)
-				targetName = name
-				targetExch = b.exchanges[name]
+			ranked = append(ranked, exchPos{name, pos})
+		}
+		// Simple insertion sort — the slice is tiny (2–5 exchanges).
+		for i := 1; i < len(ranked); i++ {
+			for j := i; j > 0 && math.Abs(ranked[j].pos) > math.Abs(ranked[j-1].pos); j-- {
+				ranked[j], ranked[j-1] = ranked[j-1], ranked[j]
 			}
 		}
 
-		if targetExch == nil {
+		if len(ranked) == 0 {
 			continue
 		}
 
@@ -133,19 +137,31 @@ func (b *Balancer) checkAndRebalance(ctx context.Context) {
 			closeSize = maxSize
 		}
 
-		if err := b.closePosition(ctx, targetName, targetExch, pair, netImbalance, closeSize); err != nil {
-			b.log.Error("rebalance order failed",
+		// Try each candidate in order until one accepts the order.
+		var rebalanced bool
+		for _, candidate := range ranked {
+			targetName := candidate.name
+			targetExch := b.exchanges[targetName]
+			err := b.closePosition(ctx, targetName, targetExch, pair, netImbalance, closeSize)
+			if err == nil {
+				rebalanced = true
+				break
+			}
+			b.log.Warn("rebalance order failed, trying next exchange",
 				zap.String("pair", pair),
 				zap.String("exchange", targetName),
 				zap.Error(err),
 			)
+		}
+		if !rebalanced {
+			b.log.Error("rebalance failed on all exchanges", zap.String("pair", pair))
 		}
 	}
 }
 
 // getNetPosition returns the signed net position size (base units) on one exchange
 // for the given pair. Positive = long, negative = short.
-// Returns (0, nil) on exchange error so the cycle can continue for other exchanges.
+// Returns (0, err) on exchange error so the caller can exclude this exchange entirely.
 func (b *Balancer) getNetPosition(ctx context.Context, exch Exchange, pair string) (float64, error) {
 	symbol := exch.SymbolFor(pair)
 
@@ -156,7 +172,7 @@ func (b *Balancer) getNetPosition(ctx context.Context, exch Exchange, pair strin
 			zap.String("pair", pair),
 			zap.Error(err),
 		)
-		return 0, nil
+		return 0, err
 	}
 
 	for _, p := range positions {

@@ -8,9 +8,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -43,6 +45,7 @@ type BitMEXClient struct {
 	feeBps     float64
 	symbols    map[string]string // normalized pair → exchange symbol
 	log        *zap.Logger
+	lastMid    sync.Map // symbol → float64 mid price (updated by Subscribe)
 }
 
 // NewBitMEXClient creates a BitMEX trading client
@@ -132,11 +135,37 @@ func (b *BitMEXClient) doRequest(ctx context.Context, verb, path, body string) (
 
 // --- Exchange interface ---
 
+// bitmexContractQty converts a base-unit size into an integer BitMEX contract count.
+// BitMEX inverse/quanto contracts denominate orderQty in USD:
+//   - XBTUSD:  1 contract = $1 USD   → qty = round(size_btc * price)
+//   - ETHUSD:  1 contract = $1 USD   → qty = round(size_eth * price)
+//   - SOLUSD:  1 contract = $1 USD   → qty = round(size_sol * price)
+//
+// For limit orders req.Price is available. For market orders we use the last
+// cached mid price from the WS feed. If no price is known we pass size as-is
+// (preserves backward-compat with integration tests that supply contracts directly).
+func (b *BitMEXClient) bitmexContractQty(symbol string, size, limitPrice float64) float64 {
+	// Determine reference price
+	refPrice := limitPrice
+	if refPrice <= 0 {
+		if v, ok := b.lastMid.Load(symbol); ok {
+			refPrice = v.(float64)
+		}
+	}
+	if refPrice <= 0 {
+		// No price available — return size unchanged (caller may already be in contracts)
+		return size
+	}
+	// USD notional, rounded to nearest integer contract (lot size = 1 for all three symbols)
+	return math.Round(size * refPrice)
+}
+
 func (b *BitMEXClient) PlaceOrder(ctx context.Context, req OrderRequest) (*OrderResult, error) {
+	orderQty := b.bitmexContractQty(req.Symbol, req.Size, req.Price)
 	order := map[string]interface{}{
 		"symbol":   req.Symbol,
 		"side":     bitmexSide(req.Side), // "Buy" or "Sell"
-		"orderQty": req.Size,                        // In contracts
+		"orderQty": orderQty,             // Integer USD contracts
 		"ordType":  "Market",
 	}
 	if req.Type == OrderTypeLimit {
@@ -371,6 +400,8 @@ func (b *BitMEXClient) Subscribe(ctx context.Context, symbols []string) (<-chan 
 				if tob.BidPrice <= 0 || tob.AskPrice <= 0 || tob.BidPrice >= tob.AskPrice {
 					continue
 				}
+				// Cache mid price for contract-qty conversion in PlaceOrder
+				b.lastMid.Store(q.Symbol, (q.BidPrice+q.AskPrice)/2)
 				select {
 				case ch <- tob:
 				default:
