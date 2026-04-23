@@ -274,11 +274,20 @@ func (b *BitMEXClient) GetPositions(ctx context.Context) ([]Position, error) {
 			continue
 		}
 		side := SideBuy
-		size := item.CurrentQty
+		contracts := item.CurrentQty
 		if item.CurrentQty < 0 {
 			side = SideSell
-			size = -size
+			contracts = -contracts
 		}
+
+		// Convert contract count back to base units.
+		// BitMEX contracts are denominated in USD: 1 contract = $1.
+		// base_size = contracts / price (e.g., 25 contracts / $85 = 0.294 SOL)
+		size := contracts
+		if item.AvgEntryPrice > 0 {
+			size = contracts / item.AvgEntryPrice
+		}
+
 		ts, _ := time.Parse(time.RFC3339Nano, item.Timestamp)
 		positions = append(positions, Position{
 			Symbol:        item.Symbol,

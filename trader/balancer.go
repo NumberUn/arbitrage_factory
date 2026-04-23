@@ -31,6 +31,8 @@ type Balancer struct {
 	maxRebalanceUSD float64
 	log             *zap.Logger
 	telegram        *TelegramReporter
+	// Per-pair cooldown after a rebalance to prevent ping-pong
+	rebalanceCooldown map[string]time.Time
 }
 
 // NewBalancer creates a Balancer. Uses 90s default interval if interval == 0.
@@ -48,10 +50,11 @@ func NewBalancer(
 		exchanges:       exchanges,
 		pairs:           pairs,
 		interval:        interval,
-		minImbalanceUSD: 5,
-		maxRebalanceUSD: 50,
-		log:             log,
-		telegram:        telegram,
+		minImbalanceUSD:   5,
+		maxRebalanceUSD:   15,
+		log:               log,
+		telegram:          telegram,
+		rebalanceCooldown: make(map[string]time.Time),
 	}
 }
 
@@ -77,6 +80,11 @@ func (b *Balancer) Start(ctx context.Context) {
 // checkAndRebalance runs one full rebalance cycle across all configured pairs.
 func (b *Balancer) checkAndRebalance(ctx context.Context) {
 	for _, pair := range b.pairs {
+		// Skip pair if it was recently rebalanced (prevent ping-pong)
+		if cooldownUntil, ok := b.rebalanceCooldown[pair]; ok && time.Now().Before(cooldownUntil) {
+			continue
+		}
+
 		// Collect net position per exchange.
 		positions := make(map[string]float64, len(b.exchanges))
 		for name, exch := range b.exchanges {
@@ -145,6 +153,8 @@ func (b *Balancer) checkAndRebalance(ctx context.Context) {
 			err := b.closePosition(ctx, targetName, targetExch, pair, netImbalance, closeSize)
 			if err == nil {
 				rebalanced = true
+				// Cooldown: skip this pair for 5 minutes after successful rebalance
+				b.rebalanceCooldown[pair] = time.Now().Add(5 * time.Minute)
 				break
 			}
 			b.log.Warn("rebalance order failed, trying next exchange",
