@@ -76,7 +76,7 @@ func FormatHourlyReport(report *HourlyReport) string {
 			}
 		}
 
-		buf.WriteString("═══ ARB OPPORTUNITIES (net &gt; 0 bps) ═══\n")
+		buf.WriteString("═══ ARB OPPORTUNITIES (net &gt; 0%) ═══\n")
 		buf.WriteString("<pre>\n")
 		buf.WriteString("Pair     | Direction     |  Net  | Spread | Depth\n")
 		buf.WriteString("---------+---------------+-------+--------+------\n")
@@ -101,7 +101,7 @@ func FormatHourlyReport(report *HourlyReport) string {
 				}
 				dirPad := strings.Repeat(" ", 14-len(dirAB))
 				netStr := formatNet(opp.NetAB)
-				spreadStr := fmt.Sprintf("%.1f", opp.SpreadABMean)
+				spreadStr := fmt.Sprintf("%.3f%%", opp.SpreadABMean/100)
 				depthStr := formatDepth(math.Min(opp.AvgDepthAUSD, opp.AvgDepthBUSD))
 
 				buf.WriteString(fmt.Sprintf("%s%s | %s%s | %6s | %7s | %s\n",
@@ -120,7 +120,7 @@ func FormatHourlyReport(report *HourlyReport) string {
 				}
 				dirPad := strings.Repeat(" ", 14-len(dirBA))
 				netStr := formatNet(opp.NetBA)
-				spreadStr := fmt.Sprintf("%.1f", opp.SpreadBAMean)
+				spreadStr := fmt.Sprintf("%.3f%%", opp.SpreadBAMean/100)
 				depthStr := formatDepth(math.Min(opp.AvgDepthAUSD, opp.AvgDepthBUSD))
 
 				buf.WriteString(fmt.Sprintf("%s%s | %s%s | %6s | %7s | %s\n",
@@ -154,8 +154,8 @@ func FormatHourlyReport(report *HourlyReport) string {
 			countAB := opp.SpreadABCount
 
 			if netAB > 0 {
-				buf.WriteString(fmt.Sprintf("   Gross: +%.1fbps → Net: +%.1fbps (%d/3600 sec)\n",
-					grossAB, netAB, countAB,
+				buf.WriteString(fmt.Sprintf("   Gross: +%.3f%% → Net: +%.3f%% (%d/3600 sec)\n",
+					grossAB/100, netAB/100, countAB,
 				))
 				buf.WriteString(fmt.Sprintf("   Depth: %s / %s | %s↔%s\n",
 					formatDepth(opp.AvgDepthAUSD),
@@ -171,8 +171,8 @@ func FormatHourlyReport(report *HourlyReport) string {
 				netBA := opp.NetBA
 				countBA := opp.SpreadBACount
 
-				buf.WriteString(fmt.Sprintf("   Gross: +%.1fbps → Net: +%.1fbps (%d/3600 sec)\n",
-					grossBA, netBA, countBA,
+				buf.WriteString(fmt.Sprintf("   Gross: +%.3f%% → Net: +%.3f%% (%d/3600 sec)\n",
+					grossBA/100, netBA/100, countBA,
 				))
 				buf.WriteString(fmt.Sprintf("   Depth: %s / %s | %s↔%s\n",
 					formatDepth(opp.AvgDepthBUSD),
@@ -258,7 +258,7 @@ func FormatHourlyReport(report *HourlyReport) string {
 				}
 			}
 			buf.WriteString("</pre>\n")
-			buf.WriteString("RT Net = net after both legs + 2×fees\n")
+			buf.WriteString("RT Net = net after both legs + 2×fees (values in %)\n")
 			buf.WriteString("Fwd = strong leg net, Rev = weak leg net (allowed &lt; 0)\n\n")
 		}
 
@@ -350,12 +350,13 @@ func formatLatency(latencyUs int64) string {
 	return fmt.Sprintf("%.0fms", ms)
 }
 
-// formatNet formats net spread with +/- sign
+// formatNet formats net spread as percentage with +/- sign (input is bps, output is %)
 func formatNet(net float64) string {
-	if net >= 0 {
-		return fmt.Sprintf("+%.1f", net)
+	pct := net / 100.0
+	if pct >= 0 {
+		return fmt.Sprintf("+%.3f%%", pct)
 	}
-	return fmt.Sprintf("%.1f", net)
+	return fmt.Sprintf("%.3f%%", pct)
 }
 
 // formatDepth formats depth as $Xk format
@@ -415,10 +416,10 @@ func extractAndFormatFees(opps []ArbOpportunity) string {
 
 	var fees []string
 	for _, name := range exchanges {
-		fees = append(fees, fmt.Sprintf("%s=%.1f", name, feeMap[name]))
+		fees = append(fees, fmt.Sprintf("%s=%.3f%%", name, feeMap[name]/100))
 	}
 
-	return strings.Join(fees, ", ") + " bps"
+	return strings.Join(fees, ", ")
 }
 
 // getTopOpportunities returns the top N opportunities by max net spread

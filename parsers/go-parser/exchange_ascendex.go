@@ -108,6 +108,18 @@ func (p *AscendEXSpotParser) BuildSubscribeMsg(pairs []string) ([]byte, error) {
 			return nil, fmt.Errorf("ascendex spot marshal: %w", err)
 		}
 		messages = append(messages, string(b))
+
+		// AscendEX does NOT auto-send a snapshot on subscribe — must request explicitly.
+		reqMsg := map[string]interface{}{
+			"op":     "req",
+			"action": "depth-snapshot",
+			"args":   map[string]string{"symbol": symbol},
+		}
+		rb, err := json.Marshal(reqMsg)
+		if err != nil {
+			return nil, fmt.Errorf("ascendex spot snapshot req marshal: %w", err)
+		}
+		messages = append(messages, string(rb))
 	}
 
 	return []byte(strings.Join(messages, "\n")), nil
@@ -123,7 +135,7 @@ func (p *AscendEXSpotParser) ParseMessage(data []byte, pair string) (*RawOrderbo
 	}
 
 	// Skip non-depth messages (e.g., subscription confirmations, pongs)
-	if msg.M != "depth" {
+	if msg.M != "depth" && msg.M != "depth-realtime" && msg.M != "depth-snapshot" && msg.M != "depth-snapshot-realtime" {
 		return nil, nil
 	}
 
@@ -152,9 +164,22 @@ func (p *AscendEXSpotParser) ParseMessage(data []byte, pair string) (*RawOrderbo
 		p.books[symbol] = book
 	}
 
-	// Apply snapshot or delta based on presence of data
-	// If this is the first message (seqnum=0) or seqnum is much higher, treat as snapshot
-	isSnapshot := !exists || depthData.Seqnum <= 1
+	// AscendEX distinguishes snapshots by the m field, not seqnum.
+	isSnapshot := !exists || msg.M == "depth-snapshot" || msg.M == "depth-snapshot-realtime"
+
+	// Drop stale/out-of-order deltas.
+	if !isSnapshot && book.seqnum > 0 && depthData.Seqnum <= book.seqnum {
+		return nil, nil // stale, drop
+	}
+
+	// Gap detection: seqnum must increment by exactly 1 for deltas.
+	if !isSnapshot && book.seqnum > 0 && depthData.Seqnum > book.seqnum+1 {
+		// Gap detected — clear book and wait for next snapshot.
+		book.bids = make(map[string]float64)
+		book.asks = make(map[string]float64)
+		book.seqnum = 0
+		return nil, nil // skip this message, emit nothing until snapshot arrives
+	}
 
 	if isSnapshot {
 		// Full snapshot: replace entire book
@@ -382,6 +407,18 @@ func (p *AscendEXPerpParser) BuildSubscribeMsg(pairs []string) ([]byte, error) {
 			return nil, fmt.Errorf("ascendex perp marshal: %w", err)
 		}
 		messages = append(messages, string(b))
+
+		// AscendEX does NOT auto-send a snapshot on subscribe — must request explicitly.
+		reqMsg := map[string]interface{}{
+			"op":     "req",
+			"action": "depth-snapshot",
+			"args":   map[string]string{"symbol": symbol},
+		}
+		rb, err := json.Marshal(reqMsg)
+		if err != nil {
+			return nil, fmt.Errorf("ascendex perp snapshot req marshal: %w", err)
+		}
+		messages = append(messages, string(rb))
 	}
 
 	return []byte(strings.Join(messages, "\n")), nil
@@ -396,7 +433,7 @@ func (p *AscendEXPerpParser) ParseMessage(data []byte, pair string) (*RawOrderbo
 	}
 
 	// Skip non-depth messages (e.g., subscription confirmations, pongs)
-	if msg.M != "depth" {
+	if msg.M != "depth" && msg.M != "depth-realtime" && msg.M != "depth-snapshot" && msg.M != "depth-snapshot-realtime" {
 		return nil, nil
 	}
 
@@ -425,8 +462,22 @@ func (p *AscendEXPerpParser) ParseMessage(data []byte, pair string) (*RawOrderbo
 		p.books[symbol] = book
 	}
 
-	// Treat as snapshot if first message or low seqnum
-	isSnapshot := !exists || depthData.Seqnum <= 1
+	// AscendEX distinguishes snapshots by the m field, not seqnum.
+	isSnapshot := !exists || msg.M == "depth-snapshot" || msg.M == "depth-snapshot-realtime"
+
+	// Drop stale/out-of-order deltas.
+	if !isSnapshot && book.seqnum > 0 && depthData.Seqnum <= book.seqnum {
+		return nil, nil // stale, drop
+	}
+
+	// Gap detection: seqnum must increment by exactly 1 for deltas.
+	if !isSnapshot && book.seqnum > 0 && depthData.Seqnum > book.seqnum+1 {
+		// Gap detected — clear book and wait for next snapshot.
+		book.bids = make(map[string]float64)
+		book.asks = make(map[string]float64)
+		book.seqnum = 0
+		return nil, nil // skip this message, emit nothing until snapshot arrives
+	}
 
 	if isSnapshot {
 		// Full snapshot: replace entire book
