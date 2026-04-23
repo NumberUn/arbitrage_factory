@@ -194,7 +194,12 @@ func main() {
 	log.Info("position balancer started", zap.Duration("interval", 90*time.Second))
 
 	// Start HTML report scheduler (hourly at :05, daily at 00:05)
-	reportScheduler := NewReportScheduler(store, exchanges, strategy, balancer, telegram, botToken, tradeChatID, log)
+	// Reports go to dedicated report chat, fallback to trade chat, then general
+	reportChatID := os.Getenv("TELEGRAM_REPORT_CHAT_ID")
+	if reportChatID == "" {
+		reportChatID = tradeChatID
+	}
+	reportScheduler := NewReportScheduler(store, exchanges, strategy, balancer, telegram, botToken, reportChatID, log)
 	reportScheduler.Start(ctx)
 	log.Info("report scheduler started")
 

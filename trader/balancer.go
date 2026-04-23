@@ -96,7 +96,7 @@ func (b *Balancer) checkAndRebalance(ctx context.Context) {
 			positions[name] = pos
 		}
 
-		b.log.Debug("position snapshot", zap.String("pair", pair), zap.Any("positions", positions))
+		b.log.Info("position snapshot", zap.String("pair", pair), zap.Any("positions", positions))
 
 		// Sum net across all exchanges to get the aggregate imbalance.
 		var netImbalance float64
@@ -146,11 +146,21 @@ func (b *Balancer) checkAndRebalance(ctx context.Context) {
 		}
 
 		// Try each candidate in order until one accepts the order.
+		// closeSize is capped to the target exchange's own position to prevent overshoot.
 		var rebalanced bool
 		for _, candidate := range ranked {
 			targetName := candidate.name
 			targetExch := b.exchanges[targetName]
-			err := b.closePosition(ctx, targetName, targetExch, pair, netImbalance, closeSize)
+			// Cap close size to the candidate's own absolute position — never close more than they hold
+			candidateCloseSize := closeSize
+			candidateAbsPos := math.Abs(candidate.pos)
+			if candidateAbsPos > 0 && candidateCloseSize > candidateAbsPos {
+				candidateCloseSize = candidateAbsPos
+			}
+			if candidateCloseSize <= 0 {
+				continue // this exchange has no position to close
+			}
+			err := b.closePosition(ctx, targetName, targetExch, pair, netImbalance, candidateCloseSize)
 			if err == nil {
 				rebalanced = true
 				// Cooldown: skip this pair for 5 minutes after successful rebalance
