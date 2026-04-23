@@ -415,6 +415,11 @@ func runArbReport(ctx context.Context, analyzer *ArbAnalyzer, botToken, chatID s
 			zap.Int("quality_rows", len(report.Quality)),
 		)
 	}
+
+	// Send visual HTML report as Telegram document
+	if err := SendScoutHTMLReport(ctx, report, botToken, chatID, logger); err != nil {
+		logger.Error("failed to send HTML arb report", zap.Error(err))
+	}
 }
 
 // runDailyArbReport executes the daily arb analysis and sends to Telegram
@@ -440,6 +445,11 @@ func runDailyArbReport(ctx context.Context, analyzer *ArbAnalyzer, botToken, cha
 			zap.Int("opportunities", len(report.Opportunities)),
 			zap.Int("quality_rows", len(report.Quality)),
 		)
+	}
+
+	// Send visual HTML report as Telegram document
+	if err := SendScoutHTMLReport(ctx, report, botToken, chatID, logger); err != nil {
+		logger.Error("failed to send daily HTML arb report", zap.Error(err))
 	}
 }
 
