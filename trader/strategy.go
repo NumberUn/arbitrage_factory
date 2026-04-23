@@ -433,9 +433,11 @@ func (s *Strategy) executeTrade(ctx context.Context, sig SpreadSignal) {
 		sellStatus = "unknown"
 	}
 
-	// Check for single-leg fill (one succeeded, one failed) — CRITICAL: naked position opened
-	if (buyResult != nil && buyFilledSize > 0 && sellErr != nil) ||
-		(sellResult != nil && sellFilledSize > 0 && buyErr != nil) {
+	// Check for single-leg fill (one succeeded, one failed/unfilled) — CRITICAL: naked position opened
+	// Also catch the case where one side returned a result but with zero fill (e.g. dYdX empty response)
+	buyFailed := buyErr != nil || (buyResult != nil && buyFilledSize == 0)
+	sellFailed := sellErr != nil || (sellResult != nil && sellFilledSize == 0)
+	if (buyFilledSize > 0 && sellFailed) || (sellFilledSize > 0 && buyFailed) {
 		s.log.Error("CRITICAL: single-leg fill, naked position opened — manual review required",
 			zap.String("pair", sig.Pair),
 			zap.String("buy_exch", sig.BuyExch),

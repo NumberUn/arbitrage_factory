@@ -168,6 +168,11 @@ func (d *DYDXClient) PlaceOrder(ctx context.Context, req OrderRequest) (*OrderRe
 	result.Timestamp = time.Now()
 	result.RawJSON = string(respBody)
 
+	// Validate: if relay returned empty/zero response, treat as error
+	if result.OrderID == "" && result.FilledSize == 0 && result.FilledPrice == 0 {
+		return nil, fmt.Errorf("dydx relay: empty response — relay may not be running (body: %s)", string(respBody))
+	}
+
 	// Store market for later cancellation
 	d.orderMarkets.Store(result.OrderID, req.Symbol)
 
