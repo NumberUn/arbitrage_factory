@@ -340,7 +340,24 @@ func (s *Strategy) refreshMarginCache(ctx context.Context) {
 	balances := make(map[string]*Balance, len(s.exchanges))
 	positions := make(map[string][]Position, len(s.exchanges))
 	for name, exch := range s.exchanges {
-		bal, err := exch.GetBalance(ctx, "USDT")
+		// BitMEX uses XBt (satoshi), not USDT. Convert to USD for uniform comparison.
+		var bal *Balance
+		var err error
+		if name == "bitmex" {
+			bal, err = exch.GetBalance(ctx, "XBt")
+			if err == nil && bal != nil {
+				// Convert BTC to approximate USD
+				bal = &Balance{
+					Currency:      "USD",
+					Total:         bal.Total * 77000,
+					Available:     bal.Available * 77000,
+					UnrealizedPnL: bal.UnrealizedPnL / 1e8 * 77000,
+					Timestamp:     bal.Timestamp,
+				}
+			}
+		} else {
+			bal, err = exch.GetBalance(ctx, "USDT")
+		}
 		if err != nil {
 			s.log.Warn("margin cache: GetBalance failed", zap.String("exchange", name), zap.Error(err))
 			continue
