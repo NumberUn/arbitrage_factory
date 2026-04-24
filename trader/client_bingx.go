@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -414,12 +415,19 @@ func (c *BingXClient) GetPositions(ctx context.Context) ([]Position, error) {
 			continue
 		}
 
-		// Map positionSide: BOTH means we use sign of positionAmt (positive=long, negative=short)
+		// In hedge mode, positionSide is "LONG" or "SHORT" explicitly.
+		// In one-way mode, positionSide is "BOTH" and sign of positionAmt determines direction.
+		// Use positionSide when available, fall back to sign of positionAmt.
 		side := SideBuy
-		if posAmt < 0 {
+		if item.PositionSide == "SHORT" {
 			side = SideSell
-			posAmt = -posAmt // Take absolute value for size
+		} else if item.PositionSide == "BOTH" || item.PositionSide == "" {
+			// One-way mode: use sign
+			if posAmt < 0 {
+				side = SideSell
+			}
 		}
+		posAmt = math.Abs(posAmt) // Always store as positive size
 
 		avgPrice, _ := strconv.ParseFloat(item.AvgPrice, 64)
 		unrealizedProfit, _ := strconv.ParseFloat(item.UnrealizedProfit, 64)
