@@ -701,7 +701,8 @@ func (c *ToobitClient) GetPositions(ctx context.Context) ([]Position, error) {
 		Symbol            string  `json:"symbol"`
 		Side              string  `json:"side"`         // LONG or SHORT
 		AvgPrice          string  `json:"avgPrice"`
-		Total             string  `json:"total"`
+		Position          string  `json:"position"`     // position size (contract count)
+		Total             string  `json:"total"`        // may be empty — some API versions use "position" instead
 		Available         string  `json:"available"`
 		LiquidationPrice  string  `json:"liquidationPrice"`
 		Margin            string  `json:"margin"`
@@ -713,8 +714,14 @@ func (c *ToobitClient) GetPositions(ctx context.Context) ([]Position, error) {
 
 	positions := make([]Position, 0, len(items))
 	for _, item := range items {
-		// Skip zero positions
-		total, _ := strconv.ParseFloat(item.Total, 64)
+		// Toobit API may return size in "position", "total", or "available" field
+		total, _ := strconv.ParseFloat(item.Position, 64)
+		if total == 0 {
+			total, _ = strconv.ParseFloat(item.Total, 64)
+		}
+		if total == 0 {
+			total, _ = strconv.ParseFloat(item.Available, 64)
+		}
 		if total == 0 {
 			continue
 		}

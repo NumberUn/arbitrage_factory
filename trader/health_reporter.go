@@ -77,25 +77,23 @@ func (hr *HealthReporter) sendReport(ctx context.Context) {
 		exch := hr.exchanges[name]
 		snap := exchangeSnapshot{name: name}
 
-		// For BitMEX, fetch both USDt (Tether) and XBt (BTC) margins and combine
+		// For BitMEX: use USDt (USDT margin), fall back to XBt (BTC margin) if no USDT
 		if name == "bitmex" {
-			usdtBal, usdtErr := exch.GetBalance(collectCtx, "USDt")
-			xbtBal, xbtErr := exch.GetBalance(collectCtx, "XBt")
-			combined := &Balance{Currency: "USD", Timestamp: time.Now()}
-			if usdtErr == nil && usdtBal != nil {
-				combined.Total += usdtBal.Total
-				combined.Available += usdtBal.Available
+			bal, err := exch.GetBalance(collectCtx, "USDt")
+			if err != nil {
+				// Fallback to XBt
+				bal, err = exch.GetBalance(collectCtx, "XBt")
+				if err == nil && bal != nil {
+					bal = &Balance{
+						Currency:  "USD",
+						Total:     bal.Total * btcRoughUSD,
+						Available: bal.Available * btcRoughUSD,
+						Timestamp: bal.Timestamp,
+					}
+				}
 			}
-			if xbtErr == nil && xbtBal != nil {
-				// XBt values are in BTC (GetBalance divides satoshi by 1e8)
-				combined.Total += xbtBal.Total * btcRoughUSD
-				combined.Available += xbtBal.Available * btcRoughUSD
-			}
-			if usdtErr != nil && xbtErr != nil {
-				snap.balErr = usdtErr
-			} else {
-				snap.balance = combined
-			}
+			snap.balance = bal
+			snap.balErr = err
 		} else {
 			bal, err := exch.GetBalance(collectCtx, "USDT")
 			snap.balance = bal
