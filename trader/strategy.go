@@ -49,13 +49,30 @@ type Strategy struct {
 	exchFailures      map[string]int       // exchange → consecutive failure count
 	exchDisabledUntil map[string]time.Time // exchange → disabled-until time
 	exchCooldownDur   map[string]time.Duration // exchange → current cooldown duration (doubles on repeat failure)
+
+	// Margin/leverage cache: refreshed every marginCacheTTL to avoid REST spam
+	marginMu    sync.Mutex
+	marginCache marginCache
 }
 
 const (
 	circuitBreakerThreshold   = 3
 	circuitBreakerCooldown    = 5 * time.Minute
 	circuitBreakerMaxCooldown = 30 * time.Minute
+
+	maxLeverage        = 3.5
+	marginCacheTTL     = 30 * time.Second
+	marginBufferFactor = 1.5
+	leverageOrderMult  = 2.0 // both legs count toward total leverage
 )
+
+// marginCache holds recently fetched balance and position data to avoid
+// hammering REST endpoints on every TOB update.
+type marginCache struct {
+	balances   map[string]*Balance  // exchange name → balance
+	positions  map[string][]Position // exchange name → positions
+	lastUpdate time.Time
+}
 
 // NewStrategy creates a new forward-only taker strategy
 func NewStrategy(cfg StrategyConfig, exchanges map[string]Exchange, store *TradeStore, telegram *TelegramReporter, log *zap.Logger) *Strategy {
@@ -281,6 +298,12 @@ func (s *Strategy) evaluateDirection(ctx context.Context, pair, sellExch, buyExc
 		}
 	}
 
+	// Margin and leverage gate: verify sufficient margin and that adding both legs
+	// would not push total portfolio leverage above maxLeverage.
+	if !s.checkMarginAndLeverage(ctx, buyExch, sellExch, proposedBuyUSD) {
+		return
+	}
+
 	// Circuit breaker: skip if either exchange is temporarily disabled
 	if s.isExchangeDisabled(buyExch) || s.isExchangeDisabled(sellExch) {
 		return
@@ -309,6 +332,91 @@ func (s *Strategy) evaluateDirection(ctx context.Context, pair, sellExch, buyExc
 	)
 
 	s.executeTrade(ctx, signal)
+}
+
+// refreshMarginCache fetches balances and positions from all exchanges and updates the cache.
+// Must be called with s.marginMu held.
+func (s *Strategy) refreshMarginCache(ctx context.Context) {
+	balances := make(map[string]*Balance, len(s.exchanges))
+	positions := make(map[string][]Position, len(s.exchanges))
+	for name, exch := range s.exchanges {
+		bal, err := exch.GetBalance(ctx, "USDT")
+		if err != nil {
+			s.log.Warn("margin cache: GetBalance failed", zap.String("exchange", name), zap.Error(err))
+			continue
+		}
+		balances[name] = bal
+
+		pos, err := exch.GetPositions(ctx)
+		if err != nil {
+			s.log.Warn("margin cache: GetPositions failed", zap.String("exchange", name), zap.Error(err))
+			continue
+		}
+		positions[name] = pos
+	}
+	s.marginCache = marginCache{
+		balances:   balances,
+		positions:  positions,
+		lastUpdate: time.Now(),
+	}
+}
+
+// checkMarginAndLeverage verifies both exchanges have enough margin and total leverage is within limit.
+// Returns true if trade is allowed, false if it should be skipped.
+func (s *Strategy) checkMarginAndLeverage(ctx context.Context, buyExch, sellExch string, orderSizeUSD float64) bool {
+	s.marginMu.Lock()
+	if time.Since(s.marginCache.lastUpdate) > marginCacheTTL {
+		s.refreshMarginCache(ctx)
+	}
+	balances := s.marginCache.balances
+	positions := s.marginCache.positions
+	s.marginMu.Unlock()
+
+	// Check available margin on both exchanges
+	for _, exchName := range []string{buyExch, sellExch} {
+		bal, ok := balances[exchName]
+		if !ok {
+			s.log.Warn("margin check: no balance data, skipping trade", zap.String("exchange", exchName))
+			return false
+		}
+		required := orderSizeUSD * marginBufferFactor
+		if bal.Available < required {
+			s.log.Warn("margin check: insufficient available margin",
+				zap.String("exchange", exchName),
+				zap.Float64("available", bal.Available),
+				zap.Float64("required", required),
+			)
+			return false
+		}
+	}
+
+	// Sum total balance and total absolute position value across all exchanges
+	var totalBalance, totalPositionUSD float64
+	for exchName, bal := range balances {
+		totalBalance += bal.Total
+		for _, pos := range positions[exchName] {
+			totalPositionUSD += math.Abs(pos.Size * pos.EntryPrice)
+		}
+	}
+
+	if totalBalance <= 0 {
+		s.log.Warn("margin check: total balance is zero or negative, skipping trade")
+		return false
+	}
+
+	// Check whether adding both legs would exceed maxLeverage
+	projectedPositionUSD := totalPositionUSD + orderSizeUSD*leverageOrderMult
+	projectedLeverage := projectedPositionUSD / totalBalance
+	if projectedLeverage > maxLeverage {
+		s.log.Warn("margin check: would exceed max leverage",
+			zap.Float64("current_leverage", totalPositionUSD/totalBalance),
+			zap.Float64("projected_leverage", projectedLeverage),
+			zap.Float64("max_leverage", maxLeverage),
+		)
+		return false
+	}
+
+	return true
 }
 
 // executeTrade simultaneously places buy and sell orders

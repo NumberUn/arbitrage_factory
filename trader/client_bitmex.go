@@ -333,6 +333,36 @@ func (b *BitMEXClient) GetBalance(ctx context.Context, currency string) (*Balanc
 	}, nil
 }
 
+func (b *BitMEXClient) CloseAllPositions(ctx context.Context) (int, error) {
+	positions, err := b.GetPositions(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("bitmex get positions: %w", err)
+	}
+	closed := 0
+	for _, pos := range positions {
+		closeSide := SideSell
+		if pos.Side == SideSell {
+			closeSide = SideBuy
+		}
+		req := OrderRequest{
+			Symbol:      pos.Symbol,
+			Side:        closeSide,
+			Type:        OrderTypeMarket,
+			Size:        pos.Size,
+			TimeInForce: TifIOC,
+			ReduceOnly:  true,
+			ClientID:    fmt.Sprintf("close_all_%d", time.Now().UnixNano()),
+		}
+		_, err := b.PlaceOrder(ctx, req)
+		if err != nil {
+			b.log.Error("close position failed", zap.String("symbol", pos.Symbol), zap.Error(err))
+			continue
+		}
+		closed++
+	}
+	return closed, nil
+}
+
 // --- PriceFeed interface (WS orderbook) ---
 
 func (b *BitMEXClient) Subscribe(ctx context.Context, symbols []string) (<-chan TopOfBook, error) {

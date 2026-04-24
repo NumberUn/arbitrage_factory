@@ -255,6 +255,17 @@ func (c *ToobitClient) Init(ctx context.Context) error {
 	}
 
 	c.log.Info("toobit exchangeInfo loaded", zap.Int("instruments", len(c.instruments)))
+
+	// Switch to one-way mode (no simultaneous long+short)
+	modeParams := url.Values{}
+	modeParams.Set("dualSidePosition", "false")
+	_, err = c.doRequest(ctx, "POST", "/api/v1/futures/positionSide", modeParams.Encode(), "")
+	if err != nil {
+		c.log.Warn("toobit: failed to set one-way mode", zap.Error(err))
+	} else {
+		c.log.Info("toobit: switched to one-way position mode")
+	}
+
 	return nil
 }
 
@@ -776,6 +787,36 @@ func (c *ToobitClient) GetBalance(ctx context.Context, currency string) (*Balanc
 		Available: 0,
 		Timestamp: time.Now(),
 	}, nil
+}
+
+func (c *ToobitClient) CloseAllPositions(ctx context.Context) (int, error) {
+	positions, err := c.GetPositions(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("toobit get positions: %w", err)
+	}
+	closed := 0
+	for _, pos := range positions {
+		closeSide := SideSell
+		if pos.Side == SideSell {
+			closeSide = SideBuy
+		}
+		req := OrderRequest{
+			Symbol:      pos.Symbol,
+			Side:        closeSide,
+			Type:        OrderTypeMarket,
+			Size:        pos.Size,
+			TimeInForce: TifIOC,
+			ReduceOnly:  true,
+			ClientID:    fmt.Sprintf("close_all_%d", time.Now().UnixNano()),
+		}
+		_, err := c.PlaceOrder(ctx, req)
+		if err != nil {
+			c.log.Error("close position failed", zap.String("symbol", pos.Symbol), zap.Error(err))
+			continue
+		}
+		closed++
+	}
+	return closed, nil
 }
 
 func (c *ToobitClient) GetSpotBalance(ctx context.Context) (map[string]float64, error) {

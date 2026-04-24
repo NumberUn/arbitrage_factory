@@ -281,6 +281,36 @@ func (d *DYDXClient) GetBalance(ctx context.Context, currency string) (*Balance,
 	}, nil
 }
 
+func (d *DYDXClient) CloseAllPositions(ctx context.Context) (int, error) {
+	positions, err := d.GetPositions(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("dydx get positions: %w", err)
+	}
+	closed := 0
+	for _, pos := range positions {
+		closeSide := SideSell
+		if pos.Side == SideSell {
+			closeSide = SideBuy
+		}
+		req := OrderRequest{
+			Symbol:      pos.Symbol,
+			Side:        closeSide,
+			Type:        OrderTypeMarket,
+			Size:        pos.Size,
+			TimeInForce: TifIOC,
+			ReduceOnly:  true,
+			ClientID:    fmt.Sprintf("close_all_%d", time.Now().UnixNano()),
+		}
+		_, err := d.PlaceOrder(ctx, req)
+		if err != nil {
+			d.log.Error("close position failed", zap.String("symbol", pos.Symbol), zap.Error(err))
+			continue
+		}
+		closed++
+	}
+	return closed, nil
+}
+
 // --- PriceFeed interface (Indexer WS) ---
 
 func (d *DYDXClient) Subscribe(ctx context.Context, symbols []string) (<-chan TopOfBook, error) {

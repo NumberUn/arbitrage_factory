@@ -37,6 +37,10 @@ type Exchange interface {
 	// MinBaseQty returns the minimum base quantity for the given symbol.
 	// Returns 0 if no minimum is known (treated as "no constraint").
 	MinBaseQty(symbol string) float64
+
+	// CloseAllPositions closes all open positions on this exchange with market orders.
+	// Returns the number of positions closed and any error.
+	CloseAllPositions(ctx context.Context) (int, error)
 }
 
 // PriceFeed delivers real-time top-of-book updates from an exchange.
