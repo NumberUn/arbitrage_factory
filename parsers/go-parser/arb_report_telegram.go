@@ -445,11 +445,17 @@ func getTopOpportunities(opps []ArbOpportunity, topN int) []ArbOpportunity {
 func collectWarnings(report *HourlyReport, validOpps []ArbOpportunity) []string {
 	var warnings []string
 
-	// Check for gap seconds
+	// Gap seconds threshold: only warn if unusually high
+	// For hourly reports: >600 sec (>10 min of missing data out of 3600)
+	// For daily reports: >14400 sec (>4 hours out of 86400)
+	gapThreshold := 600
+	if report.ReportType == "Daily" {
+		gapThreshold = 14400
+	}
 	for _, row := range report.Quality {
-		if row.GapSeconds > 0 {
-			warnings = append(warnings, fmt.Sprintf("⚠️ %s: %d gap seconds in period",
-				row.ExchangeName, row.GapSeconds,
+		if row.GapSeconds > gapThreshold {
+			warnings = append(warnings, fmt.Sprintf("⚠️ %s: %d gap seconds (threshold: %d)",
+				row.ExchangeName, row.GapSeconds, gapThreshold,
 			))
 		}
 	}
@@ -463,16 +469,19 @@ func collectWarnings(report *HourlyReport, validOpps []ArbOpportunity) []string 
 		}
 	}
 
-	// Check for bidirectional opportunities
+	// Check for bidirectional or round-trip opportunities
 	hasBidirectional := false
+	hasRoundTrip := false
 	for _, opp := range validOpps {
 		if opp.Bidirectional {
 			hasBidirectional = true
-			break
+		}
+		if opp.RoundTripViable {
+			hasRoundTrip = true
 		}
 	}
-	if !hasBidirectional && len(validOpps) > 0 {
-		warnings = append(warnings, "⚠️ No bidirectional opportunities found")
+	if !hasBidirectional && !hasRoundTrip && len(validOpps) > 0 {
+		warnings = append(warnings, "⚠️ No bidirectional or round-trip opportunities found")
 	}
 
 	// Check for SPOT↔SPOT pairs

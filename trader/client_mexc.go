@@ -491,6 +491,35 @@ func (c *MEXCClient) GetPositions(ctx context.Context) ([]Position, error) {
 	return positions, nil
 }
 
+func (c *MEXCClient) CloseAllPositions(ctx context.Context) (int, error) {
+	positions, err := c.GetPositions(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("mexc get positions: %w", err)
+	}
+	closed := 0
+	for _, pos := range positions {
+		closeSide := SideSell
+		if pos.Side == SideSell {
+			closeSide = SideBuy
+		}
+		req := OrderRequest{
+			Symbol:      pos.Symbol,
+			Side:        closeSide,
+			Type:        OrderTypeMarket,
+			Size:        pos.Size,
+			TimeInForce: TifIOC,
+			ReduceOnly:  true,
+			ClientID:    fmt.Sprintf("close_all_%d", time.Now().UnixNano()),
+		}
+		if _, err := c.PlaceOrder(ctx, req); err != nil {
+			c.log.Error("close position failed", zap.String("symbol", pos.Symbol), zap.Error(err))
+			continue
+		}
+		closed++
+	}
+	return closed, nil
+}
+
 func (c *MEXCClient) GetBalance(ctx context.Context, currency string) (*Balance, error) {
 	respBody, err := c.doRequest(ctx, "GET", "/api/v1/private/account/assets", nil, nil)
 	if err != nil {

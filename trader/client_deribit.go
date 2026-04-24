@@ -273,6 +273,35 @@ func (d *DeribitClient) GetPositions(ctx context.Context) ([]Position, error) {
 	return positions, nil
 }
 
+func (d *DeribitClient) CloseAllPositions(ctx context.Context) (int, error) {
+	positions, err := d.GetPositions(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("deribit get positions: %w", err)
+	}
+	closed := 0
+	for _, pos := range positions {
+		closeSide := SideSell
+		if pos.Side == SideSell {
+			closeSide = SideBuy
+		}
+		req := OrderRequest{
+			Symbol:      pos.Symbol,
+			Side:        closeSide,
+			Type:        OrderTypeMarket,
+			Size:        pos.Size,
+			TimeInForce: TifIOC,
+			ReduceOnly:  true,
+			ClientID:    fmt.Sprintf("close_all_%d", time.Now().UnixNano()),
+		}
+		if _, err := d.PlaceOrder(ctx, req); err != nil {
+			d.log.Error("close position failed", zap.String("symbol", pos.Symbol), zap.Error(err))
+			continue
+		}
+		closed++
+	}
+	return closed, nil
+}
+
 func (d *DeribitClient) GetBalance(ctx context.Context, currency string) (*Balance, error) {
 	raw, err := d.doPrivate(ctx, "GET", "/private/get_account_summary", map[string]string{
 		"currency": currency,
