@@ -160,7 +160,7 @@ func (hr *HealthReporter) formatReport(snapshots []exchangeSnapshot) string {
 		}
 
 		totalBalance += balUSD
-		sb.WriteString(fmt.Sprintf("%s:%s  $%.2f (avail: $%.2f)\n",
+		sb.WriteString(fmt.Sprintf("%s:%s  $%.2f (avail: $%.2f) [PERP]\n",
 			s.name, padding, balUSD, availUSD))
 	}
 
@@ -215,7 +215,7 @@ func (hr *HealthReporter) formatReport(snapshots []exchangeSnapshot) string {
 				pnlUSD = pos.UnrealizedPnL / 1e8 * btcRoughUSD
 			}
 
-			sb.WriteString(fmt.Sprintf("  %s %s %s @ $%s (PnL: %s$%.2f)\n",
+			sb.WriteString(fmt.Sprintf("  %s %s %s @ $%s [PERP] (PnL: %s$%.2f)\n",
 				normalizeSymbol(pos.Symbol), sideStr, sizeStr, priceStr, pnlSign, pnlUSD))
 
 			// Accumulate exposure and net imbalance by base asset.
@@ -299,15 +299,22 @@ func formatPrice(price float64) string {
 // normalizeSymbol converts exchange-native symbols to a short readable form.
 // e.g. "SOLUSD" → "SOL", "SOL_USDC-PERPETUAL" → "SOL", "XBTUSD" → "BTC"
 func normalizeSymbol(symbol string) string {
-	// BitMEX: XBTUSD → BTC
+	// BitMEX aliases
 	if symbol == "XBTUSD" || symbol == "XBT" {
 		return "BTC"
 	}
-	// Strip common suffixes
-	for _, suffix := range []string{"-PERPETUAL", "_USDC", "_USDT", "USD", "USDT", "USDC", "PERP"} {
+	// Strip common suffixes — longer/more-specific first to avoid partial matches
+	for _, suffix := range []string{"-PERPETUAL", "-SWAP-USDT", "-SWAP-USDC", "-USDT", "-USDC", "-USD", "_USDC", "_USDT", "USDT", "USDC", "USD", "PERP"} {
 		if strings.HasSuffix(symbol, suffix) {
-			return strings.TrimSuffix(symbol, suffix)
+			base := strings.TrimSuffix(symbol, suffix)
+			if base != "" {
+				return base
+			}
 		}
+	}
+	// Hyphen-separated: "SOL-USDT" → "SOL"
+	if idx := strings.Index(symbol, "-"); idx > 0 {
+		return symbol[:idx]
 	}
 	return symbol
 }
