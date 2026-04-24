@@ -422,9 +422,19 @@ func runArbReport(ctx context.Context, analyzer *ArbAnalyzer, botToken, chatID s
 	}
 
 	// Send visual HTML report as Telegram document
-	if err := SendScoutHTMLReport(ctx, report, botToken, chatID, logger); err != nil {
-		logger.Error("failed to send HTML arb report", zap.Error(err))
-	}
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				logger.Error("PANIC in SendScoutHTMLReport", zap.Any("recover", r))
+			}
+		}()
+		logger.Info("sending scout HTML report", zap.String("chatID", chatID))
+		if err := SendScoutHTMLReport(ctx, report, botToken, chatID, logger); err != nil {
+			logger.Error("failed to send HTML arb report", zap.Error(err))
+		} else {
+			logger.Info("scout HTML report sent successfully")
+		}
+	}()
 }
 
 // runDailyArbReport executes the daily arb analysis and sends to Telegram
@@ -453,9 +463,19 @@ func runDailyArbReport(ctx context.Context, analyzer *ArbAnalyzer, botToken, cha
 	}
 
 	// Send visual HTML report as Telegram document
-	if err := SendScoutHTMLReport(ctx, report, botToken, chatID, logger); err != nil {
-		logger.Error("failed to send daily HTML arb report", zap.Error(err))
-	}
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				logger.Error("PANIC in SendScoutHTMLReport (daily)", zap.Any("recover", r))
+			}
+		}()
+		logger.Info("sending daily scout HTML report", zap.String("chatID", chatID))
+		if err := SendScoutHTMLReport(ctx, report, botToken, chatID, logger); err != nil {
+			logger.Error("failed to send daily HTML arb report", zap.Error(err))
+		} else {
+			logger.Info("daily scout HTML report sent successfully")
+		}
+	}()
 }
 
 // runExchangeParser — main loop for a single exchange
