@@ -728,10 +728,28 @@ func (c *ToobitClient) GetPositions(ctx context.Context) ([]Position, error) {
 		avgPrice, _ := strconv.ParseFloat(item.AvgPrice, 64)
 		liqPrice, _ := strconv.ParseFloat(item.LiquidationPrice, 64)
 
+		// Convert REST symbol (SOL-SWAP-USDT) to WS symbol (SOLUSDT) for consistency
+		// with SymbolFor() which returns WS format. This ensures balancer matching works.
+		wsSymbol := item.Symbol
+		if strings.Contains(wsSymbol, "-SWAP-") {
+			// "SOL-SWAP-USDT" → "SOLUSDT"
+			parts := strings.Split(wsSymbol, "-SWAP-")
+			if len(parts) == 2 {
+				wsSymbol = parts[0] + parts[1]
+			}
+		}
+
+		// Convert contract count to base units using contractSize
+		baseSize := total
+		restSym := item.Symbol
+		if info, ok := c.instruments[restSym]; ok && info.ContractSize > 0 {
+			baseSize = total * info.ContractSize
+		}
+
 		positions = append(positions, Position{
-			Symbol:        item.Symbol,
+			Symbol:        wsSymbol,
 			Side:          side,
-			Size:          total,
+			Size:          baseSize,
 			EntryPrice:    avgPrice,
 			UnrealizedPnL: 0, // Toobit response doesn't include UnPnL directly
 			LiquidationPx: liqPrice,
