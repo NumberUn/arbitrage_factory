@@ -209,12 +209,19 @@ func (b *BitMEXClient) PlaceOrder(ctx context.Context, req OrderRequest) (*Order
 
 	ts, _ := time.Parse(time.RFC3339Nano, resp.Timestamp)
 
+	// Convert CumQty from contracts to base units: base = contracts / avgPrice
+	// BitMEX contracts are $1 each, so 10 contracts at $85 = 10/85 = 0.1176 SOL
+	filledBase := resp.CumQty
+	if resp.AvgPx > 0 {
+		filledBase = resp.CumQty / resp.AvgPx
+	}
+
 	return &OrderResult{
 		OrderID:     resp.OrderID,
 		ClientID:    resp.ClOrdID,
 		Symbol:      resp.Symbol,
 		Side:        side,
-		FilledSize:  resp.CumQty,
+		FilledSize:  filledBase,
 		FilledPrice: resp.AvgPx,
 		Status:      status,
 		Timestamp:   ts,
