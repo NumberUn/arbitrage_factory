@@ -77,13 +77,30 @@ func (hr *HealthReporter) sendReport(ctx context.Context) {
 		exch := hr.exchanges[name]
 		snap := exchangeSnapshot{name: name}
 
-		// Try USDT first; fall back to XBt for BitMEX
-		bal, err := exch.GetBalance(collectCtx, "USDT")
-		if err != nil && name == "bitmex" {
-			bal, err = exch.GetBalance(collectCtx, "XBt")
+		// For BitMEX, fetch both USDT and XBt (BTC) margins and combine
+		if name == "bitmex" {
+			usdtBal, usdtErr := exch.GetBalance(collectCtx, "USDT")
+			xbtBal, xbtErr := exch.GetBalance(collectCtx, "XBt")
+			combined := &Balance{Currency: "USD", Timestamp: time.Now()}
+			if usdtErr == nil && usdtBal != nil {
+				combined.Total += usdtBal.Total
+				combined.Available += usdtBal.Available
+			}
+			if xbtErr == nil && xbtBal != nil {
+				// XBt values are in BTC (GetBalance divides satoshi by 1e8)
+				combined.Total += xbtBal.Total * btcRoughUSD
+				combined.Available += xbtBal.Available * btcRoughUSD
+			}
+			if usdtErr != nil && xbtErr != nil {
+				snap.balErr = usdtErr
+			} else {
+				snap.balance = combined
+			}
+		} else {
+			bal, err := exch.GetBalance(collectCtx, "USDT")
+			snap.balance = bal
+			snap.balErr = err
 		}
-		snap.balance = bal
-		snap.balErr = err
 
 		pos, posErr := exch.GetPositions(collectCtx)
 		snap.positions = pos
@@ -192,10 +209,10 @@ func (hr *HealthReporter) formatReport(snapshots []exchangeSnapshot) string {
 			sizeStr := formatSize(pos.Size)
 			priceStr := formatPrice(pos.EntryPrice)
 
-			// Convert PnL from satoshi for BitMEX XBt accounts.
+			// BitMEX unrealisedPnl is always in satoshi regardless of margin mode
 			pnlUSD := pos.UnrealizedPnL
-			if s.name == "bitmex" && s.balance != nil && s.balance.Currency == "XBt" {
-				pnlUSD = pos.UnrealizedPnL * btcRoughUSD
+			if s.name == "bitmex" {
+				pnlUSD = pos.UnrealizedPnL / 1e8 * btcRoughUSD
 			}
 
 			sb.WriteString(fmt.Sprintf("  %s %s %s @ $%s (PnL: %s$%.2f)\n",
