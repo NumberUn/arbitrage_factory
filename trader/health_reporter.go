@@ -25,7 +25,7 @@ func NewHealthReporter(exchanges map[string]Exchange, telegram *TelegramReporter
 		exchanges: exchanges,
 		telegram:  telegram,
 		log:       log,
-		interval:  30 * time.Minute,
+		interval:  3 * time.Minute,
 	}
 }
 

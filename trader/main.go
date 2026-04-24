@@ -207,7 +207,7 @@ func main() {
 	healthTelegram := NewTelegramReporter(botToken, chatID, log)
 	healthReporter := NewHealthReporter(exchanges, healthTelegram, log)
 	healthReporter.Start(ctx)
-	log.Info("health reporter started", zap.Duration("interval", 30*time.Minute))
+	log.Info("health reporter started", zap.Duration("interval", 3*time.Minute))
 
 	// Wait for shutdown signal
 	sigCh := make(chan os.Signal, 1)
