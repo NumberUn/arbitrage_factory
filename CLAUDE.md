@@ -96,7 +96,16 @@ Whenever Claude Code (or any agent) pauses for a long-running background task, d
 - What it is waiting for (task name / PID / command).
 - The absolute wall-clock deadline it will wait until (e.g. `waiting until 12:35 UTC (≈8 min)`), not just a relative duration.
 Before each re-check, print a one-line status: `checked at HH:MM — still running, next check at HH:MM`. If the deadline passes without completion, stop, report, and escalate — never silently extend the wait. This prevents ambiguity between "hung" and "still working".
-## 8. Orderbook Parser Sanity Checks — MANDATORY
+## 8. Exchange API Documentation — MANDATORY
+**Never guess API behavior. Always verify against official documentation first.**
+- Before calling ANY exchange API endpoint (REST or WebSocket), fetch and read the official documentation for that endpoint.
+- When delegating API-related code to subagents, the prompt MUST include relevant documentation quotes — endpoint URL, request/response format, required parameters, error codes.
+- If documentation is unavailable or ambiguous, test the endpoint with a minimal curl/wget call and inspect the raw response BEFORE writing Go code.
+- Common mistakes this prevents: wrong endpoint paths (e.g. Toobit `positionSide` 404), wrong parameter names, wrong response field types (BingX `orderId` as number), wrong authentication methods (dYdX v4 Cosmos signing vs v3 API keys).
+- **For Opus (Role A):** Every agent prompt that involves exchange API calls must include a section "## API Reference" with copied documentation snippets. Agents must not rely on training data for API details — it's often outdated.
+- **For Claude Code (Role B):** If a deploy task involves an API call that returns an unexpected error, capture the full request and response and report it. Do not retry with guessed parameters.
+
+## 9. Orderbook Parser Sanity Checks — MANDATORY
 **Every new exchange parser MUST pass verification before deploy.**
 Before writing a new parser, read `docs/NEW_EXCHANGE_CHECKLIST.md` — it is the single source of truth.
 Non-negotiable requirements for every parser:

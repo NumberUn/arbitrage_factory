@@ -256,15 +256,9 @@ func (c *ToobitClient) Init(ctx context.Context) error {
 
 	c.log.Info("toobit exchangeInfo loaded", zap.Int("instruments", len(c.instruments)))
 
-	// Switch to one-way mode (no simultaneous long+short)
-	modeParams := url.Values{}
-	modeParams.Set("dualSidePosition", "false")
-	_, err = c.doRequest(ctx, "POST", "/api/v1/futures/positionSide", modeParams.Encode(), "")
-	if err != nil {
-		c.log.Warn("toobit: failed to set one-way mode", zap.Error(err))
-	} else {
-		c.log.Info("toobit: switched to one-way position mode")
-	}
+	// Note: Toobit only supports hedge mode (simultaneous long+short).
+	// One-way mode is not available per Toobit documentation.
+	// Orders must use BUY_OPEN/SELL_OPEN/BUY_CLOSE/SELL_CLOSE side values.
 
 	return nil
 }
