@@ -12,10 +12,10 @@ import (
 // roughPriceUSD maps normalized pair base asset to a rough USD price for imbalance sizing.
 // These are intentionally conservative estimates — they only gate the min/max USD thresholds.
 var roughPriceUSD = map[string]float64{
-	"BTC": 100_000,
-	"ETH": 3_500,
-	"SOL": 170,
-	"XBT": 100_000, // BitMEX alias for BTC
+	"BTC": 77_000,
+	"ETH": 2_300,
+	"SOL": 85,
+	"XBT": 77_000, // BitMEX alias for BTC
 }
 
 // defaultRoughPrice is used when the pair base asset is not in roughPriceUSD.
@@ -117,25 +117,37 @@ func (b *Balancer) checkAndRebalance(ctx context.Context) {
 			zap.Float64("imbalance_usd", imbalanceUSD),
 		)
 
-		// Build a ranked list of exchanges by descending absolute position so we
-		// can fall back to the next-best candidate if the top one is unreachable.
+		// Find exchanges that CONTRIBUTE to the imbalance direction.
+		// If net > 0 (overall long), find exchanges with positive positions (long) to sell.
+		// If net < 0 (overall short), find exchanges with negative positions (short) to buy.
 		type exchPos struct {
 			name string
 			pos  float64
 		}
-		ranked := make([]exchPos, 0, len(positions))
+		var candidates []exchPos
 		for name, pos := range positions {
-			ranked = append(ranked, exchPos{name, pos})
-		}
-		// Simple insertion sort — the slice is tiny (2–5 exchanges).
-		for i := 1; i < len(ranked); i++ {
-			for j := i; j > 0 && math.Abs(ranked[j].pos) > math.Abs(ranked[j-1].pos); j-- {
-				ranked[j], ranked[j-1] = ranked[j-1], ranked[j]
+			// Only consider exchanges whose position is in the SAME direction as the imbalance
+			if netImbalance > 0 && pos > 0 {
+				candidates = append(candidates, exchPos{name, pos})
+			} else if netImbalance < 0 && pos < 0 {
+				candidates = append(candidates, exchPos{name, pos})
 			}
 		}
 
-		if len(ranked) == 0 {
+		if len(candidates) == 0 {
+			b.log.Warn("no exchange has position in imbalance direction — cannot rebalance",
+				zap.String("pair", pair),
+				zap.Float64("net_imbalance", netImbalance),
+				zap.Any("positions", positions),
+			)
 			continue
+		}
+
+		// Sort by descending |position| — close the biggest contributor first
+		for i := 1; i < len(candidates); i++ {
+			for j := i; j > 0 && math.Abs(candidates[j].pos) > math.Abs(candidates[j-1].pos); j-- {
+				candidates[j], candidates[j-1] = candidates[j-1], candidates[j]
+			}
 		}
 
 		// Size of the close order = net imbalance, capped at max_rebalance_usd.
@@ -148,17 +160,17 @@ func (b *Balancer) checkAndRebalance(ctx context.Context) {
 		// Try each candidate in order until one accepts the order.
 		// closeSize is capped to the target exchange's own position to prevent overshoot.
 		var rebalanced bool
-		for _, candidate := range ranked {
+		for _, candidate := range candidates {
 			targetName := candidate.name
 			targetExch := b.exchanges[targetName]
-			// Cap close size to the candidate's own absolute position — never close more than they hold
+			// Cap close size to the candidate's own absolute position
 			candidateCloseSize := closeSize
 			candidateAbsPos := math.Abs(candidate.pos)
 			if candidateAbsPos > 0 && candidateCloseSize > candidateAbsPos {
 				candidateCloseSize = candidateAbsPos
 			}
 			if candidateCloseSize <= 0 {
-				continue // this exchange has no position to close
+				continue
 			}
 			err := b.closePosition(ctx, targetName, targetExch, pair, netImbalance, candidateCloseSize)
 			if err == nil {
