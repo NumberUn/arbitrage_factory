@@ -318,10 +318,14 @@ func (b *BitMEXClient) GetBalance(ctx context.Context, currency string) (*Balanc
 		return nil, fmt.Errorf("bitmex parse margin: %w", err)
 	}
 
-	// BitMEX returns values in satoshi for XBt, convert to BTC
+	// BitMEX returns values in smallest units:
+	// XBt: satoshi (1 BTC = 1e8 XBt)
+	// USDt: micro-USDT (1 USDT = 1e6 USDt units)
 	divisor := 1.0
 	if margin.Currency == "XBt" {
 		divisor = 1e8
+	} else if margin.Currency == "USDt" {
+		divisor = 1e6
 	}
 
 	return &Balance{

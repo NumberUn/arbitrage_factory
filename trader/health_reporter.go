@@ -77,9 +77,9 @@ func (hr *HealthReporter) sendReport(ctx context.Context) {
 		exch := hr.exchanges[name]
 		snap := exchangeSnapshot{name: name}
 
-		// For BitMEX, fetch both USDT and XBt (BTC) margins and combine
+		// For BitMEX, fetch both USDt (Tether) and XBt (BTC) margins and combine
 		if name == "bitmex" {
-			usdtBal, usdtErr := exch.GetBalance(collectCtx, "USDT")
+			usdtBal, usdtErr := exch.GetBalance(collectCtx, "USDt")
 			xbtBal, xbtErr := exch.GetBalance(collectCtx, "XBt")
 			combined := &Balance{Currency: "USD", Timestamp: time.Now()}
 			if usdtErr == nil && usdtBal != nil {

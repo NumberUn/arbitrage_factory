@@ -340,19 +340,23 @@ func (s *Strategy) refreshMarginCache(ctx context.Context) {
 	balances := make(map[string]*Balance, len(s.exchanges))
 	positions := make(map[string][]Position, len(s.exchanges))
 	for name, exch := range s.exchanges {
-		// BitMEX uses XBt (satoshi), not USDT. Convert to USD for uniform comparison.
+		// BitMEX uses "USDt" (lowercase t) for Tether, not "USDT".
+		// Try USDt first (USDT margin), fall back to XBt (BTC margin).
 		var bal *Balance
 		var err error
 		if name == "bitmex" {
-			bal, err = exch.GetBalance(ctx, "XBt")
-			if err == nil && bal != nil {
-				// Convert BTC to approximate USD
-				bal = &Balance{
-					Currency:      "USD",
-					Total:         bal.Total * 77000,
-					Available:     bal.Available * 77000,
-					UnrealizedPnL: bal.UnrealizedPnL / 1e8 * 77000,
-					Timestamp:     bal.Timestamp,
+			bal, err = exch.GetBalance(ctx, "USDt")
+			if err != nil {
+				// Fallback to XBt (BTC-margined account)
+				bal, err = exch.GetBalance(ctx, "XBt")
+				if err == nil && bal != nil {
+					bal = &Balance{
+						Currency:      "USD",
+						Total:         bal.Total * 77000,
+						Available:     bal.Available * 77000,
+						UnrealizedPnL: bal.UnrealizedPnL * 77000,
+						Timestamp:     bal.Timestamp,
+					}
 				}
 			}
 		} else {
