@@ -203,6 +203,12 @@ func main() {
 	reportScheduler.Start(ctx)
 	log.Info("report scheduler started")
 
+	// Start health reporter (balances + positions every 30 min to health chat)
+	healthTelegram := NewTelegramReporter(botToken, chatID, log)
+	healthReporter := NewHealthReporter(exchanges, healthTelegram, log)
+	healthReporter.Start(ctx)
+	log.Info("health reporter started", zap.Duration("interval", 30*time.Minute))
+
 	// Wait for shutdown signal
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
