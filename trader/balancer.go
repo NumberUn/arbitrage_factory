@@ -195,18 +195,20 @@ func (b *Balancer) getNetPosition(ctx context.Context, exch Exchange, pair strin
 		return 0, err
 	}
 
+	// Sum all positions for this symbol (exchange may return multiple entries,
+	// e.g. BingX hedge mode returns separate LONG and SHORT positions).
+	var netPos float64
 	for _, p := range positions {
 		if p.Symbol != symbol {
 			continue
 		}
 		if p.Side == SideBuy {
-			return p.Size, nil
+			netPos += p.Size
+		} else {
+			netPos -= p.Size
 		}
-		return -p.Size, nil
 	}
-
-	// No position for this symbol — that's fine, return 0.
-	return 0, nil
+	return netPos, nil
 }
 
 // closePosition places a market order in the opposite direction to reduce/close a
