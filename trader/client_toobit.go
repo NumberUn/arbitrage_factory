@@ -453,6 +453,15 @@ func (c *ToobitClient) PlaceOrder(ctx context.Context, req OrderRequest) (*Order
 		return nil, err
 	}
 
+	// Log raw response for debugging order issues
+	c.log.Info("toobit order raw response",
+		zap.String("symbol", restSymbol),
+		zap.String("side", toobitSide),
+		zap.Float64("qty", size),
+		zap.Bool("market", isMarket),
+		zap.String("raw", string(respBody)),
+	)
+
 	type orderResp struct {
 		OrderID     string `json:"orderId"`
 		ClientID    string `json:"clientOrderId"`
@@ -500,11 +509,8 @@ func (c *ToobitClient) PlaceOrder(ctx context.Context, req OrderRequest) (*Order
 		side = SideSell
 	}
 
-	// Parse quantity: prefer executedQty for filled size
+	// Parse quantity: use executedQty only (OrigQty fallback masks unfilled/rejected orders)
 	filledSize, _ := strconv.ParseFloat(resp.ExecutedQty, 64)
-	if filledSize == 0 {
-		filledSize, _ = strconv.ParseFloat(resp.OrigQty, 64)
-	}
 
 	// Parse fill price: avgPrice is set after fill, fall back to price
 	filledPrice, _ := strconv.ParseFloat(resp.AvgPrice, 64)
@@ -644,11 +650,8 @@ func (c *ToobitClient) PlaceSpotOrder(ctx context.Context, req OrderRequest) (*O
 		side = SideSell
 	}
 
-	// Parse quantity: prefer executedQty for filled size
+	// Parse quantity: use executedQty only (OrigQty fallback masks unfilled/rejected orders)
 	filledSize, _ := strconv.ParseFloat(resp.ExecutedQty, 64)
-	if filledSize == 0 {
-		filledSize, _ = strconv.ParseFloat(resp.OrigQty, 64)
-	}
 
 	// Parse fill price: avgPrice is set after fill, fall back to price
 	filledPrice, _ := strconv.ParseFloat(resp.AvgPrice, 64)
