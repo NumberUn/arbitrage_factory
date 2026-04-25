@@ -45,16 +45,16 @@ type OrderRequest struct {
 
 // OrderResult is what we get back after placing an order
 type OrderResult struct {
-	OrderID    string    // Exchange-assigned order ID
-	ClientID   string    // Our client ID (echo back)
-	Symbol     string    // Exchange-native symbol
-	Side       Side      // buy or sell
-	FilledSize float64   // How much was actually filled
-	FilledPrice float64  // Average fill price
-	Status     string    // "filled", "partial", "rejected", "cancelled"
-	Fee        float64   // Fee charged (in quote currency)
-	Timestamp  time.Time // When the fill happened
-	RawJSON    string    // Raw exchange response for debugging
+	OrderID     string    `json:"order_id"`
+	ClientID    string    `json:"client_id"`
+	Symbol      string    `json:"symbol"`
+	Side        Side      `json:"side"`
+	FilledSize  float64   `json:"filled_size"`
+	FilledPrice float64   `json:"filled_price"`
+	Status      string    `json:"status"`
+	Fee         float64   `json:"fee"`
+	Timestamp   time.Time `json:"timestamp"`
+	RawJSON     string    `json:"raw_json"`
 }
 
 // Position represents an open position on one exchange

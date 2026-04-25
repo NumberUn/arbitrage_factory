@@ -697,20 +697,43 @@ func (c *ToobitClient) GetPositions(ctx context.Context) ([]Position, error) {
 		return nil, err
 	}
 
-	var items []struct {
-		Symbol            string  `json:"symbol"`
-		Side              string  `json:"side"`         // LONG or SHORT
-		AvgPrice          string  `json:"avgPrice"`
-		Position          string  `json:"position"`     // position size (contract count)
-		Total             string  `json:"total"`        // may be empty — some API versions use "position" instead
-		Available         string  `json:"available"`
-		LiquidationPrice  string  `json:"liquidationPrice"`
-		Margin            string  `json:"margin"`
-		Leverage          string  `json:"leverage"`
+	// Log raw response first for debugging
+	rawLen := len(respBody)
+	if rawLen > 500 {
+		rawLen = 500
 	}
+	c.log.Info("toobit GetPositions raw",
+		zap.String("raw_preview", string(respBody[:rawLen])),
+	)
+
+	type posItem struct {
+		Symbol            string `json:"symbol"`
+		Side              string `json:"side"`         // LONG or SHORT
+		AvgPrice          string `json:"avgPrice"`
+		Position          string `json:"position"`     // position size (contract count)
+		Total             string `json:"total"`        // may be empty — some API versions use "position" instead
+		Available         string `json:"available"`
+		LiquidationPrice  string `json:"liquidationPrice"`
+		Margin            string `json:"margin"`
+		Leverage          string `json:"leverage"`
+	}
+
+	var items []posItem
 	if err := json.Unmarshal(respBody, &items); err != nil {
-		return nil, fmt.Errorf("toobit parse positions: %w", err)
+		// Toobit may wrap in {"code":0,"data":[...]} — try unwrapping
+		var wrapped struct {
+			Code int       `json:"code"`
+			Data []posItem `json:"data"`
+		}
+		if err2 := json.Unmarshal(respBody, &wrapped); err2 == nil && len(wrapped.Data) > 0 {
+			items = wrapped.Data
+			c.log.Info("toobit positions: unwrapped from {data:[...]}", zap.Int("count", len(items)))
+		} else {
+			return nil, fmt.Errorf("toobit parse positions: %w (raw: %s)", err, string(respBody[:rawLen]))
+		}
 	}
+
+	c.log.Info("toobit GetPositions parsed", zap.Int("items_count", len(items)))
 
 	positions := make([]Position, 0, len(items))
 	for _, item := range items {
@@ -752,6 +775,18 @@ func (c *ToobitClient) GetPositions(ctx context.Context) ([]Position, error) {
 		if info, ok := c.instruments[restSym]; ok && info.ContractSize > 0 {
 			baseSize = total * info.ContractSize
 		}
+
+		c.log.Info("toobit position item",
+			zap.String("symbol", item.Symbol),
+			zap.String("ws_symbol", wsSymbol),
+			zap.String("side", item.Side),
+			zap.String("position_field", item.Position),
+			zap.String("total_field", item.Total),
+			zap.String("available_field", item.Available),
+			zap.Float64("parsed_total", total),
+			zap.Float64("base_size", baseSize),
+			zap.String("rest_sym_for_instruments", restSym),
+		)
 
 		positions = append(positions, Position{
 			Symbol:        wsSymbol,

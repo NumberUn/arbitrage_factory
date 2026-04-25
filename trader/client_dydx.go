@@ -173,6 +173,38 @@ func (d *DYDXClient) PlaceOrder(ctx context.Context, req OrderRequest) (*OrderRe
 		return nil, fmt.Errorf("dydx relay: empty response — relay may not be running (body: %s)", string(respBody))
 	}
 
+	// dYdX short-term orders: relay returns "submitted" but fill happens async.
+	// Poll the indexer fills endpoint for up to 3 seconds to get fill info.
+	if result.FilledSize == 0 && result.Status == "submitted" {
+		d.log.Info("dydx order submitted, polling for fill",
+			zap.String("order_id", result.OrderID),
+			zap.String("market", req.Symbol),
+		)
+		for i := 0; i < 6; i++ {
+			time.Sleep(500 * time.Millisecond)
+			fillSize, fillPrice, err := d.pollFill(ctx, req.Symbol)
+			if err != nil {
+				d.log.Warn("dydx fill poll error", zap.Error(err))
+				continue
+			}
+			if fillSize > 0 {
+				result.FilledSize = fillSize
+				result.FilledPrice = fillPrice
+				result.Status = "filled"
+				d.log.Info("dydx fill detected",
+					zap.Float64("filled_size", fillSize),
+					zap.Float64("filled_price", fillPrice),
+				)
+				break
+			}
+		}
+		if result.FilledSize == 0 {
+			d.log.Warn("dydx order submitted but no fill detected after polling",
+				zap.String("order_id", result.OrderID),
+			)
+		}
+	}
+
 	// Store market for later cancellation
 	d.orderMarkets.Store(result.OrderID, req.Symbol)
 
@@ -309,6 +341,42 @@ func (d *DYDXClient) CloseAllPositions(ctx context.Context) (int, error) {
 		closed++
 	}
 	return closed, nil
+}
+
+// pollFill checks the indexer fills endpoint for recent fills on the given market.
+// Returns (filledSize, avgPrice, error).
+func (d *DYDXClient) pollFill(ctx context.Context, market string) (float64, float64, error) {
+	path := fmt.Sprintf("/fills?address=%s&subaccountNumber=%d&market=%s&limit=1", d.address, d.subaccount, market)
+	raw, err := d.indexerGet(ctx, path)
+	if err != nil {
+		return 0, 0, err
+	}
+
+	var resp struct {
+		Fills []struct {
+			Size      string `json:"size"`
+			Price     string `json:"price"`
+			CreatedAt string `json:"createdAt"`
+		} `json:"fills"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return 0, 0, fmt.Errorf("dydx parse fills: %w", err)
+	}
+
+	if len(resp.Fills) == 0 {
+		return 0, 0, nil
+	}
+
+	// Check if the most recent fill is fresh (within last 10 seconds)
+	fill := resp.Fills[0]
+	createdAt, err := time.Parse(time.RFC3339Nano, fill.CreatedAt)
+	if err == nil && time.Since(createdAt) > 10*time.Second {
+		return 0, 0, nil // stale fill, not ours
+	}
+
+	size := parseFloat(fill.Size)
+	price := parseFloat(fill.Price)
+	return size, price, nil
 }
 
 // --- PriceFeed interface (Indexer WS) ---
