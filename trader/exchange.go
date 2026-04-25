@@ -43,6 +43,11 @@ type Exchange interface {
 	CloseAllPositions(ctx context.Context) (int, error)
 }
 
+// SpotBalancer is optionally implemented by exchanges that have separate spot wallets.
+type SpotBalancer interface {
+	GetSpotBalance(ctx context.Context, currency string) (*Balance, error)
+}
+
 // PriceFeed delivers real-time top-of-book updates from an exchange.
 // Each exchange client also implements this to stream its own orderbook.
 type PriceFeed interface {

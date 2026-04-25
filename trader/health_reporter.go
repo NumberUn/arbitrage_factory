@@ -52,11 +52,13 @@ func (hr *HealthReporter) runLoop(ctx context.Context) {
 
 // exchangeSnapshot holds collected data for one exchange.
 type exchangeSnapshot struct {
-	name      string
-	balance   *Balance
-	balErr    error
-	positions []Position
-	posErr    error
+	name        string
+	balance     *Balance
+	balErr      error
+	spotBalance *Balance // spot balance (may be nil)
+	spotBalErr  error
+	positions   []Position
+	posErr      error
 }
 
 func (hr *HealthReporter) sendReport(ctx context.Context) {
@@ -98,6 +100,12 @@ func (hr *HealthReporter) sendReport(ctx context.Context) {
 			bal, err := exch.GetBalance(collectCtx, "USDT")
 			snap.balance = bal
 			snap.balErr = err
+		}
+
+		if sb, ok := exch.(SpotBalancer); ok {
+			spotBal, spotErr := sb.GetSpotBalance(collectCtx, "USDT")
+			snap.spotBalance = spotBal
+			snap.spotBalErr = spotErr
 		}
 
 		pos, posErr := exch.GetPositions(collectCtx)
@@ -160,6 +168,19 @@ func (hr *HealthReporter) formatReport(snapshots []exchangeSnapshot) string {
 		totalBalance += balUSD
 		sb.WriteString(fmt.Sprintf("%s:%s  $%.2f (avail: $%.2f) [PERP]\n",
 			s.name, padding, balUSD, availUSD))
+
+		// Spot balance (if available and non-zero)
+		if s.spotBalErr != nil {
+			hr.log.Warn("health reporter: GetSpotBalance failed",
+				zap.String("exchange", s.name),
+				zap.Error(s.spotBalErr),
+			)
+		} else if s.spotBalance != nil && s.spotBalance.Total > 0 {
+			spotPadding := strings.Repeat(" ", len(s.name)+1) // align under the exchange name + ':'
+			totalBalance += s.spotBalance.Total
+			sb.WriteString(fmt.Sprintf("%s%s  $%.2f (avail: $%.2f) [SPOT]\n",
+				spotPadding, padding, s.spotBalance.Total, s.spotBalance.Available))
+		}
 	}
 
 	sb.WriteString("─────────────────\n")

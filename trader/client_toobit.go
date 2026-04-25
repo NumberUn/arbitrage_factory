@@ -873,7 +873,7 @@ func (c *ToobitClient) CloseAllPositions(ctx context.Context) (int, error) {
 	return closed, nil
 }
 
-func (c *ToobitClient) GetSpotBalance(ctx context.Context) (map[string]float64, error) {
+func (c *ToobitClient) GetSpotBalances(ctx context.Context) (map[string]float64, error) {
 	respBody, err := c.doRequest(ctx, "GET", "/api/v1/account", "", "")
 	if err != nil {
 		return nil, err
@@ -906,6 +906,60 @@ func (c *ToobitClient) GetSpotBalance(ctx context.Context) (map[string]float64, 
 	}
 
 	return balances, nil
+}
+
+// GetSpotBalance implements SpotBalancer — returns spot wallet balance for a single currency.
+func (c *ToobitClient) GetSpotBalance(ctx context.Context, currency string) (*Balance, error) {
+	respBody, err := c.doRequest(ctx, "GET", "/api/v1/account", "", "")
+	if err != nil {
+		return nil, err
+	}
+
+	rawLen := len(respBody)
+	if rawLen > 500 {
+		rawLen = 500
+	}
+	c.log.Info("toobit GetSpotBalance raw",
+		zap.String("raw_preview", string(respBody[:rawLen])),
+	)
+
+	type balItem struct {
+		Asset  string `json:"asset"`
+		Free   string `json:"free"`
+		Locked string `json:"locked"`
+	}
+	var items []balItem
+
+	if err := json.Unmarshal(respBody, &items); err != nil {
+		var wrapped struct {
+			Balances []balItem `json:"balances"`
+		}
+		if err2 := json.Unmarshal(respBody, &wrapped); err2 == nil {
+			items = wrapped.Balances
+		} else {
+			return nil, fmt.Errorf("toobit parse spot balance: %w (raw: %s)", err, string(respBody[:rawLen]))
+		}
+	}
+
+	for _, item := range items {
+		if item.Asset == currency {
+			free, _ := strconv.ParseFloat(item.Free, 64)
+			locked, _ := strconv.ParseFloat(item.Locked, 64)
+			return &Balance{
+				Currency:  currency,
+				Total:     free + locked,
+				Available: free,
+				Timestamp: time.Now(),
+			}, nil
+		}
+	}
+
+	return &Balance{
+		Currency:  currency,
+		Total:     0,
+		Available: 0,
+		Timestamp: time.Now(),
+	}, nil
 }
 
 // --- PriceFeed interface (WS orderbook) ---

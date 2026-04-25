@@ -456,6 +456,7 @@ func (s *Strategy) executeTrade(ctx context.Context, sig SpreadSignal) {
 		Side:        SideBuy,
 		Type:        OrderTypeMarket,
 		Size:        size,
+		Price:       sig.BuyPrice, // hint for exchanges that need limit price (dYdX)
 		TimeInForce: TifIOC,
 		ClientID:    clientID + "_buy",
 	}
@@ -464,6 +465,7 @@ func (s *Strategy) executeTrade(ctx context.Context, sig SpreadSignal) {
 		Side:        SideSell,
 		Type:        OrderTypeMarket,
 		Size:        size,
+		Price:       sig.SellPrice, // hint for exchanges that need limit price (dYdX)
 		TimeInForce: TifIOC,
 		ClientID:    clientID + "_sell",
 	}

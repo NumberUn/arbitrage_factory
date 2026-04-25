@@ -144,6 +144,35 @@ app.post('/order', async (req, res) => {
     // which avoids on-chain gas fees and is faster
     const isShortTerm = (time_in_force === 'ioc' || time_in_force === 'fok' || type === 'market');
 
+    // dYdX has no true market orders — all orders are limit.
+    // For IOC "market" orders, set an aggressive price (5% slippage from mid).
+    // If caller provides a price, use it directly.
+    let orderPrice = Number(price || 0);
+    if (orderPrice <= 0 || type === 'market') {
+      // Fetch current oracle/market price from indexer to set aggressive limit
+      try {
+        const mkts = await client.indexerClient.markets.getPerpetualMarkets();
+        const mktsData = mkts.markets || mkts;
+        const mktInfo = mktsData[market];
+        if (mktInfo && mktInfo.oraclePrice) {
+          const oraclePrice = Number(mktInfo.oraclePrice);
+          // 5% slippage: buy high, sell low
+          if (side === 'buy') {
+            orderPrice = oraclePrice * 1.05;
+          } else {
+            orderPrice = oraclePrice * 0.95;
+          }
+          console.log(`Market order: using oracle price ${oraclePrice} → aggressive limit ${orderPrice.toFixed(4)} (side=${side})`);
+        } else {
+          console.warn(`No oracle price for ${market}, using caller price ${price}`);
+          orderPrice = Number(price) || 1; // fallback to avoid 0
+        }
+      } catch (e) {
+        console.warn(`Failed to fetch oracle price for ${market}: ${e.message}`);
+        orderPrice = Number(price) || 1;
+      }
+    }
+
     let tx;
     if (isShortTerm) {
       // Short-term order: placed via MsgPlaceOrder with SHORT_TERM flag
@@ -154,7 +183,7 @@ app.post('/order', async (req, res) => {
         sub,
         market,
         mapSide(side),
-        Number(price || 0),
+        orderPrice,
         Number(size),
         clientId,
         goodTilBlock,
@@ -170,7 +199,7 @@ app.post('/order', async (req, res) => {
         market,
         type === 'limit' ? OrderType.LIMIT : OrderType.MARKET,
         mapSide(side),
-        Number(price || 0),
+        orderPrice,
         Number(size),
         clientId,
         mapTIF(time_in_force || 'gtc'),
