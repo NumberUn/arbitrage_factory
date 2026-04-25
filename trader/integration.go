@@ -1128,10 +1128,10 @@ func (t *TestRunner) testToobitSpot() {
 	}
 
 	// Get spot balance
-	t.log.Info("[TOOBIT-SPOT] Test 1: GetSpotBalance")
-	balances, err := client.GetSpotBalance(ctx)
+	t.log.Info("[TOOBIT-SPOT] Test 1: GetSpotBalances")
+	balances, err := client.GetSpotBalances(ctx)
 	if err != nil {
-		t.log.Error("[TOOBIT-SPOT] GetSpotBalance failed", zap.Error(err))
+		t.log.Error("[TOOBIT-SPOT] GetSpotBalances failed", zap.Error(err))
 		return
 	}
 
@@ -1177,9 +1177,9 @@ func (t *TestRunner) testToobitSpot() {
 			}
 			time.Sleep(1 * time.Second)
 			// Refresh balances
-			balances, err = client.GetSpotBalance(ctx)
+			balances, err = client.GetSpotBalances(ctx)
 			if err != nil {
-				t.log.Error("[TOOBIT-SPOT] GetSpotBalance after cleanup failed", zap.Error(err))
+				t.log.Error("[TOOBIT-SPOT] GetSpotBalances after cleanup failed", zap.Error(err))
 				return
 			}
 		}
@@ -1303,9 +1303,9 @@ func (t *TestRunner) testToobitSpot() {
 
 	// Check final spot balance
 	t.log.Info("[TOOBIT-SPOT] Test 5: Verify final balance")
-	finalBalances, err := client.GetSpotBalance(ctx)
+	finalBalances, err := client.GetSpotBalances(ctx)
 	if err != nil {
-		t.log.Warn("[TOOBIT-SPOT] GetSpotBalance failed after round trip", zap.Error(err))
+		t.log.Warn("[TOOBIT-SPOT] GetSpotBalances failed after round trip", zap.Error(err))
 	}
 	if finalBalances != nil {
 		finalUSDT := finalBalances["USDT"]
