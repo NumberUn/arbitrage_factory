@@ -142,6 +142,10 @@ app.post('/order', async (req, res) => {
     } = req.body;
 
     const subIdx = subaccount || 0;
+    console.log(`PlaceOrder: market=${market} side=${side} size=${size} wallet.address=${wallet?.address || 'NULL'}`);
+    if (!wallet || !wallet.address) {
+      return res.status(500).json({ error: 'Wallet not initialized — address is empty' });
+    }
     const sub = new SubaccountClient(wallet, subIdx);
     const clientId = Math.floor(Math.random() * 2147483647); // Random uint32
 
