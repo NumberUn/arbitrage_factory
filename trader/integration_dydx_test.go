@@ -290,7 +290,7 @@ func TestDYDXIndexerFills(t *testing.T) {
 	for _, market := range markets {
 		t.Logf("[DYDX] === Fills for %s ===", market)
 
-		path := fmt.Sprintf("/fills?address=%s&subaccountNumber=0&market=%s&limit=5", env.address, market)
+		path := fmt.Sprintf("/fills?address=%s&subaccountNumber=0&market=%s&marketType=PERPETUAL&limit=5", env.address, market)
 		url := "https://indexer.dydx.trade/v4" + path
 		t.Logf("[DYDX] GET %s", url)
 

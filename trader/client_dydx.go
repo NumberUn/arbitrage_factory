@@ -346,7 +346,7 @@ func (d *DYDXClient) CloseAllPositions(ctx context.Context) (int, error) {
 // pollFill checks the indexer fills endpoint for recent fills on the given market.
 // Returns (filledSize, avgPrice, error).
 func (d *DYDXClient) pollFill(ctx context.Context, market string) (float64, float64, error) {
-	path := fmt.Sprintf("/fills?address=%s&subaccountNumber=%d&market=%s&limit=1", d.address, d.subaccount, market)
+	path := fmt.Sprintf("/fills?address=%s&subaccountNumber=%d&market=%s&marketType=PERPETUAL&limit=1", d.address, d.subaccount, market)
 	raw, err := d.indexerGet(ctx, path)
 	if err != nil {
 		return 0, 0, err
