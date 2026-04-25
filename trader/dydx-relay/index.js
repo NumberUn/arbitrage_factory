@@ -85,7 +85,7 @@ async function init() {
   }
 
   client = await CompositeClient.connect(Network.mainnet());
-  subaccountClient = new SubaccountClient(wallet, 0);
+  subaccountClient = new SubaccountClient(wallet, wallet.address, 0);
   console.log('dYdX v4 CompositeClient connected to mainnet');
 
   // Pre-fetch market info so SDK can convert sizes to quantums
@@ -133,11 +133,11 @@ app.post('/order', async (req, res) => {
     } = req.body;
 
     const subIdx = subaccount || 0;
-    console.log(`PlaceOrder: market=${market} side=${side} size=${size} wallet.address=${wallet?.address || 'NULL'}`);
+    console.log(`PlaceOrder: market=${market} side=${side} size=${size} price=${price} address=${wallet?.address}`);
     if (!wallet || !wallet.address) {
       return res.status(500).json({ error: 'Wallet not initialized — address is empty' });
     }
-    const sub = new SubaccountClient(wallet, subIdx);
+    const sub = subIdx === 0 ? subaccountClient : new SubaccountClient(wallet, wallet.address, subIdx);
     const clientId = Math.floor(Math.random() * 2147483647); // Random uint32
 
     // For short-term orders (IOC/FOK), use short-term placement
@@ -178,6 +178,7 @@ app.post('/order', async (req, res) => {
       // Short-term order: placed via MsgPlaceOrder with SHORT_TERM flag
       // These are matched in-memory by validators, no gas required
       const goodTilBlock = await client.validatorClient.get.latestBlockHeight() + 10;
+      console.log(`  shortTermOrder: price=${orderPrice.toFixed(4)} size=${Number(size)} goodTilBlock=${goodTilBlock}`);
 
       tx = await client.placeShortTermOrder(
         sub,
@@ -233,7 +234,7 @@ app.delete('/order', async (req, res) => {
   try {
     const { order_id, subaccount, market } = req.body;
     const subIdx = subaccount || 0;
-    const sub = new SubaccountClient(wallet, subIdx);
+    const sub = new SubaccountClient(wallet, wallet.address, subIdx);
 
     // Look up market from stored mapping or request body
     const ticker = orderMarkets.get(order_id) || market;
@@ -271,7 +272,7 @@ app.delete('/order', async (req, res) => {
 app.post('/deposit', async (req, res) => {
   try {
     const { amount, subaccount: subIdx } = req.body; // amount in USDC (float)
-    const sub = new SubaccountClient(wallet, subIdx || 0);
+    const sub = new SubaccountClient(wallet, wallet.address, subIdx || 0);
 
     // amount is in human USDC (e.g. 48.0); SDK handles conversion to quantums internally
     if (!amount || amount <= 0) {
