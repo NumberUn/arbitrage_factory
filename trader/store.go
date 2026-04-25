@@ -76,6 +76,17 @@ func NewTradeStore(dbPath string, log *zap.Logger) (*TradeStore, error) {
 		return nil, fmt.Errorf("failed to ping sqlite db: %w", err)
 	}
 
+	// Enable WAL mode for concurrent read/write and set busy timeout
+	pragmas := []string{
+		"PRAGMA journal_mode = WAL",
+		"PRAGMA busy_timeout = 5000",
+	}
+	for _, p := range pragmas {
+		if _, err := db.Exec(p); err != nil {
+			log.Warn("failed to set pragma", zap.String("pragma", p), zap.Error(err))
+		}
+	}
+
 	// Create trades table
 	createTableSQL := `
 	CREATE TABLE IF NOT EXISTS trades (

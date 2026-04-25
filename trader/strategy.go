@@ -32,7 +32,8 @@ type Strategy struct {
 	// Latest top-of-book per exchange per symbol
 	mu       sync.RWMutex
 	books    map[string]map[string]TopOfBook // pair → exchange → TOB
-	cooldown map[string]time.Time            // pair → last trade time
+	cooldown  map[string]time.Time // pair → last trade time
+	executing map[string]bool      // pair → true if a goroutine is already executing a trade
 
 	// Trade counter for rebalance tracking
 	tradeCounts map[string]map[string]int // pair → exchange → one-sided trade count
@@ -84,6 +85,7 @@ func NewStrategy(cfg StrategyConfig, exchanges map[string]Exchange, store *Trade
 		telegram:    telegram,
 		books:             make(map[string]map[string]TopOfBook),
 		cooldown:          make(map[string]time.Time),
+		executing:         make(map[string]bool),
 		tradeCounts:       make(map[string]map[string]int),
 		positions:         make(map[string]map[string]float64),
 		invertedCount:     make(map[string]int64),
@@ -267,6 +269,23 @@ func (s *Strategy) evaluateDirection(ctx context.Context, pair, sellExch, buyExc
 	if hasCooldown && time.Since(lastTrade).Milliseconds() < int64(s.cfg.CooldownMs) {
 		return // In cooldown
 	}
+
+	// Acquire execution lock for this pair — prevent duplicate trades
+	s.mu.Lock()
+	if s.executing[pair] {
+		s.mu.Unlock()
+		return // Another goroutine is already executing this pair
+	}
+	s.executing[pair] = true
+	s.cooldown[pair] = time.Now() // Set cooldown early to prevent racing
+	s.mu.Unlock()
+
+	// Ensure we release the execution lock when done
+	defer func() {
+		s.mu.Lock()
+		delete(s.executing, pair)
+		s.mu.Unlock()
+	}()
 
 	// Check position limits
 	buySize := math.Min(s.cfg.OrderSizeUSD/buyAsk, depthUSD/buyAsk)
