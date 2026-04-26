@@ -195,37 +195,56 @@ func (a *ArbAnalyzer) runReport(ctx context.Context, periodStart, periodEnd time
 
 func (a *ArbAnalyzer) queryDataQuality(ctx context.Context, start, end time.Time, periodSeconds int) ([]DataQualityRow, error) {
 	// Use a timeout to prevent runaway queries on large datasets (daily = 7M+ rows)
-	queryCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
+	// 180s: Frankfurt has more exchanges → more data even in 6h window
+	queryCtx, cancel := context.WithTimeout(ctx, 180*time.Second)
 	defer cancel()
 
 	// Gap calculation: instead of COUNT(DISTINCT time_bucket('1 second', ts_local)) which
 	// creates 86400 buckets on daily data and kills PG, estimate gaps from snapshot density.
 	// coverage_seconds = EXTRACT(EPOCH FROM MAX(ts_local) - MIN(ts_local))
 	// gap_seconds = periodSeconds - coverage_seconds (approximate but fast)
+	// Single query: main metrics + stale pair count via subquery (eliminates N+1)
+	// Stale = pairs active in last 60s of period but NOT in last 1s
 	query := `
 		SELECT
-			e.name || ' ' || os.market_type as exchange_market,
+			e.name as exchange_name,
 			os.market_type,
 			COUNT(*) as snapshots,
 			COUNT(DISTINCT os.pair) as pairs,
 			GREATEST(0, $3 - EXTRACT(EPOCH FROM MAX(os.ts_local) - MIN(os.ts_local))::INT) as gap_seconds,
-			COALESCE(AVG(os.latency_us) FILTER (WHERE os.latency_us > 0 AND os.latency_us < 1000000), 0)::BIGINT as lat_p50
+			COALESCE(AVG(os.latency_us) FILTER (WHERE os.latency_us > 0 AND os.latency_us < 1000000), 0)::BIGINT as lat_p50,
+			COALESCE((
+				SELECT COUNT(DISTINCT sub.pair)
+				FROM orderbook_snapshots sub
+				WHERE sub.exchange_id = os.exchange_id
+				  AND sub.market_type = os.market_type
+				  AND sub.ts_local >= $4 AND sub.ts_local < $2
+				  AND sub.pair NOT IN (
+					SELECT DISTINCT sub2.pair
+					FROM orderbook_snapshots sub2
+					WHERE sub2.exchange_id = os.exchange_id
+					  AND sub2.market_type = os.market_type
+					  AND sub2.ts_local >= $5 AND sub2.ts_local < $2
+				  )
+			), 0) as stale_pairs
 		FROM orderbook_snapshots os
 		JOIN exchanges e ON e.id = os.exchange_id
 		WHERE os.ts_local >= $1 AND os.ts_local < $2
 		  AND (os.latency_us < 10000000 OR os.latency_us = 0)
-		GROUP BY e.name, os.market_type
+		GROUP BY e.name, os.exchange_id, os.market_type
 		ORDER BY e.name, os.market_type
 	`
 
-	rows, err := a.pool.Query(queryCtx, query, start, end, periodSeconds)
+	windowStart := end.Add(-60 * time.Second) // last 60s for stale detection
+	recentStart := end.Add(-1 * time.Second)  // last 1s = "alive"
+
+	rows, err := a.pool.Query(queryCtx, query, start, end, periodSeconds, windowStart, recentStart)
 	if err != nil {
 		return nil, fmt.Errorf("query data quality: %w", err)
 	}
 	defer rows.Close()
 
 	var results []DataQualityRow
-	exchangeMetrics := make(map[string]*DataQualityRow)
 
 	for rows.Next() {
 		var dq DataQualityRow
@@ -236,12 +255,10 @@ func (a *ArbAnalyzer) queryDataQuality(ctx context.Context, start, end time.Time
 			&dq.Pairs,
 			&dq.GapSeconds,
 			&dq.LatencyP50Us,
+			&dq.StalePairs,
 		); err != nil {
 			return nil, fmt.Errorf("scan data quality row: %w", err)
 		}
-
-		key := dq.ExchangeName + "|" + dq.MarketType
-		exchangeMetrics[key] = &dq
 		results = append(results, dq)
 	}
 
@@ -249,65 +266,7 @@ func (a *ArbAnalyzer) queryDataQuality(ctx context.Context, start, end time.Time
 		return nil, fmt.Errorf("rows error: %w", err)
 	}
 
-	// For each exchange+market, count stale pairs
-	for _, dq := range results {
-		stalePairs, err := a.countStalePairs(ctx, dq.ExchangeName, dq.MarketType, end)
-		if err != nil {
-			a.logger.Warn("failed to count stale pairs",
-				zap.String("exchange", dq.ExchangeName),
-				zap.String("market_type", dq.MarketType),
-				zap.Error(err),
-			)
-		}
-		dq.StalePairs = stalePairs
-	}
-
 	return results, nil
-}
-
-// countStalePairs returns the number of pairs with no update in last 60 seconds
-func (a *ArbAnalyzer) countStalePairs(ctx context.Context, exchName, marketType string, periodEnd time.Time) (int, error) {
-	// Get exchange ID
-	var exchID int
-	err := a.pool.QueryRow(ctx,
-		"SELECT id FROM exchanges WHERE name = $1",
-		exchName,
-	).Scan(&exchID)
-	if err != nil {
-		return 0, err
-	}
-
-	// Compute timestamps in Go (pgx doesn't support $1 - INTERVAL arithmetic)
-	windowStart := periodEnd.Add(-60 * time.Second)
-	recentStart := periodEnd.Add(-1 * time.Second)
-
-	// Total distinct pairs in last 60 seconds of the period
-	var totalPairs int
-	err = a.pool.QueryRow(ctx,
-		`SELECT COUNT(DISTINCT pair)
-		 FROM orderbook_snapshots
-		 WHERE exchange_id = $1 AND market_type = $2
-		   AND ts_local >= $3 AND ts_local < $4`,
-		exchID, marketType, windowStart, periodEnd,
-	).Scan(&totalPairs)
-	if err != nil {
-		return 0, err
-	}
-
-	// Pairs with update in the last 1 second of the period
-	var recentPairs int
-	err = a.pool.QueryRow(ctx,
-		`SELECT COUNT(DISTINCT pair)
-		 FROM orderbook_snapshots
-		 WHERE exchange_id = $1 AND market_type = $2
-		   AND ts_local >= $3 AND ts_local < $4`,
-		exchID, marketType, recentStart, periodEnd,
-	).Scan(&recentPairs)
-	if err != nil {
-		return 0, err
-	}
-
-	return totalPairs - recentPairs, nil
 }
 
 // =============================================================================

@@ -361,18 +361,35 @@ func GenerateScoutHTMLReport(report *HourlyReport) string {
 
 	// KPI: exchange count + PERP/SPOT breakdown
 	exchNames := make(map[string]bool)
-	perpCount, spotCount := 0, 0
+	perpSet := make(map[string]bool)
+	spotSet := make(map[string]bool)
 	for _, q := range report.Quality {
 		if !exchNames[q.ExchangeName] {
 			exchNames[q.ExchangeName] = true
 		}
 		if strings.ToUpper(q.MarketType) == "PERP" {
-			perpCount++
+			perpSet[q.ExchangeName+"_PERP"] = true
 		} else {
-			spotCount++
+			spotSet[q.ExchangeName+"_SPOT"] = true
+		}
+	}
+	for _, o := range validOpps {
+		exchNames[o.ExchAName] = true
+		exchNames[o.ExchBName] = true
+		if strings.Contains(o.ExchAMarket, "PERP") {
+			perpSet[o.ExchAName+"_PERP"] = true
+		} else {
+			spotSet[o.ExchAName+"_SPOT"] = true
+		}
+		if strings.Contains(o.ExchBMarket, "PERP") {
+			perpSet[o.ExchBName+"_PERP"] = true
+		} else {
+			spotSet[o.ExchBName+"_SPOT"] = true
 		}
 	}
 	exchCount := len(exchNames)
+	perpCount := len(perpSet)
+	spotCount := len(spotSet)
 
 	// KPI: best net spread
 	bestNet := 0.0
@@ -581,11 +598,11 @@ func GenerateScoutHTMLReport(report *HourlyReport) string {
 		var freq int
 		if o.NetAB >= o.NetBA {
 			gross = o.SpreadABMean
-			dir = fmt.Sprintf("%s → %s", abbreviateExchange(o.ExchAName), abbreviateExchange(o.ExchBName))
+			dir = fmt.Sprintf("%s → %s", o.ExchAName, o.ExchBName)
 			freq = o.SpreadABCount
 		} else {
 			gross = o.SpreadBAMean
-			dir = fmt.Sprintf("%s → %s", abbreviateExchange(o.ExchBName), abbreviateExchange(o.ExchAName))
+			dir = fmt.Sprintf("%s → %s", o.ExchBName, o.ExchAName)
 			freq = o.SpreadBACount
 		}
 		htTag, htColor := htmlHedgeTag(o.HedgeType)
