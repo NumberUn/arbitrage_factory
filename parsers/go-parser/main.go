@@ -384,6 +384,12 @@ func main() {
 		}()
 
 		logger.Info("hourly arb analyzer started")
+	} else {
+		logger.Warn("arb analyzer DISABLED",
+			zap.Bool("has_telegram_token", telegramToken != ""),
+			zap.Bool("has_telegram_chat_id", telegramChatID != ""),
+			zap.Bool("dry_run", dryRun),
+		)
 	}
 
 	// --- Wait for shutdown ---
@@ -439,13 +445,23 @@ func runArbReport(ctx context.Context, analyzer *ArbAnalyzer, botToken, chatID s
 
 // runDailyArbReport executes the daily arb analysis and sends to Telegram
 func runDailyArbReport(ctx context.Context, analyzer *ArbAnalyzer, botToken, chatID string, logger *zap.Logger) {
-	logger.Info("running daily arb report")
+	logger.Info("running daily arb report",
+		zap.String("chat_id", chatID),
+		zap.Bool("has_bot_token", botToken != ""),
+	)
 
 	report, err := analyzer.RunDailyReport(ctx)
 	if err != nil {
 		logger.Error("failed to run daily arb report", zap.Error(err))
 		return
 	}
+
+	logger.Info("daily arb report data ready",
+		zap.Int("opportunities", len(report.Opportunities)),
+		zap.Int("quality_rows", len(report.Quality)),
+		zap.Time("period_start", report.PeriodStart),
+		zap.Time("period_end", report.PeriodEnd),
+	)
 
 	report.Location = os.Getenv("SERVER_LOCATION")
 	if report.Location == "" {
