@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"html/template"
 	"io"
@@ -38,12 +37,8 @@ type reportData struct {
 	WarningsHTML    template.HTML
 	GeneratedAt     string
 	LocationFooter  string
-	SpreadLabels    template.JS
-	SpreadValues    template.JS
-	SpreadColors    template.JS
-	DoughLabels     template.JS
-	DoughValues     template.JS
-	DoughColors     template.JS
+	SpreadBarsHTML  template.HTML
+	DoughnutHTML    template.HTML
 }
 
 var scoutReportTemplate = template.Must(template.New("scout").Parse(`<!DOCTYPE html>
@@ -52,7 +47,6 @@ var scoutReportTemplate = template.Must(template.New("scout").Parse(`<!DOCTYPE h
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Scout Arb Report — {{.ReportType}}</title>
-<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
 <style>
 *{box-sizing:border-box;margin:0;padding:0}
 body{background:#0d1117;color:#e6edf3;font-family:'Segoe UI',system-ui,sans-serif;font-size:14px;line-height:1.5}
@@ -101,6 +95,20 @@ a{color:#388bfd}
 .chart-card{background:#161b22;border:1px solid #21262d;border-radius:8px;padding:16px}
 .chart-title{font-size:13px;font-weight:600;color:#8b949e;margin-bottom:12px}
 .chart-placeholder{color:#8b949e;font-size:13px;padding:24px;text-align:center;background:#0d1117;border-radius:6px;border:1px dashed #21262d}
+/* CSS bar chart */
+.bar-row{display:flex;align-items:center;gap:8px;margin-bottom:6px;font-size:12px}
+.bar-label{width:140px;text-align:right;color:#8b949e;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex-shrink:0}
+.bar-track{flex:1;height:18px;background:#21262d;border-radius:4px;overflow:hidden}
+.bar-fill{height:100%;border-radius:4px;min-width:2px}
+.bar-value{width:55px;color:#e6edf3;font-weight:600;font-size:11px;flex-shrink:0}
+/* CSS doughnut replacement: stacked horizontal bar */
+.stack-bar{display:flex;height:28px;border-radius:6px;overflow:hidden;margin-bottom:10px}
+.stack-seg{height:100%;min-width:2px}
+.legend-grid{display:flex;flex-wrap:wrap;gap:6px 14px;font-size:12px}
+.legend-item{display:flex;align-items:center;gap:4px}
+.legend-dot{width:10px;height:10px;border-radius:50%;flex-shrink:0}
+.legend-text{color:#8b949e}
+.legend-count{color:#e6edf3;font-weight:600}
 
 /* tables */
 .data-table{width:100%;border-collapse:collapse;font-size:13px}
@@ -187,11 +195,11 @@ a{color:#388bfd}
 <div class="charts-grid">
   <div class="chart-card">
     <div class="chart-title">Net Spread Distribution (top 10)</div>
-    <canvas id="spreadChart" height="260"></canvas>
+    {{.SpreadBarsHTML}}
   </div>
   <div class="chart-card">
     <div class="chart-title">Opportunities by Exchange (buy side)</div>
-    <canvas id="doughnutChart" height="260"></canvas>
+    {{.DoughnutHTML}}
   </div>
 </div>
 
@@ -233,101 +241,6 @@ a{color:#388bfd}
 </div>
 
 </div><!-- /container -->
-
-<script>
-(function() {
-  var spreadLabels = {{.SpreadLabels}};
-  var spreadValues = {{.SpreadValues}};
-  var spreadColors = {{.SpreadColors}};
-
-  var doughLabels = {{.DoughLabels}};
-  var doughValues = {{.DoughValues}};
-  var doughColors = {{.DoughColors}};
-
-  Chart.defaults.color = '#8b949e';
-  Chart.defaults.borderColor = '#21262d';
-
-  // Spread bar chart
-  if (spreadLabels.length > 0) {
-    var sCtx = document.getElementById('spreadChart').getContext('2d');
-    new Chart(sCtx, {
-      type: 'bar',
-      data: {
-        labels: spreadLabels,
-        datasets: [{
-          label: 'Net %',
-          data: spreadValues,
-          backgroundColor: spreadColors,
-          borderRadius: 4,
-        }]
-      },
-      options: {
-        indexAxis: 'y',
-        responsive: true,
-        maintainAspectRatio: false,
-        plugins: {
-          legend: { display: false },
-          tooltip: {
-            callbacks: {
-              label: function(ctx) { return ' ' + ctx.raw.toFixed(3) + '%'; }
-            }
-          }
-        },
-        scales: {
-          x: {
-            grid: { color: '#21262d' },
-            ticks: { callback: function(v) { return v.toFixed(2) + '%'; } }
-          },
-          y: {
-            grid: { color: '#21262d' },
-            ticks: { font: { size: 11 } }
-          }
-        }
-      }
-    });
-  } else {
-    document.getElementById('spreadChart').parentElement.innerHTML += '<div class="empty-note">No data</div>';
-  }
-
-  // Doughnut chart
-  if (doughLabels.length > 0) {
-    var dCtx = document.getElementById('doughnutChart').getContext('2d');
-    new Chart(dCtx, {
-      type: 'doughnut',
-      data: {
-        labels: doughLabels,
-        datasets: [{
-          data: doughValues,
-          backgroundColor: doughColors,
-          borderColor: '#161b22',
-          borderWidth: 2,
-        }]
-      },
-      options: {
-        responsive: true,
-        maintainAspectRatio: false,
-        plugins: {
-          legend: {
-            position: 'right',
-            labels: { font: { size: 12 }, padding: 12 }
-          },
-          tooltip: {
-            callbacks: {
-              label: function(ctx) {
-                var total = ctx.dataset.data.reduce(function(a,b){return a+b;},0);
-                var pct = total > 0 ? (ctx.raw/total*100).toFixed(1) : 0;
-                return ' ' + ctx.raw + ' opps (' + pct + '%)';
-              }
-            }
-          }
-        }
-      }
-    });
-  } else {
-    document.getElementById('doughnutChart').parentElement.innerHTML += '<div class="empty-note">No data</div>';
-  }
-})();
-</script>
 </body>
 </html>`))
 
@@ -754,54 +667,63 @@ func GenerateScoutHTMLReport(report *HourlyReport) string {
 		}
 	}
 
-	// ── Chart JSON ───────────────────────────────────────────────────────────
-	spreadLabels, _ := json.Marshal(func() []string {
-		var s []string
+	// ── Spread bar chart HTML (CSS-only, no JS) ────────────────────────────
+	var spreadBarsHTML strings.Builder
+	if len(spreadEntries) > 0 {
+		maxVal := spreadEntries[0].Value // already sorted descending
 		for _, e := range spreadEntries {
-			s = append(s, e.Label)
+			pct := 0.0
+			if maxVal > 0 {
+				pct = (e.Value / maxVal) * 100
+			}
+			spreadBarsHTML.WriteString(fmt.Sprintf(
+				`<div class="bar-row"><span class="bar-label">%s</span>`+
+					`<div class="bar-track"><div class="bar-fill" style="width:%.1f%%;background:%s"></div></div>`+
+					`<span class="bar-value">%.3f%%</span></div>`,
+				htmlEscape(e.Label), pct, e.Color, e.Value,
+			))
 		}
-		return s
-	}())
-	spreadValues, _ := json.Marshal(func() []float64 {
-		var s []float64
-		for _, e := range spreadEntries {
-			s = append(s, e.Value)
-		}
-		return s
-	}())
-	spreadColors, _ := json.Marshal(func() []string {
-		var s []string
-		for _, e := range spreadEntries {
-			s = append(s, e.Color)
-		}
-		return s
-	}())
+	} else {
+		spreadBarsHTML.WriteString(`<div class="empty-note">No data</div>`)
+	}
 
-	doughLabels, _ := json.Marshal(func() []string {
-		var s []string
-		for _, e := range doughnutEntries {
-			s = append(s, e.Label)
-		}
-		return s
-	}())
-	doughValues, _ := json.Marshal(func() []int {
-		var s []int
-		for _, e := range doughnutEntries {
-			s = append(s, e.Value)
-		}
-		return s
-	}())
-
-	// Palette for doughnut slices
+	// ── Exchange doughnut replacement: stacked bar + legend (CSS-only) ──────
 	doughColors := []string{
 		"#388bfd", "#3fb950", "#a371f7", "#d29922", "#f85149",
 		"#79c0ff", "#56d364", "#d2a8ff", "#e3b341", "#ff7b72",
 	}
-	doughColorSlice := make([]string, len(doughnutEntries))
-	for i := range doughnutEntries {
-		doughColorSlice[i] = doughColors[i%len(doughColors)]
+	var doughnutHTML strings.Builder
+	if len(doughnutEntries) > 0 {
+		total := 0
+		for _, e := range doughnutEntries {
+			total += e.Value
+		}
+		// Stacked bar
+		doughnutHTML.WriteString(`<div class="stack-bar">`)
+		for i, e := range doughnutEntries {
+			pct := float64(e.Value) / float64(total) * 100
+			color := doughColors[i%len(doughColors)]
+			doughnutHTML.WriteString(fmt.Sprintf(
+				`<div class="stack-seg" style="width:%.1f%%;background:%s" title="%s: %d"></div>`,
+				pct, color, htmlEscape(e.Label), e.Value,
+			))
+		}
+		doughnutHTML.WriteString(`</div>`)
+		// Legend
+		doughnutHTML.WriteString(`<div class="legend-grid">`)
+		for i, e := range doughnutEntries {
+			color := doughColors[i%len(doughColors)]
+			pct := float64(e.Value) / float64(total) * 100
+			doughnutHTML.WriteString(fmt.Sprintf(
+				`<span class="legend-item"><span class="legend-dot" style="background:%s"></span>`+
+					`<span class="legend-text">%s</span> <span class="legend-count">%d (%.0f%%)</span></span>`,
+				color, htmlEscape(e.Label), e.Value, pct,
+			))
+		}
+		doughnutHTML.WriteString(`</div>`)
+	} else {
+		doughnutHTML.WriteString(`<div class="empty-note">No data</div>`)
 	}
-	doughColorsJSON, _ := json.Marshal(doughColorSlice)
 
 	// ── Generate the complete HTML ────────────────────────────────────────────
 	bestNetFormatted := fmt.Sprintf("+%.3f%%", bestNet/100.0)
@@ -831,12 +753,8 @@ func GenerateScoutHTMLReport(report *HourlyReport) string {
 		WarningsHTML:     template.HTML(warningsHTML.String()),
 		GeneratedAt:      generatedAt,
 		LocationFooter:   location,
-		SpreadLabels:     template.JS(string(spreadLabels)),
-		SpreadValues:     template.JS(string(spreadValues)),
-		SpreadColors:     template.JS(string(spreadColors)),
-		DoughLabels:      template.JS(string(doughLabels)),
-		DoughValues:      template.JS(string(doughValues)),
-		DoughColors:      template.JS(string(doughColorsJSON)),
+		SpreadBarsHTML:   template.HTML(spreadBarsHTML.String()),
+		DoughnutHTML:     template.HTML(doughnutHTML.String()),
 	}
 
 	if err := scoutReportTemplate.Execute(&b, data); err != nil {

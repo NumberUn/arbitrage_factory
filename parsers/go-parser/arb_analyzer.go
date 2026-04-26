@@ -199,53 +199,30 @@ func (a *ArbAnalyzer) queryDataQuality(ctx context.Context, start, end time.Time
 	queryCtx, cancel := context.WithTimeout(ctx, 180*time.Second)
 	defer cancel()
 
-	// Gap calculation: instead of COUNT(DISTINCT time_bucket('1 second', ts_local)) which
-	// creates 86400 buckets on daily data and kills PG, estimate gaps from snapshot density.
-	// coverage_seconds = EXTRACT(EPOCH FROM MAX(ts_local) - MIN(ts_local))
-	// gap_seconds = periodSeconds - coverage_seconds (approximate but fast)
-	// Single query: main metrics + stale pair count via subquery (eliminates N+1)
-	// Stale = pairs active in last 60s of period but NOT in last 1s
-	query := `
+	// Query 1: main metrics (scans the period window — this is the heavy one)
+	mainQuery := `
 		SELECT
 			e.name as exchange_name,
 			os.market_type,
 			COUNT(*) as snapshots,
 			COUNT(DISTINCT os.pair) as pairs,
 			GREATEST(0, $3 - EXTRACT(EPOCH FROM MAX(os.ts_local) - MIN(os.ts_local))::INT) as gap_seconds,
-			COALESCE(AVG(os.latency_us) FILTER (WHERE os.latency_us > 0 AND os.latency_us < 1000000), 0)::BIGINT as lat_p50,
-			COALESCE((
-				SELECT COUNT(DISTINCT sub.pair)
-				FROM orderbook_snapshots sub
-				WHERE sub.exchange_id = os.exchange_id
-				  AND sub.market_type = os.market_type
-				  AND sub.ts_local >= $4 AND sub.ts_local < $2
-				  AND sub.pair NOT IN (
-					SELECT DISTINCT sub2.pair
-					FROM orderbook_snapshots sub2
-					WHERE sub2.exchange_id = os.exchange_id
-					  AND sub2.market_type = os.market_type
-					  AND sub2.ts_local >= $5 AND sub2.ts_local < $2
-				  )
-			), 0) as stale_pairs
+			COALESCE(AVG(os.latency_us) FILTER (WHERE os.latency_us > 0 AND os.latency_us < 1000000), 0)::BIGINT as lat_p50
 		FROM orderbook_snapshots os
 		JOIN exchanges e ON e.id = os.exchange_id
 		WHERE os.ts_local >= $1 AND os.ts_local < $2
 		  AND (os.latency_us < 10000000 OR os.latency_us = 0)
-		GROUP BY e.name, os.exchange_id, os.market_type
+		GROUP BY e.name, os.market_type
 		ORDER BY e.name, os.market_type
 	`
 
-	windowStart := end.Add(-60 * time.Second) // last 60s for stale detection
-	recentStart := end.Add(-1 * time.Second)  // last 1s = "alive"
-
-	rows, err := a.pool.Query(queryCtx, query, start, end, periodSeconds, windowStart, recentStart)
+	rows, err := a.pool.Query(queryCtx, mainQuery, start, end, periodSeconds)
 	if err != nil {
 		return nil, fmt.Errorf("query data quality: %w", err)
 	}
 	defer rows.Close()
 
 	var results []DataQualityRow
-
 	for rows.Next() {
 		var dq DataQualityRow
 		if err := rows.Scan(
@@ -255,15 +232,68 @@ func (a *ArbAnalyzer) queryDataQuality(ctx context.Context, start, end time.Time
 			&dq.Pairs,
 			&dq.GapSeconds,
 			&dq.LatencyP50Us,
-			&dq.StalePairs,
 		); err != nil {
 			return nil, fmt.Errorf("scan data quality row: %w", err)
 		}
 		results = append(results, dq)
 	}
-
 	if err = rows.Err(); err != nil {
 		return nil, fmt.Errorf("rows error: %w", err)
+	}
+
+	// Query 2: stale pairs — lightweight, only scans last 60s of data
+	// Uses CTE to compute all_pairs (last 60s) and alive_pairs (last 1s),
+	// then stale = all_pairs - alive_pairs per exchange+market_type
+	windowStart := end.Add(-60 * time.Second)
+	recentStart := end.Add(-1 * time.Second)
+
+	staleQuery := `
+		WITH all_pairs AS (
+			SELECT exchange_id, market_type, pair
+			FROM orderbook_snapshots
+			WHERE ts_local >= $1 AND ts_local < $2
+			GROUP BY exchange_id, market_type, pair
+		),
+		alive_pairs AS (
+			SELECT exchange_id, market_type, pair
+			FROM orderbook_snapshots
+			WHERE ts_local >= $3 AND ts_local < $2
+			GROUP BY exchange_id, market_type, pair
+		)
+		SELECT e.name, ap.market_type,
+			COUNT(*) FILTER (WHERE lp.pair IS NULL) as stale_count
+		FROM all_pairs ap
+		JOIN exchanges e ON e.id = ap.exchange_id
+		LEFT JOIN alive_pairs lp
+			ON lp.exchange_id = ap.exchange_id
+			AND lp.market_type = ap.market_type
+			AND lp.pair = ap.pair
+		GROUP BY e.name, ap.market_type
+	`
+
+	staleRows, err := a.pool.Query(queryCtx, staleQuery, windowStart, end, recentStart)
+	if err != nil {
+		// Non-fatal: stale data is nice-to-have, don't fail the whole report
+		a.logger.Warn("failed to query stale pairs", zap.Error(err))
+		return results, nil
+	}
+	defer staleRows.Close()
+
+	staleMap := make(map[string]int) // "exchange|market_type" → count
+	for staleRows.Next() {
+		var exchName, marketType string
+		var cnt int
+		if err := staleRows.Scan(&exchName, &marketType, &cnt); err != nil {
+			a.logger.Warn("failed to scan stale row", zap.Error(err))
+			continue
+		}
+		staleMap[exchName+"|"+marketType] = cnt
+	}
+
+	// Merge stale counts into results
+	for i := range results {
+		key := results[i].ExchangeName + "|" + results[i].MarketType
+		results[i].StalePairs = staleMap[key]
 	}
 
 	return results, nil
