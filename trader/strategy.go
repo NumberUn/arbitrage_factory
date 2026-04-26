@@ -614,11 +614,11 @@ func (s *Strategy) executeTrade(ctx context.Context, sig SpreadSignal) {
 
 	// Compute slippage
 	buySlippage := 0.0
-	if buyResult != nil && sig.BuyPrice > 0 {
+	if buyResult != nil && sig.BuyPrice > 0 && buyResult.FilledPrice > 0 {
 		buySlippage = (buyResult.FilledPrice - sig.BuyPrice) / sig.BuyPrice * 10000
 	}
 	sellSlippage := 0.0
-	if sellResult != nil && sig.SellPrice > 0 {
+	if sellResult != nil && sig.SellPrice > 0 && sellResult.FilledPrice > 0 {
 		sellSlippage = (sig.SellPrice - sellResult.FilledPrice) / sig.SellPrice * 10000
 	}
 

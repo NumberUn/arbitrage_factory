@@ -36,11 +36,11 @@ exchanges:
     symbols: {}  # BTC/$ → BTC-USD, ETH/$ → ETH-USD, SOL/$ → SOL-USD
 
 strategy:
-  min_net_bps: 3.0          # trigger when net spread > 3 bps (after fees)
+  min_net_bps: 5.0          # trigger when net spread > 5 bps (after fees)
   min_depth_usd: 50         # need at least $50 executable depth
-  order_size_usd: 10        # $10 per leg for initial testing
+  order_size_usd: 8         # $8 per leg for initial testing
   max_open_trades: 5        # max concurrent positions
-  cooldown_ms: 5000         # 5s between trades on same pair
+  cooldown_ms: 15000        # 15s between trades on same pair
   rebalance_after_n: 10     # rebalance after 10 one-sided trades
   max_staleness_ms: 2000    # reject TOB older than 2s (Toobit latency guard)
   max_position_usd: 50      # max net position per exchange per pair
