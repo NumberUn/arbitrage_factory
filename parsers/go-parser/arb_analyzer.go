@@ -147,7 +147,14 @@ func (a *ArbAnalyzer) runReport(ctx context.Context, periodStart, periodEnd time
 	}
 
 	// Query data quality metrics
-	quality, err := a.queryDataQuality(ctx, periodStart, periodEnd, periodSeconds)
+	// For daily reports, only look at last 6 hours for quality (24h is too expensive)
+	qualStart := periodStart
+	qualPeriodSec := periodSeconds
+	if periodSeconds > 7200 {
+		qualStart = periodEnd.Add(-6 * time.Hour)
+		qualPeriodSec = 6 * 3600
+	}
+	quality, err := a.queryDataQuality(ctx, qualStart, periodEnd, qualPeriodSec)
 	if err != nil {
 		return nil, fmt.Errorf("query data quality: %w", err)
 	}
@@ -308,8 +315,8 @@ func (a *ArbAnalyzer) countStalePairs(ctx context.Context, exchName, marketType 
 // =============================================================================
 
 func (a *ArbAnalyzer) queryArbOpportunities(ctx context.Context, start, end time.Time, bucketInterval string) ([]ArbOpportunity, error) {
-	// Timeout: daily queries can be expensive
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	// Timeout: daily queries can be expensive (100+ pair combinations)
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
 	// Step 1: Get all exchange+pair+market combinations with data
 	pairs, err := a.getActivePairs(ctx, start, end)
