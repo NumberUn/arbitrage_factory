@@ -138,6 +138,14 @@ func (a *ArbAnalyzer) runReport(ctx context.Context, periodStart, periodEnd time
 
 	periodSeconds := int(periodEnd.Sub(periodStart).Seconds())
 
+	// For daily reports, use coarser time buckets to avoid killing PG
+	// Hourly: 1-second buckets (3600 buckets, ~1M rows) — fast
+	// Daily: 1-minute buckets (1440 buckets, ~7M rows) — manageable
+	bucketInterval := "1 second"
+	if periodSeconds > 7200 {
+		bucketInterval = "1 minute"
+	}
+
 	// Query data quality metrics
 	quality, err := a.queryDataQuality(ctx, periodStart, periodEnd, periodSeconds)
 	if err != nil {
@@ -145,7 +153,7 @@ func (a *ArbAnalyzer) runReport(ctx context.Context, periodStart, periodEnd time
 	}
 
 	// Query arbitrage opportunities
-	opps, err := a.queryArbOpportunities(ctx, periodStart, periodEnd)
+	opps, err := a.queryArbOpportunities(ctx, periodStart, periodEnd, bucketInterval)
 	if err != nil {
 		return nil, fmt.Errorf("query arb opportunities: %w", err)
 	}
@@ -179,24 +187,31 @@ func (a *ArbAnalyzer) runReport(ctx context.Context, periodStart, periodEnd time
 // =============================================================================
 
 func (a *ArbAnalyzer) queryDataQuality(ctx context.Context, start, end time.Time, periodSeconds int) ([]DataQualityRow, error) {
+	// Use a timeout to prevent runaway queries on large datasets (daily = 7M+ rows)
+	queryCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
+	defer cancel()
+
+	// Gap calculation: instead of COUNT(DISTINCT time_bucket('1 second', ts_local)) which
+	// creates 86400 buckets on daily data and kills PG, estimate gaps from snapshot density.
+	// coverage_seconds = EXTRACT(EPOCH FROM MAX(ts_local) - MIN(ts_local))
+	// gap_seconds = periodSeconds - coverage_seconds (approximate but fast)
 	query := `
 		SELECT
 			e.name || ' ' || os.market_type as exchange_market,
 			os.market_type,
 			COUNT(*) as snapshots,
 			COUNT(DISTINCT os.pair) as pairs,
-			$3 - COUNT(DISTINCT time_bucket('1 second', os.ts_local))::INT as gap_seconds,
-			COALESCE(PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY os.latency_us)
-				FILTER (WHERE os.latency_us > 0), 0)::BIGINT as lat_p50
+			GREATEST(0, $3 - EXTRACT(EPOCH FROM MAX(os.ts_local) - MIN(os.ts_local))::INT) as gap_seconds,
+			COALESCE(AVG(os.latency_us) FILTER (WHERE os.latency_us > 0 AND os.latency_us < 1000000), 0)::BIGINT as lat_p50
 		FROM orderbook_snapshots os
 		JOIN exchanges e ON e.id = os.exchange_id
 		WHERE os.ts_local >= $1 AND os.ts_local < $2
-		  AND (os.latency_us < 10000000 OR os.latency_us = 0)  -- exclude corrupt data (>10s latency)
+		  AND (os.latency_us < 10000000 OR os.latency_us = 0)
 		GROUP BY e.name, os.market_type
 		ORDER BY e.name, os.market_type
 	`
 
-	rows, err := a.pool.Query(ctx, query, start, end, periodSeconds)
+	rows, err := a.pool.Query(queryCtx, query, start, end, periodSeconds)
 	if err != nil {
 		return nil, fmt.Errorf("query data quality: %w", err)
 	}
@@ -292,7 +307,10 @@ func (a *ArbAnalyzer) countStalePairs(ctx context.Context, exchName, marketType 
 // Arbitrage Opportunities Query
 // =============================================================================
 
-func (a *ArbAnalyzer) queryArbOpportunities(ctx context.Context, start, end time.Time) ([]ArbOpportunity, error) {
+func (a *ArbAnalyzer) queryArbOpportunities(ctx context.Context, start, end time.Time, bucketInterval string) ([]ArbOpportunity, error) {
+	// Timeout: daily queries can be expensive
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancel()
 	// Step 1: Get all exchange+pair+market combinations with data
 	pairs, err := a.getActivePairs(ctx, start, end)
 	if err != nil {
@@ -337,6 +355,7 @@ func (a *ArbAnalyzer) queryArbOpportunities(ctx context.Context, start, end time
 							normPair,
 							feeMap,
 							start, end,
+							bucketInterval,
 						)
 						if err != nil {
 							a.logger.Warn("failed to analyze spread pair",
@@ -451,6 +470,7 @@ func (a *ArbAnalyzer) analyzeSpreadPair(
 	normPair string,
 	feeMap map[int]float64,
 	start, end time.Time,
+	bucketInterval string,
 ) (*ArbOpportunity, error) {
 	// Never compare same exchange with itself
 	if exchAID == exchBID {
@@ -463,11 +483,11 @@ func (a *ArbAnalyzer) analyzeSpreadPair(
 	feeB := feeMap[exchBID]
 	totalFees := feeA + feeB
 
-	query := `
+	query := fmt.Sprintf(`
 		WITH
 		snaps_a AS (
 			SELECT
-				time_bucket('1 second', ts_local) AS bucket,
+				time_bucket('%s', ts_local) AS bucket,
 				AVG(bid_price) as bid_price,
 				AVG(ask_price) as ask_price,
 				AVG(bid_depth_usd) as bid_depth_usd,
@@ -481,7 +501,7 @@ func (a *ArbAnalyzer) analyzeSpreadPair(
 		),
 		snaps_b AS (
 			SELECT
-				time_bucket('1 second', ts_local) AS bucket,
+				time_bucket('%s', ts_local) AS bucket,
 				AVG(bid_price) as bid_price,
 				AVG(ask_price) as ask_price,
 				AVG(bid_depth_usd) as bid_depth_usd,
@@ -492,7 +512,7 @@ func (a *ArbAnalyzer) analyzeSpreadPair(
 			  AND bid_price > 0 AND ask_price > 0
 			  AND (latency_us < 10000000 OR latency_us = 0)
 			GROUP BY bucket
-		),
+		),`, bucketInterval, bucketInterval) + `
 		matched AS (
 			SELECT
 				(a.bid_price - b.ask_price) / NULLIF(b.ask_price, 0) * 10000 AS spread_ab,
