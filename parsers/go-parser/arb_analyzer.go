@@ -147,12 +147,12 @@ func (a *ArbAnalyzer) runReport(ctx context.Context, periodStart, periodEnd time
 	}
 
 	// Query data quality metrics
-	// For daily reports, only look at last 6 hours for quality (24h is too expensive)
+	// For daily reports, use last 1 hour for quality (proven fast on both servers)
 	qualStart := periodStart
 	qualPeriodSec := periodSeconds
 	if periodSeconds > 7200 {
-		qualStart = periodEnd.Add(-6 * time.Hour)
-		qualPeriodSec = 6 * 3600
+		qualStart = periodEnd.Add(-1 * time.Hour)
+		qualPeriodSec = 3600
 	}
 	quality, err := a.queryDataQuality(ctx, qualStart, periodEnd, qualPeriodSec)
 	if err != nil {
