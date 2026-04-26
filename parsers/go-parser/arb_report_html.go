@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"html/template"
 	"io"
 	"math"
 	"mime/multipart"
@@ -15,6 +16,320 @@ import (
 
 	"go.uber.org/zap"
 )
+
+// reportData holds all template values for the scout HTML report.
+type reportData struct {
+	ReportType      string
+	PeriodStr       string
+	Location        string
+	OpportunityCount int
+	ExchangeCount   int
+	PerpCount       int
+	SpotCount       int
+	BestNetSpread   string
+	BestNetPair     string
+	BidirCount      int
+	RoundTripCount  int
+	Top3HTML        template.HTML
+	HourlyNote      string
+	OppsTableHTML   template.HTML
+	RTTableHTML     template.HTML
+	QualTableHTML   template.HTML
+	WarningsHTML    template.HTML
+	GeneratedAt     string
+	LocationFooter  string
+	SpreadLabels    template.JS
+	SpreadValues    template.JS
+	SpreadColors    template.JS
+	DoughLabels     template.JS
+	DoughValues     template.JS
+	DoughColors     template.JS
+}
+
+var scoutReportTemplate = template.Must(template.New("scout").Parse(`<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Scout Arb Report — {{.ReportType}}</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:#0d1117;color:#e6edf3;font-family:'Segoe UI',system-ui,sans-serif;font-size:14px;line-height:1.5}
+a{color:#388bfd}
+.container{max-width:1200px;margin:0 auto;padding:24px}
+
+/* header */
+.header{margin-bottom:24px}
+.header-top{display:flex;align-items:baseline;gap:16px;flex-wrap:wrap}
+.header-title{font-size:22px;font-weight:700;color:#e6edf3}
+.header-period{color:#8b949e;font-size:13px}
+.header-big{margin-top:8px;display:flex;align-items:baseline;gap:8px}
+.big-number{font-size:48px;font-weight:800;color:#3fb950;letter-spacing:-2px}
+.big-label{color:#8b949e;font-size:15px}
+
+/* KPI cards */
+.kpi-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:24px}
+@media(max-width:800px){.kpi-grid{grid-template-columns:repeat(2,1fr)}}
+.kpi-card{background:#161b22;border:1px solid #21262d;border-radius:8px;padding:16px}
+.kpi-value{font-size:32px;font-weight:700;color:#e6edf3;line-height:1}
+.kpi-label{color:#8b949e;font-size:12px;margin-top:4px}
+.kpi-sub{color:#8b949e;font-size:11px;margin-top:2px}
+
+/* section */
+.section{margin-bottom:32px}
+.section-title{font-size:14px;font-weight:600;color:#8b949e;text-transform:uppercase;letter-spacing:.5px;margin-bottom:12px;padding-bottom:6px;border-bottom:1px solid #21262d}
+
+/* top-3 opp cards */
+.top3-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}
+@media(max-width:800px){.top3-grid{grid-template-columns:1fr}}
+.opp-card{background:#161b22;border:1px solid #21262d;border-radius:8px;padding:16px}
+.opp-rank{font-size:24px;font-weight:800;margin-bottom:4px}
+.opp-pair{font-size:16px;font-weight:600;margin-bottom:4px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.opp-dir{color:#8b949e;font-size:12px;margin-bottom:8px}
+.opp-stats{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:13px}
+.stat-net{color:#3fb950;font-weight:700}
+.stat-gross{color:#8b949e}
+.stat-freq{color:#388bfd}
+.stat-depth{color:#8b949e}
+.stat-label{color:#555;font-size:11px}
+.stat-sep{color:#30363d}
+
+/* charts */
+.charts-grid{display:grid;grid-template-columns:1fr 1fr;gap:24px;margin-bottom:24px}
+@media(max-width:800px){.charts-grid{grid-template-columns:1fr}}
+.chart-card{background:#161b22;border:1px solid #21262d;border-radius:8px;padding:16px}
+.chart-title{font-size:13px;font-weight:600;color:#8b949e;margin-bottom:12px}
+.chart-placeholder{color:#8b949e;font-size:13px;padding:24px;text-align:center;background:#0d1117;border-radius:6px;border:1px dashed #21262d}
+
+/* tables */
+.data-table{width:100%;border-collapse:collapse;font-size:13px}
+.data-table th{text-align:left;padding:8px 10px;background:#161b22;color:#8b949e;font-weight:600;font-size:11px;text-transform:uppercase;letter-spacing:.3px;border-bottom:1px solid #21262d;white-space:nowrap}
+.data-table td{padding:7px 10px;border-bottom:1px solid #21262d}
+.data-table tbody tr:hover{background:#161b22}
+.num-green{color:#3fb950;font-weight:600}
+.num-red{color:#f85149;font-weight:600}
+.num-muted{color:#8b949e}
+.mono{font-family:monospace}
+.table-note{color:#8b949e;font-size:11px;margin-top:8px}
+
+/* tags */
+.tag{display:inline-block;padding:1px 7px;border-radius:10px;font-size:11px;font-weight:600;color:#e6edf3}
+.flag{display:inline-block;padding:1px 6px;border-radius:8px;font-size:11px;font-weight:500}
+.flag-bidir{background:#1f6feb;color:#e6edf3}
+.flag-warn{background:#3d2010;color:#d29922}
+
+/* health bar */
+.health-bar-bg{display:inline-block;width:60px;height:6px;background:#21262d;border-radius:3px;vertical-align:middle;margin-right:6px}
+.health-bar-fill{height:6px;border-radius:3px}
+.health-pct{font-size:11px;vertical-align:middle}
+
+/* warnings */
+.warn-item{padding:8px 12px;border-radius:6px;margin-bottom:6px;font-size:13px}
+.warn-yellow{background:#271a0c;border-left:3px solid #d29922;color:#d29922}
+.warn-info{background:#0d1f36;border-left:3px solid #388bfd;color:#388bfd}
+.warn-ok{background:#0d1f18;border-left:3px solid #3fb950;color:#3fb950}
+
+/* footer */
+.footer{margin-top:40px;padding-top:16px;border-top:1px solid #21262d;color:#8b949e;font-size:12px;text-align:center}
+
+.empty-note{color:#8b949e;font-size:13px;padding:16px;text-align:center}
+</style>
+</head>
+<body>
+<div class="container">
+
+<!-- HEADER -->
+<div class="header">
+  <div class="header-top">
+    <span class="header-title">🔭 Scout Arb Report — {{.ReportType}}</span>
+    <span class="header-period">{{.PeriodStr}} · {{.Location}}</span>
+  </div>
+  <div class="header-big">
+    <span class="big-number">{{.OpportunityCount}}</span>
+    <span class="big-label">profitable opportunities</span>
+  </div>
+</div>
+
+<!-- KPI CARDS -->
+<div class="kpi-grid">
+  <div class="kpi-card">
+    <div class="kpi-value">{{.ExchangeCount}}</div>
+    <div class="kpi-label">Exchanges</div>
+    <div class="kpi-sub">{{.PerpCount}} PERP · {{.SpotCount}} SPOT</div>
+  </div>
+  <div class="kpi-card">
+    <div class="kpi-value" style="color:#3fb950">{{.BestNetSpread}}</div>
+    <div class="kpi-label">Best Net Spread</div>
+    <div class="kpi-sub">{{.BestNetPair}}</div>
+  </div>
+  <div class="kpi-card">
+    <div class="kpi-value" style="color:#388bfd">{{.BidirCount}}</div>
+    <div class="kpi-label">Bidirectional</div>
+    <div class="kpi-sub">net &gt; 0 in both directions</div>
+  </div>
+  <div class="kpi-card">
+    <div class="kpi-value" style="color:#a371f7">{{.RoundTripCount}}</div>
+    <div class="kpi-label">Round-Trip Viable</div>
+    <div class="kpi-sub">fwd + rev net &gt; 0</div>
+  </div>
+</div>
+
+<!-- TOP 3 OPPORTUNITIES -->
+<div class="section">
+  <div class="section-title">Top 3 Opportunities</div>
+  <div class="top3-grid">
+    {{.Top3HTML}}
+  </div>
+</div>
+
+<!-- CHARTS -->
+<div class="charts-grid">
+  <div class="chart-card">
+    <div class="chart-title">Net Spread Distribution (top 10)</div>
+    <canvas id="spreadChart" height="260"></canvas>
+  </div>
+  <div class="chart-card">
+    <div class="chart-title">Opportunities by Exchange (buy side)</div>
+    <canvas id="doughnutChart" height="260"></canvas>
+  </div>
+</div>
+
+<!-- 24H PLACEHOLDER -->
+<div class="section">
+  <div class="section-title">Spread Activity Over 24h</div>
+  <div class="chart-placeholder">
+    {{.HourlyNote}}
+  </div>
+</div>
+
+<!-- FULL OPPORTUNITIES TABLE -->
+<div class="section">
+  <div class="section-title">All Opportunities (net &gt; 0)</div>
+  {{.OppsTableHTML}}
+</div>
+
+<!-- ROUND-TRIP TABLE -->
+<div class="section">
+  <div class="section-title">Round-Trip Opportunities (viable, not bidirectional)</div>
+  {{.RTTableHTML}}
+</div>
+
+<!-- DATA QUALITY TABLE -->
+<div class="section">
+  <div class="section-title">Data Quality</div>
+  {{.QualTableHTML}}
+</div>
+
+<!-- WARNINGS -->
+<div class="section">
+  <div class="section-title">Warnings</div>
+  {{.WarningsHTML}}
+</div>
+
+<!-- FOOTER -->
+<div class="footer">
+  Arbitrage Factory Scout · Generated {{.GeneratedAt}} UTC · {{.LocationFooter}}
+</div>
+
+</div><!-- /container -->
+
+<script>
+(function() {
+  var spreadLabels = {{.SpreadLabels}};
+  var spreadValues = {{.SpreadValues}};
+  var spreadColors = {{.SpreadColors}};
+
+  var doughLabels = {{.DoughLabels}};
+  var doughValues = {{.DoughValues}};
+  var doughColors = {{.DoughColors}};
+
+  Chart.defaults.color = '#8b949e';
+  Chart.defaults.borderColor = '#21262d';
+
+  // Spread bar chart
+  if (spreadLabels.length > 0) {
+    var sCtx = document.getElementById('spreadChart').getContext('2d');
+    new Chart(sCtx, {
+      type: 'bar',
+      data: {
+        labels: spreadLabels,
+        datasets: [{
+          label: 'Net %',
+          data: spreadValues,
+          backgroundColor: spreadColors,
+          borderRadius: 4,
+        }]
+      },
+      options: {
+        indexAxis: 'y',
+        responsive: true,
+        maintainAspectRatio: false,
+        plugins: {
+          legend: { display: false },
+          tooltip: {
+            callbacks: {
+              label: function(ctx) { return ' ' + ctx.raw.toFixed(3) + '%'; }
+            }
+          }
+        },
+        scales: {
+          x: {
+            grid: { color: '#21262d' },
+            ticks: { callback: function(v) { return v.toFixed(2) + '%'; } }
+          },
+          y: {
+            grid: { color: '#21262d' },
+            ticks: { font: { size: 11 } }
+          }
+        }
+      }
+    });
+  } else {
+    document.getElementById('spreadChart').parentElement.innerHTML += '<div class="empty-note">No data</div>';
+  }
+
+  // Doughnut chart
+  if (doughLabels.length > 0) {
+    var dCtx = document.getElementById('doughnutChart').getContext('2d');
+    new Chart(dCtx, {
+      type: 'doughnut',
+      data: {
+        labels: doughLabels,
+        datasets: [{
+          data: doughValues,
+          backgroundColor: doughColors,
+          borderColor: '#161b22',
+          borderWidth: 2,
+        }]
+      },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        plugins: {
+          legend: {
+            position: 'right',
+            labels: { font: { size: 12 }, padding: 12 }
+          },
+          tooltip: {
+            callbacks: {
+              label: function(ctx) {
+                var total = ctx.dataset.data.reduce(function(a,b){return a+b;},0);
+                var pct = total > 0 ? (ctx.raw/total*100).toFixed(1) : 0;
+                return ' ' + ctx.raw + ' opps (' + pct + '%)';
+              }
+            }
+          }
+        }
+      }
+    });
+  } else {
+    document.getElementById('doughnutChart').parentElement.innerHTML += '<div class="empty-note">No data</div>';
+  }
+})();
+</script>
+</body>
+</html>`))
 
 // GenerateScoutHTMLReport creates a self-contained HTML report for scout data.
 func GenerateScoutHTMLReport(report *HourlyReport) string {
@@ -472,322 +787,44 @@ func GenerateScoutHTMLReport(report *HourlyReport) string {
 	doughColorsJSON, _ := json.Marshal(doughColorSlice)
 
 	// ── Generate the complete HTML ────────────────────────────────────────────
-	fmt.Fprintf(&b, `<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Scout Arb Report — %s</title>
-<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
-<style>
-*{box-sizing:border-box;margin:0;padding:0}
-body{background:#0d1117;color:#e6edf3;font-family:'Segoe UI',system-ui,sans-serif;font-size:14px;line-height:1.5}
-a{color:#388bfd}
-.container{max-width:1200px;margin:0 auto;padding:24px}
+	bestNetFormatted := fmt.Sprintf("+%.3f%%", bestNet/100.0)
+	placeholder24h := "Hourly breakdown available in daily report."
+	if reportType == "Daily" {
+		placeholder24h = "Hourly breakdown not available in this report structure."
+	}
+	generatedAt := time.Now().UTC().Format("2006-01-02 15:04")
 
-/* header */
-.header{margin-bottom:24px}
-.header-top{display:flex;align-items:baseline;gap:16px;flex-wrap:wrap}
-.header-title{font-size:22px;font-weight:700;color:#e6edf3}
-.header-period{color:#8b949e;font-size:13px}
-.header-big{margin-top:8px;display:flex;align-items:baseline;gap:8px}
-.big-number{font-size:48px;font-weight:800;color:#3fb950;letter-spacing:-2px}
-.big-label{color:#8b949e;font-size:15px}
+	data := reportData{
+		ReportType:       reportType,
+		PeriodStr:        periodStr,
+		Location:         location,
+		OpportunityCount: len(validOpps),
+		ExchangeCount:    exchCount,
+		PerpCount:        perpCount,
+		SpotCount:        spotCount,
+		BestNetSpread:    bestNetFormatted,
+		BestNetPair:      bestNetPair,
+		BidirCount:       bidirCount,
+		RoundTripCount:   rtCount,
+		Top3HTML:         template.HTML(top3HTML.String()),
+		HourlyNote:       placeholder24h,
+		OppsTableHTML:    template.HTML(oppsTableHTML.String()),
+		RTTableHTML:      template.HTML(rtTableHTML.String()),
+		QualTableHTML:    template.HTML(qualTableHTML.String()),
+		WarningsHTML:     template.HTML(warningsHTML.String()),
+		GeneratedAt:      generatedAt,
+		LocationFooter:   location,
+		SpreadLabels:     template.JS(string(spreadLabels)),
+		SpreadValues:     template.JS(string(spreadValues)),
+		SpreadColors:     template.JS(string(spreadColors)),
+		DoughLabels:      template.JS(string(doughLabels)),
+		DoughValues:      template.JS(string(doughValues)),
+		DoughColors:      template.JS(string(doughColorsJSON)),
+	}
 
-/* KPI cards */
-.kpi-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:24px}
-@media(max-width:800px){.kpi-grid{grid-template-columns:repeat(2,1fr)}}
-.kpi-card{background:#161b22;border:1px solid #21262d;border-radius:8px;padding:16px}
-.kpi-value{font-size:32px;font-weight:700;color:#e6edf3;line-height:1}
-.kpi-label{color:#8b949e;font-size:12px;margin-top:4px}
-.kpi-sub{color:#8b949e;font-size:11px;margin-top:2px}
-
-/* section */
-.section{margin-bottom:32px}
-.section-title{font-size:14px;font-weight:600;color:#8b949e;text-transform:uppercase;letter-spacing:.5px;margin-bottom:12px;padding-bottom:6px;border-bottom:1px solid #21262d}
-
-/* top-3 opp cards */
-.top3-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}
-@media(max-width:800px){.top3-grid{grid-template-columns:1fr}}
-.opp-card{background:#161b22;border:1px solid #21262d;border-radius:8px;padding:16px}
-.opp-rank{font-size:24px;font-weight:800;margin-bottom:4px}
-.opp-pair{font-size:16px;font-weight:600;margin-bottom:4px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
-.opp-dir{color:#8b949e;font-size:12px;margin-bottom:8px}
-.opp-stats{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:13px}
-.stat-net{color:#3fb950;font-weight:700}
-.stat-gross{color:#8b949e}
-.stat-freq{color:#388bfd}
-.stat-depth{color:#8b949e}
-.stat-label{color:#555;font-size:11px}
-.stat-sep{color:#30363d}
-
-/* charts */
-.charts-grid{display:grid;grid-template-columns:1fr 1fr;gap:24px;margin-bottom:24px}
-@media(max-width:800px){.charts-grid{grid-template-columns:1fr}}
-.chart-card{background:#161b22;border:1px solid #21262d;border-radius:8px;padding:16px}
-.chart-title{font-size:13px;font-weight:600;color:#8b949e;margin-bottom:12px}
-.chart-placeholder{color:#8b949e;font-size:13px;padding:24px;text-align:center;background:#0d1117;border-radius:6px;border:1px dashed #21262d}
-
-/* tables */
-.data-table{width:100%;border-collapse:collapse;font-size:13px}
-.data-table th{text-align:left;padding:8px 10px;background:#161b22;color:#8b949e;font-weight:600;font-size:11px;text-transform:uppercase;letter-spacing:.3px;border-bottom:1px solid #21262d;white-space:nowrap}
-.data-table td{padding:7px 10px;border-bottom:1px solid #21262d}
-.data-table tbody tr:hover{background:#161b22}
-.num-green{color:#3fb950;font-weight:600}
-.num-red{color:#f85149;font-weight:600}
-.num-muted{color:#8b949e}
-.mono{font-family:monospace}
-.table-note{color:#8b949e;font-size:11px;margin-top:8px}
-
-/* tags */
-.tag{display:inline-block;padding:1px 7px;border-radius:10px;font-size:11px;font-weight:600;color:#e6edf3}
-.flag{display:inline-block;padding:1px 6px;border-radius:8px;font-size:11px;font-weight:500}
-.flag-bidir{background:#1f6feb;color:#e6edf3}
-.flag-warn{background:#3d2010;color:#d29922}
-
-/* health bar */
-.health-bar-bg{display:inline-block;width:60px;height:6px;background:#21262d;border-radius:3px;vertical-align:middle;margin-right:6px}
-.health-bar-fill{height:6px;border-radius:3px}
-.health-pct{font-size:11px;vertical-align:middle}
-
-/* warnings */
-.warn-item{padding:8px 12px;border-radius:6px;margin-bottom:6px;font-size:13px}
-.warn-yellow{background:#271a0c;border-left:3px solid #d29922;color:#d29922}
-.warn-info{background:#0d1f36;border-left:3px solid #388bfd;color:#388bfd}
-.warn-ok{background:#0d1f18;border-left:3px solid #3fb950;color:#3fb950}
-
-/* footer */
-.footer{margin-top:40px;padding-top:16px;border-top:1px solid #21262d;color:#8b949e;font-size:12px;text-align:center}
-
-.empty-note{color:#8b949e;font-size:13px;padding:16px;text-align:center}
-</style>
-</head>
-<body>
-<div class="container">
-
-<!-- HEADER -->
-<div class="header">
-  <div class="header-top">
-    <span class="header-title">🔭 Scout Arb Report — %s</span>
-    <span class="header-period">%s · %s</span>
-  </div>
-  <div class="header-big">
-    <span class="big-number">%d</span>
-    <span class="big-label">profitable opportunities</span>
-  </div>
-</div>
-
-<!-- KPI CARDS -->
-<div class="kpi-grid">
-  <div class="kpi-card">
-    <div class="kpi-value">%d</div>
-    <div class="kpi-label">Exchanges</div>
-    <div class="kpi-sub">%d PERP · %d SPOT</div>
-  </div>
-  <div class="kpi-card">
-    <div class="kpi-value" style="color:#3fb950">%s</div>
-    <div class="kpi-label">Best Net Spread</div>
-    <div class="kpi-sub">%s</div>
-  </div>
-  <div class="kpi-card">
-    <div class="kpi-value" style="color:#388bfd">%d</div>
-    <div class="kpi-label">Bidirectional</div>
-    <div class="kpi-sub">net &gt; 0 in both directions</div>
-  </div>
-  <div class="kpi-card">
-    <div class="kpi-value" style="color:#a371f7">%d</div>
-    <div class="kpi-label">Round-Trip Viable</div>
-    <div class="kpi-sub">fwd + rev net &gt; 0</div>
-  </div>
-</div>
-
-<!-- TOP 3 OPPORTUNITIES -->
-<div class="section">
-  <div class="section-title">Top 3 Opportunities</div>
-  <div class="top3-grid">
-    %s
-  </div>
-</div>
-
-<!-- CHARTS -->
-<div class="charts-grid">
-  <div class="chart-card">
-    <div class="chart-title">Net Spread Distribution (top 10)</div>
-    <canvas id="spreadChart" height="260"></canvas>
-  </div>
-  <div class="chart-card">
-    <div class="chart-title">Opportunities by Exchange (buy side)</div>
-    <canvas id="doughnutChart" height="260"></canvas>
-  </div>
-</div>
-
-<!-- 24H PLACEHOLDER -->
-<div class="section">
-  <div class="section-title">Spread Activity Over 24h</div>
-  <div class="chart-placeholder">
-    %s
-  </div>
-</div>
-
-<!-- FULL OPPORTUNITIES TABLE -->
-<div class="section">
-  <div class="section-title">All Opportunities (net &gt; 0)</div>
-  %s
-</div>
-
-<!-- ROUND-TRIP TABLE -->
-<div class="section">
-  <div class="section-title">Round-Trip Opportunities (viable, not bidirectional)</div>
-  %s
-</div>
-
-<!-- DATA QUALITY TABLE -->
-<div class="section">
-  <div class="section-title">Data Quality</div>
-  %s
-</div>
-
-<!-- WARNINGS -->
-<div class="section">
-  <div class="section-title">Warnings</div>
-  %s
-</div>
-
-<!-- FOOTER -->
-<div class="footer">
-  Arbitrage Factory Scout · Generated %s UTC · %s
-</div>
-
-</div><!-- /container -->
-
-<script>
-(function() {
-  var spreadLabels = %s;
-  var spreadValues = %s;
-  var spreadColors = %s;
-
-  var doughLabels = %s;
-  var doughValues = %s;
-  var doughColors = %s;
-
-  Chart.defaults.color = '#8b949e';
-  Chart.defaults.borderColor = '#21262d';
-
-  // Spread bar chart
-  if (spreadLabels.length > 0) {
-    var sCtx = document.getElementById('spreadChart').getContext('2d');
-    new Chart(sCtx, {
-      type: 'bar',
-      data: {
-        labels: spreadLabels,
-        datasets: [{
-          label: 'Net %%',
-          data: spreadValues,
-          backgroundColor: spreadColors,
-          borderRadius: 4,
-        }]
-      },
-      options: {
-        indexAxis: 'y',
-        responsive: true,
-        maintainAspectRatio: false,
-        plugins: {
-          legend: { display: false },
-          tooltip: {
-            callbacks: {
-              label: function(ctx) { return ' ' + ctx.raw.toFixed(3) + '%%'; }
-            }
-          }
-        },
-        scales: {
-          x: {
-            grid: { color: '#21262d' },
-            ticks: { callback: function(v) { return v.toFixed(2) + '%%'; } }
-          },
-          y: {
-            grid: { color: '#21262d' },
-            ticks: { font: { size: 11 } }
-          }
-        }
-      }
-    });
-  } else {
-    document.getElementById('spreadChart').parentElement.innerHTML += '<div class="empty-note">No data</div>';
-  }
-
-  // Doughnut chart
-  if (doughLabels.length > 0) {
-    var dCtx = document.getElementById('doughnutChart').getContext('2d');
-    new Chart(dCtx, {
-      type: 'doughnut',
-      data: {
-        labels: doughLabels,
-        datasets: [{
-          data: doughValues,
-          backgroundColor: doughColors,
-          borderColor: '#161b22',
-          borderWidth: 2,
-        }]
-      },
-      options: {
-        responsive: true,
-        maintainAspectRatio: false,
-        plugins: {
-          legend: {
-            position: 'right',
-            labels: { font: { size: 12 }, padding: 12 }
-          },
-          tooltip: {
-            callbacks: {
-              label: function(ctx) {
-                var total = ctx.dataset.data.reduce(function(a,b){return a+b;},0);
-                var pct = total > 0 ? (ctx.raw/total*100).toFixed(1) : 0;
-                return ' ' + ctx.raw + ' opps (' + pct + '%%)';
-              }
-            }
-          }
-        }
-      }
-    });
-  } else {
-    document.getElementById('doughnutChart').parentElement.innerHTML += '<div class="empty-note">No data</div>';
-  }
-})();
-</script>
-</body>
-</html>`,
-		// <title> arg
-		reportType,
-		// header args
-		reportType, periodStr, location,
-		// big number
-		len(validOpps),
-		// KPI args
-		exchCount, perpCount, spotCount,
-		fmt.Sprintf("+%.3f%%", bestNet/100.0), htmlEscape(bestNetPair),
-		bidirCount,
-		rtCount,
-		// top3
-		top3HTML.String(),
-		// 24h placeholder
-		func() string {
-			if reportType == "Daily" {
-				return "Hourly breakdown not available in this report structure."
-			}
-			return "Hourly breakdown available in daily report."
-		}(),
-		// tables
-		oppsTableHTML.String(),
-		rtTableHTML.String(),
-		qualTableHTML.String(),
-		// warnings
-		warningsHTML.String(),
-		// footer
-		time.Now().UTC().Format("2006-01-02 15:04"), location,
-		// chart JSON
-		string(spreadLabels), string(spreadValues), string(spreadColors),
-		string(doughLabels), string(doughValues), string(doughColorsJSON),
-	)
+	if err := scoutReportTemplate.Execute(&b, data); err != nil {
+		return fmt.Sprintf("<html><body><h1>Template error</h1><pre>%s</pre></body></html>", err.Error())
+	}
 
 	return b.String()
 }
