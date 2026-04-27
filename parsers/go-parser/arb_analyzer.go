@@ -400,8 +400,8 @@ comboLoop:
 			defer wg.Done()
 			defer func() { <-sem }() // release semaphore slot
 
-			// Per-pair timeout of 30 seconds
-			pairCtx, pairCancel := context.WithTimeout(ctx, 30*time.Second)
+			// Per-pair timeout of 15 seconds (30s was too generous — most queries finish in 2-5s)
+			pairCtx, pairCancel := context.WithTimeout(ctx, 15*time.Second)
 			defer pairCancel()
 
 			opp, err := a.analyzeSpreadPair(pairCtx,
@@ -419,7 +419,7 @@ comboLoop:
 			if err != nil {
 				if pairCtx.Err() == context.DeadlineExceeded {
 					timedOut++
-					a.logger.Warn("spread pair analysis timed out (30s)",
+					a.logger.Warn("spread pair analysis timed out (15s)",
 						zap.String("exch_a", c.exchAName),
 						zap.String("pair_a", c.pairA.Pair),
 						zap.String("exch_b", c.exchBName),

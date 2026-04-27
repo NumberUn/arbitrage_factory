@@ -310,9 +310,9 @@ func main() {
 		realPG := pgConn.(*PGConn)
 		arbAnalyzer := NewArbAnalyzer(realPG.Pool(), logger)
 		go func() {
-			// Run both hourly and daily reports immediately on startup (DB already has data)
+			// Run hourly report immediately on startup (DB already has data)
+			// Daily report is handled by the separate daily goroutine below
 			runArbReport(ctx, arbAnalyzer, telegramToken, reportChatID, logger)
-			runDailyArbReport(ctx, arbAnalyzer, telegramToken, reportChatID, logger)
 
 			// Then every hour at HH:02 (2 min past the hour to ensure full hour of data)
 			now := time.Now().UTC()
@@ -341,12 +341,13 @@ func main() {
 
 		// Start daily arb report goroutine — runs on startup + at 00:02 UTC
 		go func() {
-			// Run daily report on startup (30s delay to let hourly go first)
-			// This lets us immediately see the round-trip analysis on existing data
+			// Run daily report on startup (90s delay to let hourly finish first)
+			// Hourly runs on startup and typically takes 30-60s on large datasets.
+			// Daily must not overlap with hourly to avoid PG contention.
 			select {
 			case <-ctx.Done():
 				return
-			case <-time.After(30 * time.Second):
+			case <-time.After(90 * time.Second):
 				logger.Info("running daily arb report on startup (for yesterday's data)")
 				runDailyArbReport(ctx, arbAnalyzer, telegramToken, reportChatID, logger)
 			}
