@@ -140,10 +140,11 @@ func (a *ArbAnalyzer) runReport(ctx context.Context, periodStart, periodEnd time
 
 	// For daily reports, use coarser time buckets to avoid killing PG
 	// Hourly: 1-second buckets (3600 buckets, ~1M rows) — fast
-	// Daily: 1-minute buckets (1440 buckets, ~7M rows) — manageable
+	// Daily: 5-minute buckets (288 buckets vs 1440 for 1min) — Frankfurt has
+	// 11 exchanges × many pairs = hundreds of analyzeSpreadPair calls
 	bucketInterval := "1 second"
 	if periodSeconds > 7200 {
-		bucketInterval = "1 minute"
+		bucketInterval = "5 minutes"
 	}
 
 	// Query data quality metrics
@@ -159,10 +160,15 @@ func (a *ArbAnalyzer) runReport(ctx context.Context, periodStart, periodEnd time
 		return nil, fmt.Errorf("query data quality: %w", err)
 	}
 
-	// Query arbitrage opportunities
+	// Query arbitrage opportunities (non-fatal: send report with quality data even if this times out)
 	opps, err := a.queryArbOpportunities(ctx, periodStart, periodEnd, bucketInterval)
 	if err != nil {
-		return nil, fmt.Errorf("query arb opportunities: %w", err)
+		a.logger.Warn("failed to query arb opportunities, report will have 0 opps",
+			zap.Error(err),
+			zap.String("bucket_interval", bucketInterval),
+			zap.Int("period_seconds", periodSeconds),
+		)
+		opps = nil
 	}
 
 	// Sort opportunities by best net spread (max of AB/BA) descending

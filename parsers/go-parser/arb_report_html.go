@@ -264,10 +264,11 @@ func GenerateScoutHTMLReport(report *HourlyReport) string {
 		return math.Max(opps[i].NetAB, opps[i].NetBA) > math.Max(opps[j].NetAB, opps[j].NetBA)
 	})
 
-	// Valid opportunities: net > 0 in at least one direction
+	// Valid opportunities: net > 0 in at least one direction, exclude SPOT↔SPOT
+	// (SPOT↔SPOT can't be hedged — no short leg — so not actionable for arb)
 	var validOpps []ArbOpportunity
 	for _, o := range opps {
-		if o.NetAB > 0 || o.NetBA > 0 {
+		if (o.NetAB > 0 || o.NetBA > 0) && !strings.Contains(o.HedgeType, "SPOT↔SPOT") {
 			validOpps = append(validOpps, o)
 		}
 	}
@@ -422,11 +423,8 @@ func GenerateScoutHTMLReport(report *HourlyReport) string {
 			warnings = append(warnings, fmt.Sprintf("⚠ %s: %d gap seconds", q.ExchangeName, q.GapSeconds))
 		}
 	}
-	for _, q := range report.Quality {
-		if q.StalePairs > 0 {
-			warnings = append(warnings, fmt.Sprintf("⚠ %s: %d stale pairs", q.ExchangeName, q.StalePairs))
-		}
-	}
+	// Stale pairs shown in quality table only — not as individual warnings
+	// (too noisy: low-volume pairs update every 5-10s, always look "stale")
 	quoteMismatchCount := 0
 	for _, o := range validOpps {
 		if o.QuoteMismatch {
