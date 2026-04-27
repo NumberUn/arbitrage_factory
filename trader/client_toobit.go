@@ -417,8 +417,10 @@ func (c *ToobitClient) PlaceOrder(ctx context.Context, req OrderRequest) (*Order
 		// size is in base asset units (e.g., 0.001 BTC)
 		// Convert to contract count: qty_contracts = size / contractSize
 		contracts := size / info.ContractSize
-		// Round up to nearest contract (Toobit rejects fractional contract qty < 1)
-		contracts = math.Max(math.Ceil(contracts), 1.0)
+		contracts = math.Round(contracts)
+		if contracts < 1 {
+			return nil, fmt.Errorf("toobit: order size %.6f %s (%.1f contracts) below minimum 1 contract (contract_size=%.4f)", size, restSymbol, size/info.ContractSize, info.ContractSize)
+		}
 		size = contracts
 	}
 
