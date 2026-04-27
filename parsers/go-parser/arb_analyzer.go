@@ -562,11 +562,16 @@ func (a *ArbAnalyzer) analyzeSpreadPair(
 
 	query := fmt.Sprintf(`
 		WITH
+		-- MAX(bid) and MIN(ask) capture the best-case spread within each bucket.
+		-- Using AVG would dilute momentary spread spikes (Jensen's inequality:
+		-- AVG(bid)-AVG(ask) <= AVG(bid-ask)), causing daily reports to miss
+		-- opportunities that hourly reports find. MAX/MIN slightly overestimates
+		-- (best bid and best ask may not be simultaneous) but is safe for scouting.
 		snaps_a AS (
 			SELECT
 				time_bucket('%s', ts_local) AS bucket,
-				AVG(bid_price) as bid_price,
-				AVG(ask_price) as ask_price,
+				MAX(bid_price) as bid_price,
+				MIN(ask_price) as ask_price,
 				AVG(bid_depth_usd) as bid_depth_usd,
 				AVG(ask_depth_usd) as ask_depth_usd
 			FROM orderbook_snapshots
@@ -579,8 +584,8 @@ func (a *ArbAnalyzer) analyzeSpreadPair(
 		snaps_b AS (
 			SELECT
 				time_bucket('%s', ts_local) AS bucket,
-				AVG(bid_price) as bid_price,
-				AVG(ask_price) as ask_price,
+				MAX(bid_price) as bid_price,
+				MIN(ask_price) as ask_price,
 				AVG(bid_depth_usd) as bid_depth_usd,
 				AVG(ask_depth_usd) as ask_depth_usd
 			FROM orderbook_snapshots
