@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -329,15 +330,21 @@ func (a *ArbAnalyzer) queryArbOpportunities(ctx context.Context, start, end time
 	}
 
 	// Step 4: Analyze cross-exchange opportunities
-	var opportunities []ArbOpportunity
+	// Build a slice of all pair combinations to analyze
+	type pairCombo struct {
+		normPair  string
+		exchAName string
+		pairA     activePair
+		exchBName string
+		pairB     activePair
+	}
+	var combos []pairCombo
 
 	for normPair, pairsByExch := range normPairMap {
-		// Only analyze if pair exists on 2+ exchanges
 		if len(pairsByExch) < 2 {
 			continue
 		}
 
-		// Compare each pair of exchanges
 		exchanges := make([]string, 0, len(pairsByExch))
 		for exchName := range pairsByExch {
 			exchanges = append(exchanges, exchName)
@@ -346,38 +353,106 @@ func (a *ArbAnalyzer) queryArbOpportunities(ctx context.Context, start, end time
 
 		for i := 0; i < len(exchanges); i++ {
 			for j := i + 1; j < len(exchanges); j++ {
-				exchAName := exchanges[i]
-				exchBName := exchanges[j]
-
-				for _, pairA := range pairsByExch[exchAName] {
-					for _, pairB := range pairsByExch[exchBName] {
-						opp, err := a.analyzeSpreadPair(ctx,
-							exchAName, pairA.ExchID, pairA.Pair, pairA.MarketType,
-							exchBName, pairB.ExchID, pairB.Pair, pairB.MarketType,
-							normPair,
-							feeMap,
-							start, end,
-							bucketInterval,
-						)
-						if err != nil {
-							a.logger.Warn("failed to analyze spread pair",
-								zap.String("exch_a", exchAName),
-								zap.String("pair_a", pairA.Pair),
-								zap.String("exch_b", exchBName),
-								zap.String("pair_b", pairB.Pair),
-								zap.Error(err),
-							)
-							continue
-						}
-
-						if opp != nil {
-							opportunities = append(opportunities, *opp)
-						}
+				for _, pairA := range pairsByExch[exchanges[i]] {
+					for _, pairB := range pairsByExch[exchanges[j]] {
+						combos = append(combos, pairCombo{
+							normPair:  normPair,
+							exchAName: exchanges[i],
+							pairA:     pairA,
+							exchBName: exchanges[j],
+							pairB:     pairB,
+						})
 					}
 				}
 			}
 		}
 	}
+
+	a.logger.Info("starting concurrent spread analysis",
+		zap.Int("total_pairs", len(combos)),
+	)
+
+	// Process combos through a worker pool (8 concurrent goroutines)
+	const workers = 8
+	sem := make(chan struct{}, workers)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var opportunities []ArbOpportunity
+
+	var succeeded, failed, timedOut int64
+
+comboLoop:
+	for _, c := range combos {
+		c := c // capture loop variable
+
+		// Acquire semaphore slot (or bail if parent context cancelled)
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			a.logger.Warn("spread analysis cancelled, processed partial results",
+				zap.Int("remaining", len(combos)),
+			)
+			break comboLoop
+		}
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }() // release semaphore slot
+
+			// Per-pair timeout of 30 seconds
+			pairCtx, pairCancel := context.WithTimeout(ctx, 30*time.Second)
+			defer pairCancel()
+
+			opp, err := a.analyzeSpreadPair(pairCtx,
+				c.exchAName, c.pairA.ExchID, c.pairA.Pair, c.pairA.MarketType,
+				c.exchBName, c.pairB.ExchID, c.pairB.Pair, c.pairB.MarketType,
+				c.normPair,
+				feeMap,
+				start, end,
+				bucketInterval,
+			)
+
+			mu.Lock()
+			defer mu.Unlock()
+
+			if err != nil {
+				if pairCtx.Err() == context.DeadlineExceeded {
+					timedOut++
+					a.logger.Warn("spread pair analysis timed out (30s)",
+						zap.String("exch_a", c.exchAName),
+						zap.String("pair_a", c.pairA.Pair),
+						zap.String("exch_b", c.exchBName),
+						zap.String("pair_b", c.pairB.Pair),
+					)
+				} else {
+					failed++
+					a.logger.Warn("failed to analyze spread pair",
+						zap.String("exch_a", c.exchAName),
+						zap.String("pair_a", c.pairA.Pair),
+						zap.String("exch_b", c.exchBName),
+						zap.String("pair_b", c.pairB.Pair),
+						zap.Error(err),
+					)
+				}
+				return
+			}
+
+			succeeded++
+			if opp != nil {
+				opportunities = append(opportunities, *opp)
+			}
+		}()
+	}
+
+	wg.Wait()
+
+	a.logger.Info("spread analysis complete",
+		zap.Int("total_pairs", len(combos)),
+		zap.Int64("succeeded", succeeded),
+		zap.Int64("failed", failed),
+		zap.Int64("timed_out", timedOut),
+	)
 
 	return opportunities, nil
 }
