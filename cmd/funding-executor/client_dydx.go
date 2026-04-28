@@ -1,0 +1,393 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"go.uber.org/zap"
+)
+
+// =============================================================================
+// dYdX v4 client (minimal, funding-executor only)
+//
+// Copied from trader/client_dydx.go — only the subset needed for open / close /
+// monitor of one funding-arb position. Code duplication is acceptable for the
+// MVP per CLAUDE.md §2 / task constraints.
+//
+// Endpoints (verified against trader/client_dydx.go and dYdX docs):
+//   GET  https://indexer.dydx.trade/v4/perpetualMarkets?ticker=ETH-USD
+//        → tickSize, stepSize, oraclePrice, nextFundingRate, nextFundingAt
+//   GET  https://indexer.dydx.trade/v4/perpetualPositions?address=...&subaccountNumber=N
+//        → market, side ("LONG"/"SHORT"), size, entryPrice, unrealizedPnl
+//   GET  https://indexer.dydx.trade/v4/historicalFunding/<market>?limit=1
+//        → list of {ticker, rate, price, effectiveAt, effectiveAtHeight}
+//   GET  https://indexer.dydx.trade/v4/addresses/<addr>/subaccountNumber/<n>
+//        → subaccount equity, freeCollateral
+//   GET  https://indexer.dydx.trade/v4/fills?address=...&subaccountNumber=N&market=ETH-USD
+//        → list of fills (size, price, fee, createdAt)
+//
+// Order placement uses the local order-relay sidecar (trader/dydx-relay) which
+// signs Cosmos transactions. The relay exposes:
+//   POST {relay}/order   { market, side, type, size, price, time_in_force,
+//                          reduce_only, client_id, address, subaccount }
+//   DELETE {relay}/order { order_id, address, subaccount, market }
+// =============================================================================
+
+const (
+	dydxIndexerREST = "https://indexer.dydx.trade/v4"
+)
+
+// DYDXClient is the funding-executor's minimal dYdX client.
+type DYDXClient struct {
+	address       string
+	subaccount    int
+	orderRelayURL string
+	httpClient    *http.Client
+	log           *zap.Logger
+	orderMarkets  sync.Map // orderID → market ticker (for cancel)
+}
+
+// NewDYDXClient builds a dYdX client. address is required; orderRelayURL is
+// required for placing/cancelling orders.
+func NewDYDXClient(address string, subaccount int, orderRelayURL string, log *zap.Logger) *DYDXClient {
+	return &DYDXClient{
+		address:       address,
+		subaccount:    subaccount,
+		orderRelayURL: orderRelayURL,
+		httpClient:    &http.Client{Timeout: 10 * time.Second},
+		log:           log,
+	}
+}
+
+func (d *DYDXClient) Name() string { return "dydx" }
+
+// indexerGet performs a REST GET against the dYdX indexer.
+func (d *DYDXClient) indexerGet(ctx context.Context, path string) (json.RawMessage, error) {
+	req, err := http.NewRequestWithContext(ctx, "GET", dydxIndexerREST+path, nil)
+	if err != nil {
+		return nil, fmt.Errorf("dydx request: %w", err)
+	}
+	resp, err := d.httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("dydx http: %w", err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("dydx read: %w", err)
+	}
+	if resp.StatusCode >= 400 {
+		return nil, fmt.Errorf("dydx GET %s: status %d: %s", path, resp.StatusCode, string(body))
+	}
+	return json.RawMessage(body), nil
+}
+
+// PlaceMarketOrder relays a market order through the order-relay sidecar.
+// Mirror of trader/client_dydx.go PlaceOrder (market path).
+func (d *DYDXClient) PlaceMarketOrder(ctx context.Context, o MarketOrder) (*OrderResult, error) {
+	if d.orderRelayURL == "" {
+		return nil, fmt.Errorf("dydx: order relay URL not configured")
+	}
+
+	side := "BUY"
+	if o.Side == SideSell {
+		side = "SELL"
+	}
+
+	relayReq := map[string]interface{}{
+		"market":        o.Symbol,
+		"side":          side,
+		"type":          "MARKET",
+		"size":          o.Size,
+		"time_in_force": "IOC",
+		"reduce_only":   o.ReduceOnly,
+		"client_id":     o.ClientID,
+		"address":       d.address,
+		"subaccount":    d.subaccount,
+	}
+	bodyBytes, _ := json.Marshal(relayReq)
+
+	httpReq, err := http.NewRequestWithContext(ctx, "POST", d.orderRelayURL+"/order", strings.NewReader(string(bodyBytes)))
+	if err != nil {
+		return nil, fmt.Errorf("dydx relay request: %w", err)
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+
+	resp, err := d.httpClient.Do(httpReq)
+	if err != nil {
+		return nil, fmt.Errorf("dydx relay http: %w", err)
+	}
+	defer resp.Body.Close()
+	respBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("dydx relay read: %w", err)
+	}
+	if resp.StatusCode >= 400 {
+		return nil, fmt.Errorf("dydx relay: status %d: %s", resp.StatusCode, string(respBody))
+	}
+
+	var parsed struct {
+		OrderID     string  `json:"order_id"`
+		FilledSize  float64 `json:"filled_size"`
+		FilledPrice float64 `json:"filled_price"`
+		Status      string  `json:"status"`
+		Fee         float64 `json:"fee"`
+	}
+	if err := json.Unmarshal(respBody, &parsed); err != nil {
+		return nil, fmt.Errorf("dydx relay parse: %w", err)
+	}
+	if parsed.OrderID == "" && parsed.FilledSize == 0 {
+		return nil, fmt.Errorf("dydx relay: empty response: %s", string(respBody))
+	}
+
+	// Relay reports "submitted" for short-term orders; poll fills endpoint for fill.
+	if parsed.FilledSize == 0 && parsed.Status == "submitted" {
+		for i := 0; i < 6; i++ {
+			time.Sleep(500 * time.Millisecond)
+			size, price, fee, err := d.pollFill(ctx, o.Symbol)
+			if err != nil {
+				continue
+			}
+			if size > 0 {
+				parsed.FilledSize = size
+				parsed.FilledPrice = price
+				parsed.Fee = fee
+				parsed.Status = "filled"
+				break
+			}
+		}
+	}
+
+	d.orderMarkets.Store(parsed.OrderID, o.Symbol)
+
+	return &OrderResult{
+		OrderID:     parsed.OrderID,
+		Symbol:      o.Symbol,
+		Side:        o.Side,
+		FilledSize:  parsed.FilledSize,
+		FilledPrice: parsed.FilledPrice,
+		Status:      parsed.Status,
+		FeeUSD:      parsed.Fee,
+		Timestamp:   time.Now(),
+		RawJSON:     string(respBody),
+	}, nil
+}
+
+// pollFill checks the fills endpoint for a recent fill on the given market.
+func (d *DYDXClient) pollFill(ctx context.Context, market string) (float64, float64, float64, error) {
+	path := fmt.Sprintf("/fills?address=%s&subaccountNumber=%d&market=%s&marketType=PERPETUAL&limit=1", d.address, d.subaccount, market)
+	raw, err := d.indexerGet(ctx, path)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	var resp struct {
+		Fills []struct {
+			Size      string `json:"size"`
+			Price     string `json:"price"`
+			Fee       string `json:"fee"`
+			CreatedAt string `json:"createdAt"`
+		} `json:"fills"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return 0, 0, 0, fmt.Errorf("dydx parse fills: %w", err)
+	}
+	if len(resp.Fills) == 0 {
+		return 0, 0, 0, nil
+	}
+	f := resp.Fills[0]
+	createdAt, err := time.Parse(time.RFC3339Nano, f.CreatedAt)
+	if err == nil && time.Since(createdAt) > 10*time.Second {
+		return 0, 0, 0, nil // stale
+	}
+	return parseFloat(f.Size), parseFloat(f.Price), parseFloat(f.Fee), nil
+}
+
+// CancelOrder cancels via the order-relay sidecar.
+func (d *DYDXClient) CancelOrder(ctx context.Context, orderID string) error {
+	if d.orderRelayURL == "" {
+		return fmt.Errorf("dydx: order relay URL not configured")
+	}
+	market := ""
+	if m, ok := d.orderMarkets.Load(orderID); ok {
+		market = m.(string)
+		d.orderMarkets.Delete(orderID)
+	}
+	body := fmt.Sprintf(`{"order_id":"%s","address":"%s","subaccount":%d,"market":"%s"}`,
+		orderID, d.address, d.subaccount, market)
+	httpReq, err := http.NewRequestWithContext(ctx, "DELETE", d.orderRelayURL+"/order", strings.NewReader(body))
+	if err != nil {
+		return fmt.Errorf("dydx relay cancel: %w", err)
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	resp, err := d.httpClient.Do(httpReq)
+	if err != nil {
+		return fmt.Errorf("dydx relay http: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		respBody, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("dydx cancel: status %d: %s", resp.StatusCode, string(respBody))
+	}
+	return nil
+}
+
+// GetPosition fetches the current perpetual position for the given market.
+// Endpoint: GET /v4/perpetualPositions?address=...&subaccountNumber=N
+//
+// Margin info comes from the subaccount endpoint:
+//   GET /v4/addresses/<addr>/subaccountNumber/<n>
+// dYdX does not surface a per-position maintenance margin in the indexer; we
+// approximate by using the subaccount-wide marginRequirement / equity. For the
+// monitor's margin-breach check we use marginUsed / maintenanceMargin.
+func (d *DYDXClient) GetPosition(ctx context.Context, symbol string) (*PositionInfo, error) {
+	posPath := fmt.Sprintf("/perpetualPositions?address=%s&subaccountNumber=%d&status=OPEN", d.address, d.subaccount)
+	raw, err := d.indexerGet(ctx, posPath)
+	if err != nil {
+		return nil, err
+	}
+	var posResp struct {
+		Positions []struct {
+			Market      string `json:"market"`
+			Side        string `json:"side"`
+			Size        string `json:"size"`
+			EntryPrice  string `json:"entryPrice"`
+			MaxSize     string `json:"maxSize"`
+			SumOpen     string `json:"sumOpen"`
+			SumClose    string `json:"sumClose"`
+			NetFunding  string `json:"netFunding"`
+			RealizedPnl string `json:"realizedPnl"`
+		} `json:"positions"`
+	}
+	if err := json.Unmarshal(raw, &posResp); err != nil {
+		return nil, fmt.Errorf("dydx parse positions: %w", err)
+	}
+
+	info := &PositionInfo{Symbol: symbol}
+	for _, p := range posResp.Positions {
+		if p.Market != symbol {
+			continue
+		}
+		size := parseFloat(p.Size)
+		if p.Side == "SHORT" && size > 0 {
+			size = -size
+		}
+		info.Size = size
+		break
+	}
+
+	// Fetch mark price from perpetualMarkets (oraclePrice).
+	mktRaw, err := d.indexerGet(ctx, "/perpetualMarkets?ticker="+symbol)
+	if err == nil {
+		var mktResp struct {
+			Markets map[string]struct {
+				OraclePrice                 string `json:"oraclePrice"`
+				InitialMarginFraction       string `json:"initialMarginFraction"`
+				MaintenanceMarginFraction   string `json:"maintenanceMarginFraction"`
+			} `json:"markets"`
+		}
+		if json.Unmarshal(mktRaw, &mktResp) == nil {
+			if m, ok := mktResp.Markets[symbol]; ok {
+				info.MarkPrice = parseFloat(m.OraclePrice)
+				notional := absFloat(info.Size) * info.MarkPrice
+				maintFrac := parseFloat(m.MaintenanceMarginFraction)
+				info.MaintenanceMargin = notional * maintFrac
+			}
+		}
+	}
+
+	// Fetch subaccount margin from /v4/addresses/<addr>/subaccountNumber/<n>.
+	subPath := fmt.Sprintf("/addresses/%s/subaccountNumber/%d", d.address, d.subaccount)
+	subRaw, err := d.indexerGet(ctx, subPath)
+	if err == nil {
+		var subResp struct {
+			Subaccount struct {
+				Equity            string `json:"equity"`
+				FreeCollateral    string `json:"freeCollateral"`
+				MarginEnabled     bool   `json:"marginEnabled"`
+				QuoteBalance      string `json:"quoteBalance"`
+			} `json:"subaccount"`
+		}
+		if json.Unmarshal(subRaw, &subResp) == nil {
+			equity := parseFloat(subResp.Subaccount.Equity)
+			free := parseFloat(subResp.Subaccount.FreeCollateral)
+			info.MarginUsedUSD = equity - free
+		}
+	}
+
+	return info, nil
+}
+
+// GetCurrentFunding fetches the live funding rate from /v4/perpetualMarkets.
+// dYdX has hourly funding (interval=1h). nextFundingRate is the predicted rate
+// for the next period; we use that as the current "live" rate. nextFundingAt
+// is the next crystallization timestamp.
+func (d *DYDXClient) GetCurrentFunding(ctx context.Context, symbol string) (*FundingInfo, error) {
+	raw, err := d.indexerGet(ctx, "/perpetualMarkets?ticker="+symbol)
+	if err != nil {
+		return nil, err
+	}
+	var resp struct {
+		Markets map[string]struct {
+			NextFundingRate string `json:"nextFundingRate"`
+			NextFundingAt   string `json:"nextFundingAt"`
+		} `json:"markets"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return nil, fmt.Errorf("dydx parse perpetualMarkets: %w", err)
+	}
+	m, ok := resp.Markets[symbol]
+	if !ok {
+		return nil, fmt.Errorf("dydx: market %s not found", symbol)
+	}
+	nextTs, _ := time.Parse(time.RFC3339Nano, m.NextFundingAt)
+	return &FundingInfo{
+		Rate:          parseFloat(m.NextFundingRate),
+		IntervalHours: 1, // dYdX v4: hourly funding
+		NextFundingTs: nextTs,
+	}, nil
+}
+
+// GetLastFundingPayment reads the most recent crystallized funding entry from
+// /v4/historicalFunding/<market>?limit=1.
+// Response: { "historicalFunding": [{"ticker","rate","price","effectiveAt"...}] }
+func (d *DYDXClient) GetLastFundingPayment(ctx context.Context, symbol string) (*FundingPayment, error) {
+	raw, err := d.indexerGet(ctx, "/historicalFunding/"+symbol+"?limit=1")
+	if err != nil {
+		return nil, err
+	}
+	var resp struct {
+		HistoricalFunding []struct {
+			Rate        string `json:"rate"`
+			EffectiveAt string `json:"effectiveAt"`
+		} `json:"historicalFunding"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return nil, fmt.Errorf("dydx parse historicalFunding: %w", err)
+	}
+	if len(resp.HistoricalFunding) == 0 {
+		return nil, nil
+	}
+	ts, _ := time.Parse(time.RFC3339Nano, resp.HistoricalFunding[0].EffectiveAt)
+	return &FundingPayment{Ts: ts, Rate: parseFloat(resp.HistoricalFunding[0].Rate)}, nil
+}
+
+// --- helpers ---
+
+func parseFloat(s string) float64 {
+	var f float64
+	fmt.Sscanf(s, "%f", &f)
+	return f
+}
+
+func absFloat(f float64) float64 {
+	if f < 0 {
+		return -f
+	}
+	return f
+}
