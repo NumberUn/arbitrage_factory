@@ -144,6 +144,70 @@ services:
           cpus: "0.2"
 
   # ---------------------------------------------------------------------------
+  # Funding Scout — live funding-rate poller + watchlist alerter (T-078)
+  # Polls 8 perp exchanges every 60s, writes to funding_rates_live, fires
+  # Telegram alerts when watchlist combos cross the APR threshold.
+  # ---------------------------------------------------------------------------
+  funding-scout:
+    build:
+      context: ./analyzer
+      dockerfile: funding_scout/Dockerfile
+    container_name: arb-funding-scout
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: "postgres://${POSTGRES_USER:-arb}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-arbdata}?sslmode=disable"
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:?Set TELEGRAM_BOT_TOKEN in .env}
+      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:?Set TELEGRAM_CHAT_ID in .env}
+      FUNDING_SCOUT_ALERT_THRESHOLD_APR: ${FUNDING_SCOUT_ALERT_THRESHOLD_APR:-0.30}
+    deploy:
+      resources:
+        limits:
+          memory: 128M
+          cpus: "0.2"
+
+  # ---------------------------------------------------------------------------
+  # Funding Executor — single-position funding-rate arbitrage executor (T-079/T-080)
+  # Default command runs the 30s health-monitor loop. Open/close/status are
+  # invoked manually via `docker exec arb-funding-executor /app/funding-executor ...`.
+  # ---------------------------------------------------------------------------
+  funding-executor:
+    build:
+      context: .
+      dockerfile: cmd/funding-executor/Dockerfile
+    container_name: arb-funding-executor
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_USER: ${POSTGRES_USER:-arb}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-arbdata}
+      BITMEX_API_KEY: ${BITMEX_API_KEY:-}
+      BITMEX_API_SECRET: ${BITMEX_API_SECRET:-}
+      DYDX_ADDRESS: ${DYDX_ADDRESS:-}
+      DYDX_SUBACCOUNT: ${DYDX_SUBACCOUNT:-0}
+      DYDX_RELAY_URL: ${DYDX_RELAY_URL:-}
+      DYDX_API_KEY: ${DYDX_API_KEY:-}
+      DYDX_API_SECRET: ${DYDX_API_SECRET:-}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_FUNDING_CHAT_ID: ${TELEGRAM_FUNDING_CHAT_ID:-}
+      TELEGRAM_TRADE_CHAT_ID: ${TELEGRAM_TRADE_CHAT_ID:-}
+      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
+    command: ["/app/funding-executor", "monitor"]
+    mem_limit: 128m
+    deploy:
+      resources:
+        limits:
+          memory: 128M
+          cpus: "0.2"
+
+  # ---------------------------------------------------------------------------
   # Telegram Bot — notifications + command interface
   # ---------------------------------------------------------------------------
   telegram-bot:
