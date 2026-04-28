@@ -41,6 +41,12 @@ type Exchange interface {
 	// CloseAllPositions closes all open positions on this exchange with market orders.
 	// Returns the number of positions closed and any error.
 	CloseAllPositions(ctx context.Context) (int, error)
+
+	// GetInstrumentMeta returns the trading constraints (min qty, lot step,
+	// tick size, etc.) for the given exchange-native symbol. Used by the
+	// pre-flight validator to avoid placing orders that the exchange would
+	// reject — see trader/preflight.go.
+	GetInstrumentMeta(ctx context.Context, symbol string) (InstrumentMeta, error)
 }
 
 // SpotBalancer is optionally implemented by exchanges that have separate spot wallets.

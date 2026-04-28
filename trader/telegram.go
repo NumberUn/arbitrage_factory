@@ -74,6 +74,17 @@ func (tr *TelegramReporter) SendTradeReport(record TradeRecord) {
 	}()
 }
 
+// SendCriticalAlert sends a high-priority alert message synchronously and returns the
+// send error (if any). Used by the naked-position safety net so the caller knows
+// whether the alert reached Telegram before persisting the incident row.
+// Returns nil immediately if reporter is nil (Telegram disabled).
+func (tr *TelegramReporter) SendCriticalAlert(text string) error {
+	if tr == nil {
+		return nil
+	}
+	return tr.sendMessage(text)
+}
+
 // sendMessage sends a message via Telegram Bot API. Logs errors but doesn't return them.
 func (tr *TelegramReporter) sendMessage(text string) error {
 	apiURL := fmt.Sprintf("https://api.telegram.org/bot%s/sendMessage", tr.botToken)

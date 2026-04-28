@@ -85,6 +85,14 @@ func (c *MEXCClient) Name() string         { return "mexc" }
 func (c *MEXCClient) FeesBps() float64     { return c.feeBps }
 func (c *MEXCClient) MinBaseQty(_ string) float64 { return 0 }
 
+// GetInstrumentMeta is a stub for MEXC. The pre-flight validator (T-067)
+// only requires implementations for the four exchanges currently on the live
+// arbitrage path (Toobit, BingX, BitMEX, dYdX). If MEXC is ever re-enabled,
+// replace this with a call to /api/v3/exchangeInfo or the futures detail endpoint.
+func (c *MEXCClient) GetInstrumentMeta(_ context.Context, symbol string) (InstrumentMeta, error) {
+	return InstrumentMeta{}, fmt.Errorf("mexc: GetInstrumentMeta not implemented")
+}
+
 // SymbolFor converts normalized pair to MEXC symbol format
 // "BTC/USDT" → "BTC_USDT"
 // "SOL/$" → "SOL_USDT"

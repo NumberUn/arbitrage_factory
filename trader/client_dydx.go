@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -76,6 +77,46 @@ func NewDYDXClient(address string, subaccount int, orderRelayURL string, feeBps 
 func (d *DYDXClient) Name() string         { return "dydx" }
 func (d *DYDXClient) FeesBps() float64     { return d.feeBps }
 func (d *DYDXClient) MinBaseQty(_ string) float64 { return 0 }
+
+// GetInstrumentMeta fetches instrument constraints for the given dYdX market.
+// Endpoint: GET https://indexer.dydx.trade/v4/perpetualMarkets?ticker=BTC-USD
+// Response (live, BTC-USD):
+//   { "markets": { "BTC-USD": { "ticker":"BTC-USD",
+//       "tickSize":"1", "stepSize":"0.0001", "atomicResolution":-10, ... } } }
+//
+// dYdX indexer does not surface explicit minQty / minNotional / maxQty for
+// perpetual markets — stepSize is effectively the smallest order, so we set
+// MinQty = LotStep = stepSize and leave MinNotionalUSD = MaxQty = 0.
+func (d *DYDXClient) GetInstrumentMeta(ctx context.Context, symbol string) (InstrumentMeta, error) {
+	body, err := d.indexerGet(ctx, "/perpetualMarkets?ticker="+symbol)
+	if err != nil {
+		return InstrumentMeta{}, err
+	}
+	var resp struct {
+		Markets map[string]struct {
+			Ticker   string `json:"ticker"`
+			TickSize string `json:"tickSize"`
+			StepSize string `json:"stepSize"`
+		} `json:"markets"`
+	}
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return InstrumentMeta{}, fmt.Errorf("dydx perpetualMarkets parse: %w", err)
+	}
+	mkt, ok := resp.Markets[symbol]
+	if !ok {
+		return InstrumentMeta{}, fmt.Errorf("dydx: market %s not found", symbol)
+	}
+	tick, _ := strconv.ParseFloat(mkt.TickSize, 64)
+	step, _ := strconv.ParseFloat(mkt.StepSize, 64)
+	return InstrumentMeta{
+		Symbol:         symbol,
+		MinNotionalUSD: 0,
+		MinQty:         step,
+		LotStep:        step,
+		TickSize:       tick,
+		MaxQty:         0,
+	}, nil
+}
 
 func (d *DYDXClient) SymbolFor(normPair string) string {
 	if s, ok := d.symbols[normPair]; ok {

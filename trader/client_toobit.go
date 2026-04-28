@@ -57,6 +57,11 @@ type ToobitClient struct {
 	symbols     map[string]string // normalized pair → exchange symbol
 	instruments map[string]ToobitInstrumentInfo // REST futures symbol → contract info
 	log         *zap.Logger
+
+	// lastExchangeInfo retains the raw /api/v1/exchangeInfo response so that
+	// pre-flight validation can extract fields (tickSize, maxQty) that aren't
+	// kept in the existing ToobitInstrumentInfo struct. Set by refreshExchangeInfo.
+	lastExchangeInfo []byte
 }
 
 // NewToobitClient creates a Toobit trading client
@@ -83,6 +88,148 @@ func (c *ToobitClient) MinBaseQty(symbol string) float64 {
 		return info.MinQty * info.ContractSize
 	}
 	return 0
+}
+
+// GetInstrumentMeta fetches instrument constraints for the given symbol.
+// Endpoint: GET https://api.toobit.com/api/v1/exchangeInfo
+// Parsed fields (per contract):
+//   contractMultiplier — base units per contract (e.g. "0.001" BTC)
+//   filters[].filterType=PRICE_FILTER → tickSize
+//   filters[].filterType=LOT_SIZE     → minQty, maxQty, stepSize (in contracts)
+//   filters[].filterType=MIN_NOTIONAL → minNotional (USDT)
+//
+// Toobit LOT_SIZE values are in CONTRACT count; we multiply by contractMultiplier
+// to express min_qty / lot_step / max_qty in base units (matches strategy units).
+func (c *ToobitClient) GetInstrumentMeta(ctx context.Context, symbol string) (InstrumentMeta, error) {
+	restSym := restFuturesSymbol(symbol)
+
+	// Refresh local cache from /api/v1/exchangeInfo. Init() may have populated
+	// it at startup; if missing, fetch fresh. We always re-fetch here so a
+	// long-running trader picks up exchange-side changes when the meta cache
+	// expires (1h TTL).
+	if err := c.refreshExchangeInfo(ctx); err != nil {
+		// fall through — we may still have stale cache
+		c.log.Warn("toobit: exchangeInfo refresh failed", zap.String("symbol", symbol), zap.Error(err))
+	}
+
+	info, ok := c.instruments[restSym]
+	if !ok {
+		return InstrumentMeta{}, fmt.Errorf("toobit: instrument %s not in exchangeInfo", restSym)
+	}
+	cs := info.ContractSize
+	if cs <= 0 {
+		cs = 1 // spot or unknown contract — treat 1:1
+	}
+
+	// Tick size lives in PRICE_FILTER; we re-parse it because it isn't kept
+	// in the existing ToobitInstrumentInfo struct. Fetch directly from the
+	// raw exchangeInfo response cached by refreshExchangeInfo.
+	tick, maxQtyContracts := c.tickAndMaxQty(restSym)
+
+	meta := InstrumentMeta{
+		Symbol:         symbol,
+		MinNotionalUSD: info.MinNotional, // already USDT
+		MinQty:         info.MinQty * cs,
+		LotStep:        info.StepSize * cs,
+		TickSize:       tick,
+		MaxQty:         maxQtyContracts * cs,
+	}
+	return meta, nil
+}
+
+// refreshExchangeInfo re-runs the exchangeInfo fetch and populates c.instruments
+// plus c.lastExchangeInfo (used by tickAndMaxQty). Returns nil on success.
+func (c *ToobitClient) refreshExchangeInfo(ctx context.Context) error {
+	fullURL := c.baseURL + "/api/v1/exchangeInfo"
+	req, err := http.NewRequestWithContext(ctx, "GET", fullURL, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode >= 400 {
+		return fmt.Errorf("toobit exchangeInfo status %d", resp.StatusCode)
+	}
+	c.lastExchangeInfo = body
+	// Re-parse into the existing instruments map (same logic as Init).
+	var ei struct {
+		Contracts []struct {
+			Symbol             string `json:"symbol"`
+			ContractMultiplier string `json:"contractMultiplier"`
+			Filters            []struct {
+				FilterType  string `json:"filterType"`
+				MinQty      string `json:"minQty,omitempty"`
+				MaxQty      string `json:"maxQty,omitempty"`
+				StepSize    string `json:"stepSize,omitempty"`
+				MinNotional string `json:"minNotional,omitempty"`
+				TickSize    string `json:"tickSize,omitempty"`
+			} `json:"filters"`
+		} `json:"contracts"`
+	}
+	if err := json.Unmarshal(body, &ei); err != nil {
+		return err
+	}
+	for _, contract := range ei.Contracts {
+		info := ToobitInstrumentInfo{Symbol: contract.Symbol}
+		if cs, _ := strconv.ParseFloat(contract.ContractMultiplier, 64); cs > 0 {
+			info.ContractSize = cs
+		}
+		for _, f := range contract.Filters {
+			switch f.FilterType {
+			case "LOT_SIZE":
+				info.MinQty, _ = strconv.ParseFloat(f.MinQty, 64)
+				info.StepSize, _ = strconv.ParseFloat(f.StepSize, 64)
+			case "MIN_NOTIONAL":
+				info.MinNotional, _ = strconv.ParseFloat(f.MinNotional, 64)
+			}
+		}
+		c.instruments[contract.Symbol] = info
+	}
+	return nil
+}
+
+// tickAndMaxQty pulls tickSize (PRICE_FILTER) and maxQty (LOT_SIZE) from the
+// most recently fetched exchangeInfo body. Returns 0,0 if not found.
+func (c *ToobitClient) tickAndMaxQty(restSym string) (float64, float64) {
+	if len(c.lastExchangeInfo) == 0 {
+		return 0, 0
+	}
+	var ei struct {
+		Contracts []struct {
+			Symbol  string `json:"symbol"`
+			Filters []struct {
+				FilterType string `json:"filterType"`
+				TickSize   string `json:"tickSize,omitempty"`
+				MaxQty     string `json:"maxQty,omitempty"`
+			} `json:"filters"`
+		} `json:"contracts"`
+	}
+	if err := json.Unmarshal(c.lastExchangeInfo, &ei); err != nil {
+		return 0, 0
+	}
+	for _, contract := range ei.Contracts {
+		if contract.Symbol != restSym {
+			continue
+		}
+		var tick, maxQty float64
+		for _, f := range contract.Filters {
+			switch f.FilterType {
+			case "PRICE_FILTER":
+				tick, _ = strconv.ParseFloat(f.TickSize, 64)
+			case "LOT_SIZE":
+				maxQty, _ = strconv.ParseFloat(f.MaxQty, 64)
+			}
+		}
+		return tick, maxQty
+	}
+	return 0, 0
 }
 
 func (c *ToobitClient) SymbolFor(normPair string) string {

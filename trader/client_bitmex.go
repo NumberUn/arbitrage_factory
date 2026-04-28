@@ -71,6 +71,79 @@ func (b *BitMEXClient) Name() string         { return "bitmex" }
 func (b *BitMEXClient) FeesBps() float64     { return b.feeBps }
 func (b *BitMEXClient) MinBaseQty(_ string) float64 { return 0 }
 
+// GetInstrumentMeta fetches instrument constraints for the given BitMEX symbol.
+// Endpoint: GET https://www.bitmex.com/api/v1/instrument?symbol=XBTUSD
+// Response (live, XBTUSD):
+//   [{"symbol":"XBTUSD","lotSize":100,"tickSize":0.1,
+//     "maxOrderQty":10000000,"multiplier":-100000000,"isInverse":true,...}]
+//
+// BitMEX inverse contracts (XBTUSD/ETHUSD/SOLUSD) are USD-denominated:
+// 1 contract = $1. lotSize and maxOrderQty come back in CONTRACTS, but the
+// strategy works in BASE units (BTC, ETH, SOL). We need a reference price to
+// convert. We use the last cached mid from the WS feed; if unavailable, we
+// fall back to lastPrice from the instrument response. Without a price we
+// cannot express min_qty / lot_step in base units → return error.
+func (b *BitMEXClient) GetInstrumentMeta(ctx context.Context, symbol string) (InstrumentMeta, error) {
+	path := "/api/v1/instrument?symbol=" + symbol
+	req, err := http.NewRequestWithContext(ctx, "GET", bitmexRESTBase+path, nil)
+	if err != nil {
+		return InstrumentMeta{}, fmt.Errorf("bitmex instrument req: %w", err)
+	}
+	resp, err := b.httpClient.Do(req)
+	if err != nil {
+		return InstrumentMeta{}, fmt.Errorf("bitmex instrument http: %w", err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return InstrumentMeta{}, fmt.Errorf("bitmex instrument read: %w", err)
+	}
+	if resp.StatusCode >= 400 {
+		return InstrumentMeta{}, fmt.Errorf("bitmex instrument status %d: %s", resp.StatusCode, string(body))
+	}
+	var arr []struct {
+		Symbol      string  `json:"symbol"`
+		LotSize     float64 `json:"lotSize"`
+		TickSize    float64 `json:"tickSize"`
+		MaxOrderQty float64 `json:"maxOrderQty"`
+		LastPrice   float64 `json:"lastPrice"`
+		IsInverse   bool    `json:"isInverse"`
+	}
+	if err := json.Unmarshal(body, &arr); err != nil {
+		return InstrumentMeta{}, fmt.Errorf("bitmex instrument parse: %w", err)
+	}
+	if len(arr) == 0 {
+		return InstrumentMeta{}, fmt.Errorf("bitmex: instrument %s not found", symbol)
+	}
+	inst := arr[0]
+
+	// Reference price for contract→base conversion.
+	refPrice := inst.LastPrice
+	if v, ok := b.lastMid.Load(symbol); ok {
+		if mid, ok2 := v.(float64); ok2 && mid > 0 {
+			refPrice = mid
+		}
+	}
+	if refPrice <= 0 {
+		return InstrumentMeta{}, fmt.Errorf("bitmex: no reference price for %s — cannot derive base-unit constraints", symbol)
+	}
+
+	// 1 contract = $1 (inverse) → 1/refPrice base units.
+	minQtyBase := inst.LotSize / refPrice
+	maxQtyBase := inst.MaxOrderQty / refPrice
+	// LotStep in base units == minQtyBase (one-contract step).
+	lotStepBase := 1.0 / refPrice
+
+	return InstrumentMeta{
+		Symbol:         symbol,
+		MinNotionalUSD: inst.LotSize, // lotSize is already in USD for inverse $1 contracts
+		MinQty:         minQtyBase,
+		LotStep:        lotStepBase,
+		TickSize:       inst.TickSize,
+		MaxQty:         maxQtyBase,
+	}, nil
+}
+
 func (b *BitMEXClient) SymbolFor(normPair string) string {
 	if s, ok := b.symbols[normPair]; ok {
 		return s

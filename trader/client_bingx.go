@@ -92,6 +92,69 @@ func (c *BingXClient) MinBaseQty(symbol string) float64 {
 	return 0
 }
 
+// GetInstrumentMeta fetches instrument constraints for the given symbol.
+// Endpoint: GET https://open-api.bingx.com/openApi/swap/v2/quote/contracts
+// Response (live, BTC-USDT):
+//   { "code":0, "data":[{"symbol":"BTC-USDT", "size":"0.0001",
+//     "quantityPrecision":4, "pricePrecision":1,
+//     "tradeMinQuantity":0.0001, "tradeMinUSDT":2, ... }] }
+//
+// BingX does NOT publish tickSize / lotStep directly. We derive:
+//   lot_step = 10^-quantityPrecision  (e.g. precision=4 → 0.0001)
+//   tick_size = 10^-pricePrecision    (e.g. precision=1 → 0.1)
+// MinQty is tradeMinQuantity (base units). MinNotionalUSD is tradeMinUSDT.
+// MaxQty is not exposed → 0 (no max).
+func (c *BingXClient) GetInstrumentMeta(ctx context.Context, symbol string) (InstrumentMeta, error) {
+	fullURL := c.baseURL + "/openApi/swap/v2/quote/contracts"
+	req, err := http.NewRequestWithContext(ctx, "GET", fullURL, nil)
+	if err != nil {
+		return InstrumentMeta{}, fmt.Errorf("bingx contracts request: %w", err)
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return InstrumentMeta{}, fmt.Errorf("bingx contracts http: %w", err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return InstrumentMeta{}, fmt.Errorf("bingx contracts read: %w", err)
+	}
+	if resp.StatusCode >= 400 {
+		return InstrumentMeta{}, fmt.Errorf("bingx contracts status %d: %s", resp.StatusCode, string(body))
+	}
+	var contractResp struct {
+		Code int `json:"code"`
+		Data []struct {
+			Symbol            string      `json:"symbol"`
+			QuantityPrecision int         `json:"quantityPrecision"`
+			PricePrecision    int         `json:"pricePrecision"`
+			TradeMinQuantity  json.Number `json:"tradeMinQuantity"`
+			TradeMinUSDT      json.Number `json:"tradeMinUSDT"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &contractResp); err != nil {
+		return InstrumentMeta{}, fmt.Errorf("bingx contracts parse: %w", err)
+	}
+	for _, contract := range contractResp.Data {
+		if contract.Symbol != symbol {
+			continue
+		}
+		minQty, _ := contract.TradeMinQuantity.Float64()
+		minUSDT, _ := contract.TradeMinUSDT.Float64()
+		lotStep := math.Pow(10, -float64(contract.QuantityPrecision))
+		tickSize := math.Pow(10, -float64(contract.PricePrecision))
+		return InstrumentMeta{
+			Symbol:         symbol,
+			MinNotionalUSD: minUSDT,
+			MinQty:         minQty,
+			LotStep:        lotStep,
+			TickSize:       tickSize,
+			MaxQty:         0,
+		}, nil
+	}
+	return InstrumentMeta{}, fmt.Errorf("bingx: instrument %s not found", symbol)
+}
+
 func (c *BingXClient) SymbolFor(normPair string) string {
 	// Check predefined mappings first
 	if symbol, ok := c.symbols[normPair]; ok {

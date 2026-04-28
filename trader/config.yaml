@@ -2,7 +2,11 @@
 # API keys loaded from environment variables (TOOBIT_API_KEY, BINGX_API_KEY, etc.)
 
 pairs:
-  - "ETH/$"
+  # T-068: ETH/$ disabled 2026-04-27 until T-066 (naked-position safety net)
+  # and T-067 (pre-flight order validation) are deployed. April 27 incident:
+  # naked long on BitMEX after Toobit min-contract reject. ETH/$ accounted for
+  # -$1.20 of -$1.07 total P&L over 7 days. Re-enable after both fixes live.
+  # - "ETH/$"
   - "BTC/$"
   - "SOL/$"
 

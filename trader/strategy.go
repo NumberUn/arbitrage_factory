@@ -54,6 +54,13 @@ type Strategy struct {
 	// Margin/leverage cache: refreshed every marginCacheTTL to avoid REST spam
 	marginMu    sync.Mutex
 	marginCache marginCache
+
+	// Pre-flight instrument-metadata cache (T-067).
+	metaCache *metaCache
+
+	// Pre-flight rejection counter, keyed by reason code (e.g. "qty_below_min").
+	// Mutated under s.mu.
+	preflightRejects map[string]int64
 }
 
 const (
@@ -93,7 +100,20 @@ func NewStrategy(cfg StrategyConfig, exchanges map[string]Exchange, store *Trade
 		exchFailures:      make(map[string]int),
 		exchDisabledUntil: make(map[string]time.Time),
 		exchCooldownDur:   make(map[string]time.Duration),
+		metaCache:         newMetaCache(log),
+		preflightRejects:  make(map[string]int64),
 	}
+}
+
+// GetPreflightRejectStats returns a snapshot of the per-reason rejection counters.
+func (s *Strategy) GetPreflightRejectStats() map[string]int64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make(map[string]int64, len(s.preflightRejects))
+	for k, v := range s.preflightRejects {
+		out[k] = v
+	}
+	return out
 }
 
 // GetCircuitBreakerStatus returns a snapshot of the current disabled-until times per exchange.
@@ -350,7 +370,96 @@ func (s *Strategy) evaluateDirection(ctx context.Context, pair, sellExch, buyExc
 		zap.Float64("depth_usd", depthUSD),
 	)
 
+	// Pre-flight instrument validation (T-067). Builds the projected leg-A and
+	// leg-B order requests and checks them against each exchange's instrument
+	// metadata. If either would violate constraints, skip the entire signal —
+	// do NOT place leg A.
+	buyReq := OrderRequest{
+		Symbol: signal.BuySymbol, Side: SideBuy, Type: OrderTypeMarket,
+		Size: size, Price: signal.BuyPrice, TimeInForce: TifIOC,
+	}
+	sellReq := OrderRequest{
+		Symbol: signal.SellSymbol, Side: SideSell, Type: OrderTypeMarket,
+		Size: size, Price: signal.SellPrice, TimeInForce: TifIOC,
+	}
+	if !s.preflightCheck(ctx, signal, buyReq, sellReq) {
+		return
+	}
+
 	s.executeTrade(ctx, signal)
+}
+
+// preflightCheck validates both projected legs against cached instrument
+// metadata. Returns true if both pass, false (and records the rejection) if
+// either fails or if metadata is unavailable. Does NOT mutate trade state.
+func (s *Strategy) preflightCheck(ctx context.Context, sig SpreadSignal, buyReq, sellReq OrderRequest) bool {
+	type legCheck struct {
+		exch string
+		req  OrderRequest
+	}
+	legs := []legCheck{
+		{exch: sig.BuyExch, req: buyReq},
+		{exch: sig.SellExch, req: sellReq},
+	}
+	for _, lg := range legs {
+		exch, ok := s.exchanges[lg.exch]
+		if !ok {
+			s.recordPreflightReject(sig, lg.exch, lg.req, "exchange_missing", InstrumentMeta{})
+			return false
+		}
+		meta, err := s.metaCache.get(ctx, lg.exch, lg.req.Symbol, exch.GetInstrumentMeta)
+		if err != nil {
+			s.log.Warn("preflight: instrument meta unavailable, conservatively rejecting signal",
+				zap.String("exchange", lg.exch),
+				zap.String("symbol", lg.req.Symbol),
+				zap.Error(err),
+			)
+			s.recordPreflightReject(sig, lg.exch, lg.req, "meta_fetch_failed", InstrumentMeta{})
+			return false
+		}
+		if vErr := ValidateOrder(lg.req, meta); vErr != nil {
+			reason := reasonCode(vErr)
+			s.log.Warn("preflight: order rejected",
+				zap.String("exchange", lg.exch),
+				zap.String("pair", sig.Pair),
+				zap.String("symbol", lg.req.Symbol),
+				zap.String("side", string(lg.req.Side)),
+				zap.Float64("qty", lg.req.Size),
+				zap.Float64("price", lg.req.Price),
+				zap.String("reason", reason),
+				zap.Error(vErr),
+			)
+			s.recordPreflightReject(sig, lg.exch, lg.req, reason, meta)
+			return false
+		}
+	}
+	return true
+}
+
+// recordPreflightReject increments the in-memory counter and persists one row
+// to the orders_rejected_preflight SQLite table. Best-effort — store errors are
+// logged, never propagated.
+func (s *Strategy) recordPreflightReject(sig SpreadSignal, exch string, req OrderRequest, reason string, meta InstrumentMeta) {
+	s.mu.Lock()
+	s.preflightRejects[reason]++
+	s.mu.Unlock()
+
+	if s.store == nil {
+		return
+	}
+	rec := PreflightRejection{
+		Timestamp: time.Now(),
+		Exchange:  exch,
+		Pair:      sig.Pair,
+		Side:      string(req.Side),
+		Qty:       req.Size,
+		Price:     req.Price,
+		Reason:    reason,
+		Meta:      meta,
+	}
+	if err := s.store.RecordPreflightRejection(rec); err != nil {
+		s.log.Error("preflight: failed to persist rejection row", zap.Error(err))
+	}
 }
 
 // refreshMarginCache fetches balances and positions from all exchanges and updates the cache.
@@ -583,20 +692,35 @@ func (s *Strategy) executeTrade(ctx context.Context, sig SpreadSignal) {
 		sellStatus = "unknown"
 	}
 
-	// Check for single-leg fill (one succeeded, one failed/unfilled) — CRITICAL: naked position opened
-	// Also catch the case where one side returned a result but with zero fill (e.g. dYdX empty response)
+	// Check for single-leg fill (one succeeded, one failed/unfilled) — naked position opened.
+	// Also catch the case where one side returned a result but with zero fill (e.g. dYdX empty response).
+	// Activate the naked-position safety net (T-066): cancel + close-at-market + critical alert.
 	buyFailed := buyErr != nil || (buyResult != nil && buyFilledSize == 0)
 	sellFailed := sellErr != nil || (sellResult != nil && sellFilledSize == 0)
-	if (buyFilledSize > 0 && sellFailed) || (sellFilledSize > 0 && buyFailed) {
-		s.log.Error("CRITICAL: single-leg fill, naked position opened — manual review required",
-			zap.String("pair", sig.Pair),
-			zap.String("buy_exch", sig.BuyExch),
-			zap.String("sell_exch", sig.SellExch),
-			zap.String("buy_status", buyStatus),
-			zap.String("sell_status", sellStatus),
-			zap.Float64("buy_filled", buyFilledSize),
-			zap.Float64("sell_filled", sellFilledSize),
-		)
+	if buyFilledSize > 0 && sellFailed {
+		naked := nakedLeg{
+			exchange:     sig.BuyExch,
+			symbol:       sig.BuySymbol,
+			side:         SideBuy,
+			intendedSize: size,
+			filledSize:   buyFilledSize,
+			orderID:      buyOrderID,
+			orderStatus:  buyStatus,
+		}
+		failed := failedLeg{exchange: sig.SellExch, err: sellErr, status: sellStatus}
+		s.handleNakedPosition(ctx, sig, naked, failed)
+	} else if sellFilledSize > 0 && buyFailed {
+		naked := nakedLeg{
+			exchange:     sig.SellExch,
+			symbol:       sig.SellSymbol,
+			side:         SideSell,
+			intendedSize: size,
+			filledSize:   sellFilledSize,
+			orderID:      sellOrderID,
+			orderStatus:  sellStatus,
+		}
+		failed := failedLeg{exchange: sig.BuyExch, err: buyErr, status: buyStatus}
+		s.handleNakedPosition(ctx, sig, naked, failed)
 	}
 
 	// Check for significant size mismatch

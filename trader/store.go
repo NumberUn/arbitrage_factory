@@ -2,6 +2,7 @@ package main
 
 import (
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"time"
 
@@ -122,6 +123,49 @@ func NewTradeStore(dbPath string, log *zap.Logger) (*TradeStore, error) {
 	if _, err := db.Exec(createTableSQL); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("failed to create trades table: %w", err)
+	}
+
+	// Naked-position incidents: one row per safety-net activation.
+	// Wired in by trader/safety_net.go when leg B fails after leg A has filled.
+	createIncidentsSQL := `
+	CREATE TABLE IF NOT EXISTS naked_position_incidents (
+		id INTEGER PRIMARY KEY,
+		ts TEXT NOT NULL,
+		pair TEXT,
+		exchange_a TEXT,
+		exchange_b TEXT,
+		side_a TEXT,
+		qty_a_intended REAL,
+		qty_a_filled REAL,
+		leg_b_failure_reason TEXT,
+		close_action TEXT,
+		close_status TEXT,
+		telegram_alert_sent_at TEXT
+	);
+	`
+	if _, err := db.Exec(createIncidentsSQL); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("failed to create naked_position_incidents table: %w", err)
+	}
+
+	// Pre-flight rejections (T-067): one row per skipped signal where leg A or
+	// leg B's projected order would violate the exchange's instrument constraints.
+	createPreflightSQL := `
+	CREATE TABLE IF NOT EXISTS orders_rejected_preflight (
+		id INTEGER PRIMARY KEY,
+		ts TEXT NOT NULL,
+		exchange TEXT,
+		pair TEXT,
+		side TEXT,
+		qty REAL,
+		price REAL,
+		reason TEXT,
+		meta_json TEXT
+	);
+	`
+	if _, err := db.Exec(createPreflightSQL); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("failed to create orders_rejected_preflight table: %w", err)
 	}
 
 	return &TradeStore{
@@ -310,4 +354,79 @@ func (ts *TradeStore) GetTradeStats(since time.Time) (*TradeStats, error) {
 	}
 
 	return &stats, nil
+}
+
+// NakedIncident captures the details of a leg-B failure that triggered the
+// safety net. One row per incident.
+type NakedIncident struct {
+	Timestamp           time.Time
+	Pair                string
+	ExchangeA           string  // exchange where leg A executed
+	ExchangeB           string  // exchange where leg B failed
+	SideA               string  // "buy" or "sell" — leg A side
+	QtyAIntended        float64 // base units we tried to trade on leg A
+	QtyAFilled          float64 // base units actually filled on leg A
+	LegBFailureReason   string
+	CloseAction         string // human-readable description of corrective action
+	CloseStatus         string // "OK", "FAILED", "CANCELED_NO_FILL", etc.
+	TelegramAlertSentAt time.Time
+}
+
+// RecordNakedIncident inserts a naked-position incident row.
+func (ts *TradeStore) RecordNakedIncident(inc NakedIncident) error {
+	insertSQL := `
+	INSERT INTO naked_position_incidents (
+		ts, pair, exchange_a, exchange_b, side_a,
+		qty_a_intended, qty_a_filled,
+		leg_b_failure_reason, close_action, close_status,
+		telegram_alert_sent_at
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`
+	var alertTS string
+	if !inc.TelegramAlertSentAt.IsZero() {
+		alertTS = inc.TelegramAlertSentAt.UTC().Format(time.RFC3339Nano)
+	}
+	_, err := ts.db.Exec(insertSQL,
+		inc.Timestamp.UTC().Format(time.RFC3339Nano),
+		inc.Pair, inc.ExchangeA, inc.ExchangeB, inc.SideA,
+		inc.QtyAIntended, inc.QtyAFilled,
+		inc.LegBFailureReason, inc.CloseAction, inc.CloseStatus,
+		alertTS,
+	)
+	if err != nil {
+		return fmt.Errorf("failed to insert naked_position_incident: %w", err)
+	}
+	return nil
+}
+
+// PreflightRejection captures a single pre-flight validation failure (T-067).
+// One row is written every time a signal is skipped because leg A or leg B's
+// projected order would violate the exchange's instrument constraints.
+type PreflightRejection struct {
+	Timestamp time.Time
+	Exchange  string
+	Pair      string
+	Side      string  // "buy" or "sell"
+	Qty       float64
+	Price     float64
+	Reason    string  // "qty_below_min" / "notional_below_min" / "qty_not_lot_step_multiple" / "price_not_tick_multiple" / "qty_above_max" / "meta_fetch_failed"
+	Meta      InstrumentMeta
+}
+
+// RecordPreflightRejection inserts a row into orders_rejected_preflight.
+func (ts *TradeStore) RecordPreflightRejection(r PreflightRejection) error {
+	insertSQL := `
+	INSERT INTO orders_rejected_preflight (
+		ts, exchange, pair, side, qty, price, reason, meta_json
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+	`
+	metaJSON, _ := json.Marshal(r.Meta)
+	_, err := ts.db.Exec(insertSQL,
+		r.Timestamp.UTC().Format(time.RFC3339Nano),
+		r.Exchange, r.Pair, r.Side, r.Qty, r.Price, r.Reason, string(metaJSON),
+	)
+	if err != nil {
+		return fmt.Errorf("failed to insert orders_rejected_preflight: %w", err)
+	}
+	return nil
 }

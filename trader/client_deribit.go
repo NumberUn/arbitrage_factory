@@ -65,6 +65,14 @@ func (d *DeribitClient) Name() string             { return "deribit" }
 func (d *DeribitClient) FeesBps() float64          { return d.feeBps }
 func (d *DeribitClient) MinBaseQty(_ string) float64 { return 0 }
 
+// GetInstrumentMeta is a stub for Deribit. The pre-flight validator (T-067)
+// only requires implementations for the four exchanges that participate in
+// the live arbitrage path (Toobit, BingX, BitMEX, dYdX). If Deribit is ever
+// re-enabled, replace this with a call to /api/v2/public/get_instrument.
+func (d *DeribitClient) GetInstrumentMeta(_ context.Context, symbol string) (InstrumentMeta, error) {
+	return InstrumentMeta{}, fmt.Errorf("deribit: GetInstrumentMeta not implemented")
+}
+
 func (d *DeribitClient) SymbolFor(normPair string) string {
 	if s, ok := d.symbols[normPair]; ok {
 		return s
