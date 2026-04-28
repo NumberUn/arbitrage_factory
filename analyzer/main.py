@@ -9,6 +9,7 @@ Key logic: finds exchange pairs where spreads are profitable in BOTH directions
 import os
 import json
 import logging
+import re
 from datetime import datetime, timedelta, timezone
 from itertools import combinations
 
@@ -30,6 +31,19 @@ REDIS_URL = os.environ.get("REDIS_URL", "redis://redis:6379/0")
 CRON_SCHEDULE = os.environ.get("CRON_SCHEDULE", "5 0 * * *")
 
 
+# Mirrors Go normalizeQuoteArb in parsers/go-parser/arb_analyzer.go (lines 755-758).
+# Folds USD-equivalent stablecoin quotes so cross-quote pairs can be matched
+# (e.g. DOGE/USD on dYdX ↔ DOGE/USDT on Toobit → both → DOGE/$).
+# QUOTE-side only: BTC/EUR stays distinct, ETH/BTC stays distinct, WETH/USD
+# stays distinct from ETH/USD (different base symbol).
+_QUOTE_NORM_RE = re.compile(r"/(USDT|USDC|USD)$")
+
+
+def normalize_pair_quote(pair: str) -> str:
+    """Return canonical form for cross-quote pair matching."""
+    return _QUOTE_NORM_RE.sub("/$", pair)
+
+
 def get_db():
     return psycopg2.connect(DB_URL)
 
@@ -45,9 +59,13 @@ def get_active_exchanges(conn):
         return cur.fetchall()
 
 
-def analyze_pair(conn, exch_a, exch_b, pair, report_date):
+def analyze_pair(conn, exch_a, exch_b, pair_a, pair_b, norm_pair, report_date):
     """
-    Analyze arbitrage opportunity between two exchanges for a single pair.
+    Analyze arbitrage opportunity between two exchanges for a single normalized pair.
+
+    pair_a and pair_b are each exchange's ORIGINAL trading symbol (e.g. "DOGE/USD"
+    vs "DOGE/USDT"). norm_pair is the shared canonical form (e.g. "DOGE/$") used
+    for matching and reporting. SQL filters use the per-exchange original symbol.
 
     Two-pass logic:
     Pass 1: Standard spread analysis — find exchange pairs with net > 0 in each direction.
@@ -67,26 +85,33 @@ def analyze_pair(conn, exch_a, exch_b, pair, report_date):
         # Combined query: original metrics + round-trip metrics in one pass
         cur.execute("""
             WITH
+            -- MAX(bid) and MIN(ask) capture best-case spread within each bucket.
+            -- AVG would dilute momentary spread spikes (Jensen's inequality:
+            -- AVG(bid)-AVG(ask) <= AVG(bid-ask)), causing daily report to miss
+            -- opportunities the Go hourly (post-T-062 fix) finds. MAX/MIN matches
+            -- the Go hourly aggregation in arb_analyzer.go.
             snaps_a AS (
                 SELECT
                     time_bucket('1 second', ts_local) AS bucket,
-                    AVG(bid_price) as bid_price, AVG(ask_price) as ask_price,
+                    MAX(bid_price) as bid_price, MIN(ask_price) as ask_price,
                     AVG(bid_depth_usd) as bid_depth_usd, AVG(ask_depth_usd) as ask_depth_usd
                 FROM orderbook_snapshots
-                WHERE exchange_id = %(a_id)s AND pair = %(pair)s
+                WHERE exchange_id = %(a_id)s AND pair = %(pair_a)s
                   AND ts_local >= %(start)s AND ts_local < %(end)s
                   AND bid_price > 0 AND ask_price > 0
+                  AND ask_price > bid_price
                 GROUP BY bucket
             ),
             snaps_b AS (
                 SELECT
                     time_bucket('1 second', ts_local) AS bucket,
-                    AVG(bid_price) as bid_price, AVG(ask_price) as ask_price,
+                    MAX(bid_price) as bid_price, MIN(ask_price) as ask_price,
                     AVG(bid_depth_usd) as bid_depth_usd, AVG(ask_depth_usd) as ask_depth_usd
                 FROM orderbook_snapshots
-                WHERE exchange_id = %(b_id)s AND pair = %(pair)s
+                WHERE exchange_id = %(b_id)s AND pair = %(pair_b)s
                   AND ts_local >= %(start)s AND ts_local < %(end)s
                   AND bid_price > 0 AND ask_price > 0
+                  AND ask_price > bid_price
                 GROUP BY bucket
             ),
             matched AS (
@@ -98,6 +123,8 @@ def analyze_pair(conn, exch_a, exch_b, pair, report_date):
                 JOIN snaps_b b ON a.bucket = b.bucket
                 WHERE a.bid_price > 0 AND a.ask_price > 0
                   AND b.bid_price > 0 AND b.ask_price > 0
+                  AND ABS((a.bid_price - b.ask_price) / NULLIF(b.ask_price, 0) * 10000) < 500
+                  AND ABS((b.bid_price - a.ask_price) / NULLIF(a.ask_price, 0) * 10000) < 500
             )
             SELECT
                 -- Pass 1: Standard metrics (9 columns)
@@ -125,7 +152,8 @@ def analyze_pair(conn, exch_a, exch_b, pair, report_date):
                 COALESCE(AVG(spread_ab_bps + spread_ba_bps) FILTER (WHERE spread_ba_bps > %(fees)s), 0) AS rt_gross_ba
             FROM matched
         """, {
-            "a_id": exch_a["id"], "b_id": exch_b["id"], "pair": pair,
+            "a_id": exch_a["id"], "b_id": exch_b["id"],
+            "pair_a": pair_a, "pair_b": pair_b,
             "start": yesterday, "end": report_date,
             "fees": total_fees,
         })
@@ -134,12 +162,12 @@ def analyze_pair(conn, exch_a, exch_b, pair, report_date):
     if not result or result["total_matched"] == 0:
         return None
 
-    net_ab = (result["spread_ab_mean"] or 0) - total_fees
-    net_ba = (result["spread_ba_mean"] or 0) - total_fees
+    net_ab = float(result["spread_ab_mean"] or 0) - total_fees
+    net_ba = float(result["spread_ba_mean"] or 0) - total_fees
 
     # Round-trip net: gross sum of both legs minus 2× fees (each leg pays fees)
-    rt_net_ab = (result["rt_gross_ab"] or 0) - 2 * total_fees
-    rt_net_ba = (result["rt_gross_ba"] or 0) - 2 * total_fees
+    rt_net_ab = float(result["rt_gross_ab"] or 0) - 2 * total_fees
+    rt_net_ba = float(result["rt_gross_ba"] or 0) - 2 * total_fees
 
     # Bidirectional = profitable in BOTH directions after fees
     bidirectional = (
@@ -157,17 +185,22 @@ def analyze_pair(conn, exch_a, exch_b, pair, report_date):
     return {
         "exchange_a_id": exch_a["id"],
         "exchange_b_id": exch_b["id"],
-        "pair": pair,
-        "spread_ab_mean_bps": result["spread_ab_mean"],
-        "spread_ab_max_bps": result["spread_ab_max"],
-        "spread_ab_count": result["spread_ab_count"],
-        "spread_ba_mean_bps": result["spread_ba_mean"],
-        "spread_ba_max_bps": result["spread_ba_max"],
-        "spread_ba_count": result["spread_ba_count"],
+        # `pair` carries the normalized form (e.g. DOGE/$) — used for display and
+        # as the arb_reports unique key. Per-exchange original symbols are kept
+        # only for SQL filtering above.
+        "pair": norm_pair,
+        "pair_a": pair_a,
+        "pair_b": pair_b,
+        "spread_ab_mean_bps": float(result["spread_ab_mean"] or 0),
+        "spread_ab_max_bps": float(result["spread_ab_max"] or 0),
+        "spread_ab_count": result["spread_ab_count"] or 0,
+        "spread_ba_mean_bps": float(result["spread_ba_mean"] or 0),
+        "spread_ba_max_bps": float(result["spread_ba_max"] or 0),
+        "spread_ba_count": result["spread_ba_count"] or 0,
         "net_spread_ab_bps": net_ab,
         "net_spread_ba_bps": net_ba,
-        "avg_depth_a_usd": result["avg_depth_a"],
-        "avg_depth_b_usd": result["avg_depth_b"],
+        "avg_depth_a_usd": float(result["avg_depth_a"] or 0),
+        "avg_depth_b_usd": float(result["avg_depth_b"] or 0),
         "bidirectional": bidirectional,
         "total_fees_bps": total_fees,
         # Round-trip fields
@@ -175,10 +208,10 @@ def analyze_pair(conn, exch_a, exch_b, pair, report_date):
         "round_trip_ba_net_bps": rt_net_ba,
         "round_trip_ab_count": result["rt_ab_count"] or 0,
         "round_trip_ba_count": result["rt_ba_count"] or 0,
-        "avg_reverse_leg_ab": result["rt_avg_reverse_ab"],
-        "avg_reverse_leg_ba": result["rt_avg_reverse_ba"],
-        "max_reverse_leg_ab": result["rt_max_reverse_ab"],
-        "max_reverse_leg_ba": result["rt_max_reverse_ba"],
+        "avg_reverse_leg_ab": float(result["rt_avg_reverse_ab"] or 0),
+        "avg_reverse_leg_ba": float(result["rt_avg_reverse_ba"] or 0),
+        "max_reverse_leg_ab": float(result["rt_max_reverse_ab"] or 0),
+        "max_reverse_leg_ba": float(result["rt_max_reverse_ba"] or 0),
         "round_trip_viable": round_trip_viable,
     }
 
@@ -197,9 +230,10 @@ def run_daily_analysis():
             log.warning("Need at least 2 active exchanges for arb analysis")
             return
 
-        # Get common pairs across exchanges
+        # Get common pairs across exchanges (cross-quote normalized).
+        # Each entry: (norm_pair, {exchange_id: original_pair})
         pairs = get_common_pairs(conn, [e["id"] for e in exchanges])
-        log.info(f"Common pairs to analyze: {pairs}")
+        log.info(f"Common pairs to analyze: {len(pairs)} (normalized)")
 
         results = []
         bidirectional_results = []
@@ -207,8 +241,15 @@ def run_daily_analysis():
 
         # Check every exchange pair combination
         for exch_a, exch_b in combinations(exchanges, 2):
-            for pair in pairs:
-                result = analyze_pair(conn, exch_a, exch_b, pair, report_date)
+            for norm_pair, per_exch in pairs:
+                pair_a = per_exch.get(exch_a["id"])
+                pair_b = per_exch.get(exch_b["id"])
+                if pair_a is None or pair_b is None:
+                    # This normalized pair isn't tracked on both exchanges in this combo.
+                    continue
+                result = analyze_pair(
+                    conn, exch_a, exch_b, pair_a, pair_b, norm_pair, report_date
+                )
                 if result:
                     results.append(result)
 
@@ -242,17 +283,39 @@ def run_daily_analysis():
 
 
 def get_common_pairs(conn, exchange_ids):
-    """Find trading pairs that are tracked on at least 2 exchanges."""
+    """Find trading pairs that are tracked on at least 2 exchanges, with
+    cross-quote matching: USD/USDT/USDC quote variants are folded together
+    so e.g. DOGE/USD on dYdX and DOGE/USDT on Toobit count as the same pair.
+
+    Returns a list of (norm_pair, {exchange_id: original_pair}) tuples.
+    The original_pair preserves the per-exchange trading symbol so that
+    downstream SQL queries filter `WHERE pair = :original_symbol`.
+    """
     with conn.cursor() as cur:
         cur.execute("""
-            SELECT pair, COUNT(DISTINCT exchange_id) AS exch_count
+            SELECT exchange_id, pair, COUNT(*) AS row_count
             FROM orderbook_snapshots
             WHERE exchange_id = ANY(%s)
               AND ts_local >= NOW() - INTERVAL '1 day'
-            GROUP BY pair
-            HAVING COUNT(DISTINCT exchange_id) >= 2
+            GROUP BY exchange_id, pair
         """, (exchange_ids,))
-        return [row[0] for row in cur.fetchall()]
+        rows = cur.fetchall()
+
+    # Group by normalized pair → exchange_id → original pair (most-rows wins
+    # when one exchange lists multiple variants like both DOGE/USD and DOGE/USDT).
+    grouped: dict[str, dict[int, tuple[str, int]]] = {}
+    for exch_id, original_pair, row_count in rows:
+        norm = normalize_pair_quote(original_pair)
+        per_exch = grouped.setdefault(norm, {})
+        prev = per_exch.get(exch_id)
+        if prev is None or row_count > prev[1]:
+            per_exch[exch_id] = (original_pair, row_count)
+
+    result = []
+    for norm, per_exch in grouped.items():
+        if len(per_exch) >= 2:
+            result.append((norm, {eid: orig for eid, (orig, _) in per_exch.items()}))
+    return result
 
 
 def save_report(conn, report_date, result):
