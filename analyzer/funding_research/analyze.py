@@ -48,6 +48,8 @@ import pandas as pd
 import psycopg2
 import psycopg2.extras
 
+from universe import T073_SYMBOLS, T076_NEW_SYMBOLS
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger("funding_analyze")
 
@@ -262,8 +264,14 @@ HTML_TMPL = """<!doctype html>
 
 <div class="verdict {verdict_class}"><b>Verdict:</b> {verdict_text}</div>
 
-<h2>Top combos by net APR after fees</h2>
+<h2>Top combos by net APR after fees (all symbols)</h2>
 {top_table}
+
+<h2>Small/Mid-Cap Top Combos (excludes BTC/ETH/SOL)</h2>
+{smallcap_table}
+
+<h2>Per-canonical-symbol exchange coverage</h2>
+{coverage_table}
 
 <h2>Spread time-series — top 3 combos</h2>
 {spread_chart}
@@ -315,30 +323,58 @@ def render_html(df: pd.DataFrame, exch_stats: pd.DataFrame, pair_stats: pd.DataF
     else:
         start = end = "—"; days = 0
 
-    # Top combos table
-    top = pair_stats.head(10).copy()
-    if not top.empty:
-        top["sample_days"] = top["n_hours"] / 24.0
-        top_html = top[[
-            "long_exchange", "short_exchange", "symbol",
-            "mean_spread_apr", "std_spread_apr",
-            "p10_apr", "p50_apr", "p90_apr",
-            "pct_above_50bps", "pct_above_200bps",
-            "net_apr_after_fees", "sample_days",
-        ]].rename(columns={
-            "mean_spread_apr": "mean APR",
-            "std_spread_apr": "std APR",
-            "p10_apr": "p10",
-            "p50_apr": "p50",
-            "p90_apr": "p90",
-            "pct_above_50bps": "%>50bps",
-            "pct_above_200bps": "%>200bps",
-            "net_apr_after_fees": "NET APR",
-            "sample_days": "days",
-        }).to_html(index=False, float_format=lambda x: f"{x:.4f}",
-                   classes="t", border=0)
+    # Top combos table (all symbols)
+    cols = [
+        "long_exchange", "short_exchange", "symbol",
+        "mean_spread_apr", "std_spread_apr",
+        "p10_apr", "p50_apr", "p90_apr",
+        "pct_above_50bps", "pct_above_200bps",
+        "net_apr_after_fees", "sample_days",
+    ]
+    rename_map = {
+        "mean_spread_apr": "mean APR",
+        "std_spread_apr": "std APR",
+        "p10_apr": "p10",
+        "p50_apr": "p50",
+        "p90_apr": "p90",
+        "pct_above_50bps": "%>50bps",
+        "pct_above_200bps": "%>200bps",
+        "net_apr_after_fees": "NET APR",
+        "sample_days": "days",
+    }
+
+    def _render_top(df_in: pd.DataFrame, n: int) -> str:
+        if df_in.empty:
+            return "<p><em>No overlapping pairs found.</em></p>"
+        t = df_in.head(n).copy()
+        t["sample_days"] = t["n_hours"] / 24.0
+        return t[cols].rename(columns=rename_map).to_html(
+            index=False, float_format=lambda x: f"{x:.4f}",
+            classes="t", border=0,
+        )
+
+    top_html = _render_top(pair_stats, 10)
+
+    # Small/Mid-Cap section: filter pair_stats to T-076 added symbols only.
+    smallcap_stats = pair_stats[pair_stats["symbol"].isin(T076_NEW_SYMBOLS)] \
+        if not pair_stats.empty else pair_stats
+    smallcap_html = _render_top(smallcap_stats, 20)
+
+    # Per-canonical-symbol coverage table.
+    if df.empty:
+        coverage_html = "<p><em>No data.</em></p>"
     else:
-        top_html = "<p><em>No overlapping pairs found.</em></p>"
+        all_exchanges = sorted(df["exchange"].unique())
+        cov_rows = []
+        for sym in sorted(df["symbol"].unique()):
+            present = set(df[df["symbol"] == sym]["exchange"].unique())
+            row = {"symbol": sym, "n_exch": len(present)}
+            for ex in all_exchanges:
+                row[ex] = "Y" if ex in present else "-"
+            cov_rows.append(row)
+        coverage_html = pd.DataFrame(cov_rows).to_html(
+            index=False, border=0, classes="t",
+        )
 
     exch_html = exch_stats.to_html(index=False, float_format=lambda x: f"{x:.4f}",
                                    border=0) if not exch_stats.empty else "<p>No data.</p>"
@@ -388,7 +424,9 @@ def render_html(df: pd.DataFrame, exch_stats: pd.DataFrame, pair_stats: pd.DataF
         rt=int(LEGS_ROUND_TRIP * FEE_PER_LEG_BPS),
         hold=HOLD_DAYS, drag=FEE_DRAG_APR * 1e4,
         verdict_class=verdict_class, verdict_text=verdict_text,
-        top_table=top_html, exch_table=exch_html,
+        top_table=top_html, smallcap_table=smallcap_html,
+        coverage_table=coverage_html,
+        exch_table=exch_html,
         spread_chart=spread_chart, hist_chart=hist_chart,
     )
 

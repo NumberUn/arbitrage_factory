@@ -1,8 +1,9 @@
 """
-Funding-rate historical fetcher (T-073, research).
+Funding-rate historical fetcher (T-073, research; T-076 small/mid-cap extension).
 
-Pulls 90 days of funding-rate history for BTC/ETH/SOL perpetuals from 8 exchanges
-and writes them to TimescaleDB table `funding_rates_historical`.
+Pulls 90 days of funding-rate history for the symbols in SYMBOL_UNIVERSE
+(universe.py: BTC/ETH/SOL plus 24 small/mid-caps) from 8 exchanges and writes
+them to TimescaleDB table `funding_rates_historical`.
 
 Idempotent: uses ON CONFLICT DO NOTHING on (exchange, symbol, funding_ts).
 
@@ -14,9 +15,10 @@ Each per-exchange fetcher carries the actual endpoint URL and response field
 names verified by curl on 2026-04-28 (see CLAUDE.md §8).
 
 Run:
-    python3 fetch.py                    # all exchanges, BTC/ETH/SOL, 90 days
+    python3 fetch.py                    # all exchanges, full universe, 90 days
     python3 fetch.py --days 1           # smoke test
     python3 fetch.py --exchange binance # single exchange
+    python3 fetch.py --symbol DOGE      # single canonical symbol
     python3 fetch.py --dry-run          # log only, no DB writes
 """
 
@@ -33,6 +35,8 @@ import psycopg2
 import psycopg2.extras
 import requests
 
+from universe import SYMBOL_UNIVERSE
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
@@ -43,20 +47,12 @@ REQUEST_SLEEP_S = 0.25       # conservative: 4 req/s
 HTTP_TIMEOUT_S = 30
 MAX_BACKOFF_S = 60
 
-# Symbols-per-exchange: project-internal names BTC/ETH/SOL → exchange-specific perp ticker.
-# All symbols verified against the exchange's funding-history endpoint on 2026-04-28.
-SYMBOLS = ["BTC", "ETH", "SOL"]
-
-EXCHANGE_SYMBOLS = {
-    "binance":     {"BTC": "BTCUSDT",        "ETH": "ETHUSDT",        "SOL": "SOLUSDT"},
-    "bitmex":      {"BTC": "XBTUSD",         "ETH": "ETHUSD",         "SOL": "SOLUSDT"},
-    "dydx":        {"BTC": "BTC-USD",        "ETH": "ETH-USD",        "SOL": "SOL-USD"},
-    "okx":         {"BTC": "BTC-USDT-SWAP",  "ETH": "ETH-USDT-SWAP",  "SOL": "SOL-USDT-SWAP"},
-    "bybit":       {"BTC": "BTCUSDT",        "ETH": "ETHUSDT",        "SOL": "SOLUSDT"},
-    "hyperliquid": {"BTC": "BTC",            "ETH": "ETH",            "SOL": "SOL"},
-    "toobit":      {"BTC": "BTC-SWAP-USDT",  "ETH": "ETH-SWAP-USDT",  "SOL": "SOL-SWAP-USDT"},
-    "bingx":       {"BTC": "BTC-USDT",       "ETH": "ETH-USDT",       "SOL": "SOL-USDT"},
-}
+# Symbol universe (canonical → {exchange: exchange_specific_symbol}) lives in
+# universe.py. Originally just BTC/ETH/SOL (T-073); T-076 extended this to ~27
+# canonical symbols including small/mid-caps. A canonical symbol may be missing
+# from some exchanges' inner dicts — fetch.py simply skips those (exchange,
+# symbol) pairs.
+SYMBOLS = list(SYMBOL_UNIVERSE.keys())
 
 
 # ---------------------------------------------------------------------------
@@ -497,7 +493,10 @@ def run(days: int, exchanges: Iterable[str], symbols: Iterable[str], dry_run: bo
         for exch in exchanges:
             fn = FETCHERS[exch]
             for sym_internal in symbols:
-                exch_sym = EXCHANGE_SYMBOLS[exch][sym_internal]
+                exch_sym = SYMBOL_UNIVERSE.get(sym_internal, {}).get(exch)
+                if exch_sym is None:
+                    log.info(f"-- {exch} {sym_internal}: not listed, skipping")
+                    continue
                 log.info(f"-- {exch} {sym_internal} ({exch_sym}) --")
                 try:
                     rows = fn(sym_internal, exch_sym, start_ms, end_ms)
