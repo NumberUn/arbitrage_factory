@@ -50,6 +50,21 @@ MAX_POLL_AGE_S = 300
 _last_alert_ts: dict[str, float] = {}     # label -> monotonic seconds
 
 
+def _resolve_chat_id() -> str:
+    """Pick the first non-empty chat-id env. Funding-dedicated chat wins."""
+    for var in ("TELEGRAM_FUNDING_CHAT_ID", "TELEGRAM_TRADE_CHAT_ID", "TELEGRAM_CHAT_ID"):
+        v = os.environ.get(var, "").strip()
+        if v:
+            return v
+    return ""
+
+
+# Warn once at import time if no chat-id is configured. Alerts will be skipped.
+if not _resolve_chat_id():
+    log.warning("Telegram chat id not configured (set TELEGRAM_FUNDING_CHAT_ID, "
+                "TELEGRAM_TRADE_CHAT_ID, or TELEGRAM_CHAT_ID); alerts will be skipped")
+
+
 def annualized(rate: float, interval_hours: int) -> float:
     return rate * (24.0 / interval_hours) * 365.0
 
@@ -80,7 +95,7 @@ def _latest_poll(conn, exchange: str, symbol: str) -> Optional[dict]:
 
 def _send_telegram(text: str) -> None:
     bot_token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
-    chat_id = os.environ.get("TELEGRAM_CHAT_ID", "")
+    chat_id = _resolve_chat_id()
     if not bot_token or not chat_id:
         log.warning("Telegram not configured, skipping alert")
         return

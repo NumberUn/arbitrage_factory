@@ -127,11 +127,11 @@ func monitorOne(ctx context.Context, d *deps, p ArbPosition, mu *sync.Mutex, las
 
 	// Detect funding crystallizations & record payments.
 	if longPay != nil && longPay.Ts.After(time.Time{}) {
-		recordCrystallizationIfNew(ctx, d, p, spec.LongExch, *longPay, p.LegLongSize, mu, lastPayTs)
+		recordCrystallizationIfNew(ctx, d, p, spec.LongExch, *longPay, p.LegLongSize, intervalHoursOf(longFunding), mu, lastPayTs)
 	}
 	if shortPay != nil && shortPay.Ts.After(time.Time{}) {
 		// On the short leg, when the rate is positive shorts RECEIVE → amount positive for us.
-		recordCrystallizationIfNew(ctx, d, p, spec.ShortExch, *shortPay, p.LegShortSize, mu, lastPayTs)
+		recordCrystallizationIfNew(ctx, d, p, spec.ShortExch, *shortPay, p.LegShortSize, intervalHoursOf(shortFunding), mu, lastPayTs)
 	}
 
 	// Tier-1 URGENT close checks. First match wins.
@@ -227,7 +227,7 @@ func monitorOne(ctx context.Context, d *deps, p ArbPosition, mu *sync.Mutex, las
 
 // recordCrystallizationIfNew inserts a new funding_arb_funding_payments row
 // only if pay.Ts strictly advanced past the last seen ts for this leg.
-func recordCrystallizationIfNew(ctx context.Context, d *deps, p ArbPosition, exch string, pay FundingPayment, legSize float64, mu *sync.Mutex, cache map[string]time.Time) {
+func recordCrystallizationIfNew(ctx context.Context, d *deps, p ArbPosition, exch string, pay FundingPayment, legSize float64, intervalHours int, mu *sync.Mutex, cache map[string]time.Time) {
 	key := fmt.Sprintf("%d:%s", p.ID, exch)
 
 	mu.Lock()
@@ -294,6 +294,25 @@ func recordCrystallizationIfNew(ctx context.Context, d *deps, p ArbPosition, exc
 		zap.Float64("rate", pay.Rate),
 		zap.Float64("amount_usd", amount),
 	)
+
+	// Telegram notify with running totals. We compute the post-event running total
+	// locally rather than re-querying the DB — the InsertFundingPayment SQL added
+	// `amount` to total_funding_received_usd atomically.
+	totalAfter := p.TotalFundingReceivedUSD + amount
+	holdDur := time.Duration(0)
+	if !p.OpenedAt.IsZero() {
+		holdDur = time.Since(p.OpenedAt)
+	}
+	notify(d, formatFundingEventMessage(&p, exch, intervalHours, pay.Rate, amount, totalAfter, p.NotionalUSD, holdDur))
+}
+
+// intervalHoursOf returns the funding interval for a leg, defaulting to 8h
+// (the fallback used elsewhere in this file) when info is missing.
+func intervalHoursOf(f *FundingInfo) int {
+	if f == nil || f.IntervalHours <= 0 {
+		return 8
+	}
+	return f.IntervalHours
 }
 
 // safeRatio returns posMargin / maintMargin with NaN/zero guards.

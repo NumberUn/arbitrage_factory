@@ -225,12 +225,10 @@ func openPosition(ctx context.Context, d *deps, combo string, notionalUSD float6
 			d.log.Error("mark holding failed", zap.Error(err))
 			return id, err
 		}
-		notify(d, fmt.Sprintf(
-			"OPEN %s id=%d\nlong %.6f @ %.2f on %s\nshort %.6f @ %.2f on %s\nspread APR=%.2f%% fees=$%.2f",
-			spec.Combo, id,
-			longRes.res.FilledSize, longRes.res.FilledPrice, spec.LongExch,
-			shortRes.res.FilledSize, shortRes.res.FilledPrice, spec.ShortExch,
-			spreadAPR*100, entryFees,
+		notify(d, formatOpenMessage(
+			id, spec, longRes.res.FilledSize, longRes.res.FilledPrice,
+			shortRes.res.FilledSize, shortRes.res.FilledPrice,
+			notionalUSD, entryFees, spreadAPR*100,
 		))
 		return id, nil
 
@@ -335,11 +333,11 @@ func closePosition(ctx context.Context, d *deps, p *ArbPosition, reason string) 
 			d.log.Error("mark closed failed", zap.Error(err))
 			return err
 		}
-		notify(d, fmt.Sprintf(
-			"CLOSE %s id=%d reason=%s\nlong exit @ %.2f short exit @ %.2f\nrealized P&L=$%.2f (funding=$%.2f fees=$%.2f)",
-			p.ComboName, p.ID, reason,
+		notify(d, formatCloseMessage(
+			p, spec, reason,
 			longRes.res.FilledPrice, shortRes.res.FilledPrice,
-			realized, p.TotalFundingReceivedUSD, p.TotalEntryFeesUSD+exitFees))
+			exitFees, realized,
+		))
 		return nil
 
 	default:
@@ -606,4 +604,127 @@ func critical(d *deps, msg string) {
 		_ = d.telegram.SendCriticalAlert(msg)
 	}
 	d.log.Error("CRITICAL", zap.String("msg", msg))
+}
+
+// =============================================================================
+// Telegram message formatters.
+// =============================================================================
+
+// formatHumanDuration renders a duration as "Xd Yh" (with days+hours).
+func formatHumanDuration(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+	total := int64(d / time.Hour)
+	days := total / 24
+	hours := total % 24
+	return fmt.Sprintf("%dd %dh", days, hours)
+}
+
+// effectiveAPRPct returns the running effective APR percent given total funding
+// received, the per-leg notional, and elapsed hold hours. Returns 0 and ok=false
+// when the elapsed window is too short to be meaningful (< 1h).
+func effectiveAPRPct(totalFundingUSD, notionalUSD, holdHours float64) (float64, bool) {
+	if holdHours < 1 || notionalUSD <= 0 {
+		return 0, false
+	}
+	apr := (totalFundingUSD / notionalUSD) * (365.25 * 24.0 / holdHours) * 100
+	return apr, true
+}
+
+// formatOpenMessage builds the structured open-notification text.
+func formatOpenMessage(id int64, spec *comboSpec,
+	longSize, longPrice, shortSize, shortPrice,
+	notionalUSD, entryFeesUSD, expectedAPRPct float64) string {
+	totalDeployed := 2 * notionalUSD
+	return fmt.Sprintf(
+		"✅ Funding-arb position OPENED #%d\n"+
+			"Combo: %s\n"+
+			"─────────────────\n"+
+			"Long  : %.4f %s @ $%.2f on %s\n"+
+			"Short : %.4f %s @ $%.2f on %s\n"+
+			"Notional per leg : $%.2f\n"+
+			"Total deployed   : $%.2f (1× leverage isolated, both legs)\n"+
+			"Entry fees       : $%.2f\n"+
+			"─────────────────\n"+
+			"Expected APR at 1× leverage: %.2f%%\n"+
+			"Sign convention: net = -funding_long + funding_short",
+		id, spec.Combo,
+		longSize, spec.Symbol, longPrice, spec.LongExch,
+		shortSize, spec.Symbol, shortPrice, spec.ShortExch,
+		notionalUSD, totalDeployed, entryFeesUSD, expectedAPRPct,
+	)
+}
+
+// formatCloseMessage builds the structured close-notification text for a
+// successfully-flat position.
+func formatCloseMessage(p *ArbPosition, spec *comboSpec, reason string,
+	longExit, shortExit, exitFees, realized float64) string {
+	holdDur := time.Duration(0)
+	if !p.OpenedAt.IsZero() {
+		holdDur = time.Since(p.OpenedAt)
+	}
+	holdHours := holdDur.Hours()
+	effAPR, effOK := effectiveAPRPct(p.TotalFundingReceivedUSD, p.NotionalUSD, holdHours)
+	effStr := "N/A"
+	if effOK {
+		effStr = fmt.Sprintf("%.2f%%", effAPR)
+	}
+	return fmt.Sprintf(
+		"\U0001F3C1 Funding-arb position CLOSED #%d\n"+
+			"Combo  : %s\n"+
+			"Reason : %s\n"+
+			"─────────────────\n"+
+			"Long exit  : %.2f on %s\n"+
+			"Short exit : %.2f on %s\n"+
+			"─────────────────\n"+
+			"Total funding received : $%.2f\n"+
+			"Total entry fees       : $%.2f\n"+
+			"Total exit fees        : $%.2f\n"+
+			"Realized P&L           : $%.2f\n"+
+			"─────────────────\n"+
+			"Hold duration  : %s\n"+
+			"Expected APR   : %.2f%%\n"+
+			"Effective APR  : %s",
+		p.ID, p.ComboName, reason,
+		longExit, spec.LongExch,
+		shortExit, spec.ShortExch,
+		p.TotalFundingReceivedUSD, p.TotalEntryFeesUSD, exitFees, realized,
+		formatHumanDuration(holdDur), p.ExpectedAPRPct, effStr,
+	)
+}
+
+// formatFundingEventMessage builds the per-crystallization notification.
+// totalFundingAfter is the running total AFTER this event has been added.
+func formatFundingEventMessage(p *ArbPosition, exchange string, intervalHours int,
+	rate, amountUSD, totalFundingAfter, notionalUSD float64, holdDur time.Duration) string {
+	holdHours := holdDur.Hours()
+	effAPR, effOK := effectiveAPRPct(totalFundingAfter, notionalUSD, holdHours)
+	effStr := "N/A"
+	if effOK {
+		effStr = fmt.Sprintf("%.2f%%", effAPR)
+	}
+	icon := "\U0001F4B0" // 💰
+	flow := "received"
+	if amountUSD < 0 {
+		icon = "\U0001F4E4" // 📤
+		flow = "paid"
+	}
+	return fmt.Sprintf(
+		"%s Funding event — Position #%d %s\n"+
+			"Exchange : %s (interval %dh)\n"+
+			"Rate     : %.4f%% per period\n"+
+			"Amount   : $%.2f (%s)\n"+
+			"─────────────────\n"+
+			"Total funding received this position : $%.2f\n"+
+			"Hold elapsed                          : %s\n"+
+			"Effective APR (running)               : %s",
+		icon, p.ID, p.ComboName,
+		exchange, intervalHours,
+		rate*100,
+		amountUSD, flow,
+		totalFundingAfter,
+		formatHumanDuration(holdDur),
+		effStr,
+	)
 }
