@@ -319,11 +319,18 @@ def get_common_pairs(conn, exchange_ids):
 
 
 def save_report(conn, report_date, result):
-    """Insert or update arb report row (includes round-trip columns)."""
+    """Insert or update arb report row (includes round-trip columns).
+
+    `pair` is the normalized form (DOGE/$). `pair_a`/`pair_b` are each
+    exchange's original trading symbol (DOGE/USDT, DOGE/USD), needed by
+    daily_export.py to re-filter orderbook_snapshots without quote-suffix
+    mismatch (T-082).
+    """
     with conn.cursor() as cur:
         cur.execute("""
             INSERT INTO arb_reports (
                 report_date, exchange_a_id, exchange_b_id, pair,
+                pair_a, pair_b,
                 spread_ab_mean_bps, spread_ab_max_bps, spread_ab_count,
                 spread_ba_mean_bps, spread_ba_max_bps, spread_ba_count,
                 net_spread_ab_bps, net_spread_ba_bps,
@@ -335,10 +342,12 @@ def save_report(conn, report_date, result):
                 round_trip_viable
             ) VALUES (
                 %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                %s, %s, %s, %s, %s, %s, %s, %s, %s
+                %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
             )
             ON CONFLICT (report_date, exchange_a_id, exchange_b_id, pair)
             DO UPDATE SET
+                pair_a = EXCLUDED.pair_a,
+                pair_b = EXCLUDED.pair_b,
                 spread_ab_mean_bps = EXCLUDED.spread_ab_mean_bps,
                 spread_ab_max_bps = EXCLUDED.spread_ab_max_bps,
                 spread_ab_count = EXCLUDED.spread_ab_count,
@@ -362,6 +371,7 @@ def save_report(conn, report_date, result):
         """, (
             report_date,
             result["exchange_a_id"], result["exchange_b_id"], result["pair"],
+            result.get("pair_a"), result.get("pair_b"),
             result["spread_ab_mean_bps"], result["spread_ab_max_bps"], result["spread_ab_count"],
             result["spread_ba_mean_bps"], result["spread_ba_max_bps"], result["spread_ba_count"],
             result["net_spread_ab_bps"], result["net_spread_ba_bps"],

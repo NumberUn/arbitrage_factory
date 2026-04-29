@@ -606,11 +606,20 @@ def build_hourly_arb_series(conn, start, end, report_date):
     try:
         series = []
 
-        # Get all arb pairs where GREATEST(net_spread_ab_bps, net_spread_ba_bps) > 0
+        # Get all arb pairs where GREATEST(net_spread_ab_bps, net_spread_ba_bps) > 0.
+        # COALESCE(pair_a, pair) / COALESCE(pair_b, pair): T-075 normalized
+        # ar.pair to the canonical form (DOGE/$). orderbook_snapshots stores the
+        # per-exchange original symbol (DOGE/USDT, DOGE/USD). We persist the
+        # originals as pair_a/pair_b (added by migration 007 / T-082); for rows
+        # written before that migration both are NULL, in which case we fall
+        # back to ar.pair (best-effort: only matches if the pair was already
+        # the original form, e.g. BTC/USDT on a USDT-only exchange combo).
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
             cur.execute("""
                 SELECT
                     ar.exchange_a_id, ar.exchange_b_id, ar.pair,
+                    COALESCE(ar.pair_a, ar.pair) AS pair_a,
+                    COALESCE(ar.pair_b, ar.pair) AS pair_b,
                     ar.net_spread_ab_bps, ar.net_spread_ba_bps,
                     ea.slug AS exchange_a, eb.slug AS exchange_b,
                     ar.market_type
@@ -645,7 +654,7 @@ def build_hourly_arb_series(conn, start, end, report_date):
                                 AVG(bid_depth_usd) AS bid_depth_usd, AVG(ask_depth_usd) AS ask_depth_usd,
                                 AVG((bid_price + ask_price) / 2) AS mid_price
                             FROM orderbook_snapshots
-                            WHERE exchange_id = %(a_id)s AND pair = %(pair)s
+                            WHERE exchange_id = %(a_id)s AND pair = %(pair_a)s
                               AND ts_local >= %(start)s AND ts_local < %(end)s
                               AND bid_price > 0 AND ask_price > 0
                               AND ask_price > bid_price
@@ -658,7 +667,7 @@ def build_hourly_arb_series(conn, start, end, report_date):
                                 MAX(bid_price) AS bid_price, MIN(ask_price) AS ask_price,
                                 AVG(bid_depth_usd) AS bid_depth_usd
                             FROM orderbook_snapshots
-                            WHERE exchange_id = %(b_id)s AND pair = %(pair)s
+                            WHERE exchange_id = %(b_id)s AND pair = %(pair_b)s
                               AND ts_local >= %(start)s AND ts_local < %(end)s
                               AND bid_price > 0 AND ask_price > 0
                               AND ask_price > bid_price
@@ -694,7 +703,8 @@ def build_hourly_arb_series(conn, start, end, report_date):
                     """, {
                         "a_id": arb_pair["exchange_a_id"],
                         "b_id": arb_pair["exchange_b_id"],
-                        "pair": arb_pair["pair"],
+                        "pair_a": arb_pair["pair_a"],
+                        "pair_b": arb_pair["pair_b"],
                         "start": start,
                         "end": end,
                     })
