@@ -139,20 +139,22 @@ func (a *ArbAnalyzer) runReport(ctx context.Context, periodStart, periodEnd time
 
 	periodSeconds := int(periodEnd.Sub(periodStart).Seconds())
 
-	// For daily reports, use coarser time buckets to avoid killing PG
-	// Hourly: 1-second buckets (3600 buckets, ~1M rows) — fast
-	// Daily: 5-minute buckets (288 buckets vs 1440 for 1min) — Frankfurt has
-	// 11 exchanges × many pairs = hundreds of analyzeSpreadPair calls
+	// Always use 1-second buckets so daily is a true superset of hourly.
+	// Coarser buckets (e.g. 5m) dilute spread spikes the same way AVG did pre-T-062:
+	// within a 5-minute window the spread can flip sign many times, and MAX(bid)/MIN(ask)
+	// over that bucket is not a "could-have-traded" measurement — it overstates available
+	// spreads but understates the *frequency* of profitable seconds (one matched bucket
+	// per 300s instead of up to 300). On daily windows this collapses near-zero,
+	// which is why daily reports have shown 0 opportunities for weeks.
+	// Daily 1s buckets cost more PG time; longer timeouts are applied below.
 	bucketInterval := "1 second"
-	if periodSeconds > 7200 {
-		bucketInterval = "5 minutes"
-	}
+	isDaily := periodSeconds > 7200
 
 	// Query data quality metrics
 	// For daily reports, use last 1 hour for quality (proven fast on both servers)
 	qualStart := periodStart
 	qualPeriodSec := periodSeconds
-	if periodSeconds > 7200 {
+	if isDaily {
 		qualStart = periodEnd.Add(-1 * time.Hour)
 		qualPeriodSec = 3600
 	}
@@ -162,7 +164,7 @@ func (a *ArbAnalyzer) runReport(ctx context.Context, periodStart, periodEnd time
 	}
 
 	// Query arbitrage opportunities (non-fatal: send report with quality data even if this times out)
-	opps, err := a.queryArbOpportunities(ctx, periodStart, periodEnd, bucketInterval)
+	opps, err := a.queryArbOpportunities(ctx, periodStart, periodEnd, bucketInterval, isDaily)
 	if err != nil {
 		a.logger.Warn("failed to query arb opportunities, report will have 0 opps",
 			zap.Error(err),
@@ -180,7 +182,7 @@ func (a *ArbAnalyzer) runReport(ctx context.Context, periodStart, periodEnd time
 	})
 
 	reportType := "Hourly"
-	if periodSeconds > 7200 { // > 2 hours means daily
+	if isDaily { // > 2 hours means daily
 		reportType = "Daily"
 	}
 
@@ -310,9 +312,17 @@ func (a *ArbAnalyzer) queryDataQuality(ctx context.Context, start, end time.Time
 // Arbitrage Opportunities Query
 // =============================================================================
 
-func (a *ArbAnalyzer) queryArbOpportunities(ctx context.Context, start, end time.Time, bucketInterval string) ([]ArbOpportunity, error) {
-	// Timeout: daily queries can be expensive (100+ pair combinations)
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+func (a *ArbAnalyzer) queryArbOpportunities(ctx context.Context, start, end time.Time, bucketInterval string, isDaily bool) ([]ArbOpportunity, error) {
+	// Daily uses 1-second buckets over a 24× longer window, so each per-pair query
+	// scans ~24× more rows than hourly. User explicit guidance: "let it run an hour
+	// or more if needed". Outer timeout 10m → 90m for daily; per-pair 15s → 120s.
+	outerTimeout := 10 * time.Minute
+	pairTimeout := 15 * time.Second
+	if isDaily {
+		outerTimeout = 90 * time.Minute
+		pairTimeout = 120 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, outerTimeout)
 	defer cancel()
 	// Step 1: Get all exchange+pair+market combinations with data
 	pairs, err := a.getActivePairs(ctx, start, end)
@@ -400,8 +410,9 @@ comboLoop:
 			defer wg.Done()
 			defer func() { <-sem }() // release semaphore slot
 
-			// Per-pair timeout of 15 seconds (30s was too generous — most queries finish in 2-5s)
-			pairCtx, pairCancel := context.WithTimeout(ctx, 15*time.Second)
+			// Per-pair timeout: 15s for hourly (most queries finish in 2-5s).
+			// Daily uses 1s buckets over a 24× longer window → 120s budget per pair.
+			pairCtx, pairCancel := context.WithTimeout(ctx, pairTimeout)
 			defer pairCancel()
 
 			opp, err := a.analyzeSpreadPair(pairCtx,
@@ -419,7 +430,8 @@ comboLoop:
 			if err != nil {
 				if pairCtx.Err() == context.DeadlineExceeded {
 					timedOut++
-					a.logger.Warn("spread pair analysis timed out (15s)",
+					a.logger.Warn("spread pair analysis timed out",
+						zap.Duration("budget", pairTimeout),
 						zap.String("exch_a", c.exchAName),
 						zap.String("pair_a", c.pairA.Pair),
 						zap.String("exch_b", c.exchBName),
