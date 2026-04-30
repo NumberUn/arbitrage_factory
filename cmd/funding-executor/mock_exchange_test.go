@@ -311,6 +311,44 @@ func (m *mockStore) ListActivePositions(_ context.Context) ([]ArbPosition, error
 	return out, nil
 }
 
+func (m *mockStore) ActivePositionForCombo(_ context.Context, combo string) (*ArbPosition, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, p := range m.positions {
+		if p.ComboName != combo {
+			continue
+		}
+		switch p.Status {
+		case "opening", "holding", "closing":
+			cp := *p
+			return &cp, nil
+		}
+	}
+	return nil, nil
+}
+
+func (m *mockStore) MostRecentClosedPositionForCombo(_ context.Context, combo string) (*ArbPosition, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var latest *ArbPosition
+	for _, p := range m.positions {
+		if p.ComboName != combo {
+			continue
+		}
+		if p.Status != "closed" && p.Status != "failed" {
+			continue
+		}
+		if latest == nil || p.ClosedAt.After(latest.ClosedAt) {
+			latest = p
+		}
+	}
+	if latest == nil {
+		return nil, nil
+	}
+	cp := *latest
+	return &cp, nil
+}
+
 func (m *mockStore) ListHoldingPositions(_ context.Context) ([]ArbPosition, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

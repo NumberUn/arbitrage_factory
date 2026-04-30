@@ -372,6 +372,124 @@ func (s *Store) ListHoldingPositions(ctx context.Context) ([]ArbPosition, error)
 	return out, rows.Err()
 }
 
+// ActivePositionForCombo returns the first non-terminal position for the given
+// combo name (status IN 'opening','holding','closing'), or nil if none exists.
+// Used by the auto-open loop to skip when a position is already open.
+func (s *Store) ActivePositionForCombo(ctx context.Context, combo string) (*ArbPosition, error) {
+	const q = `
+		SELECT id, combo_name, exch_long, exch_short, symbol, status,
+		       COALESCE(opened_at, '0001-01-01'::timestamptz),
+		       COALESCE(closed_at, '0001-01-01'::timestamptz),
+		       notional_usd,
+		       COALESCE(leg_long_size, 0), COALESCE(leg_short_size, 0),
+		       COALESCE(leg_long_entry_price, 0), COALESCE(leg_short_entry_price, 0),
+		       COALESCE(leg_long_exit_price, 0), COALESCE(leg_short_exit_price, 0),
+		       COALESCE(expected_apr_pct, 0),
+		       COALESCE(realized_pnl_usd, 0),
+		       COALESCE(total_entry_fees_usd, 0),
+		       COALESCE(total_exit_fees_usd, 0),
+		       COALESCE(total_funding_received_usd, 0),
+		       COALESCE(close_reason, ''),
+		       COALESCE(notes, ''),
+		       COALESCE(leverage, 1),
+		       COALESCE(partial_close_count, 0),
+		       COALESCE(combo_type, combo_name),
+		       COALESCE(leg_hedge_size, 0),
+		       COALESCE(leg_hedge_entry_price, 0),
+		       COALESCE(leg_hedge_exit_price, 0),
+		       COALESCE(leg_hedge_exchange, ''),
+		       COALESCE(leg_hedge_symbol, '')
+		FROM funding_arb_positions
+		WHERE combo_name = $1
+		  AND status IN ('opening','holding','closing')
+		ORDER BY id ASC
+		LIMIT 1`
+	row := s.pool.QueryRow(ctx, q, combo)
+	var p ArbPosition
+	err := row.Scan(
+		&p.ID, &p.ComboName, &p.ExchLong, &p.ExchShort, &p.Symbol, &p.Status,
+		&p.OpenedAt, &p.ClosedAt,
+		&p.NotionalUSD,
+		&p.LegLongSize, &p.LegShortSize,
+		&p.LegLongEntryPrice, &p.LegShortEntryPrice,
+		&p.LegLongExitPrice, &p.LegShortExitPrice,
+		&p.ExpectedAPRPct,
+		&p.RealizedPnLUSD,
+		&p.TotalEntryFeesUSD, &p.TotalExitFeesUSD,
+		&p.TotalFundingReceivedUSD,
+		&p.CloseReason, &p.Notes,
+		&p.Leverage, &p.PartialCloseCount, &p.ComboType,
+		&p.LegHedgeSize, &p.LegHedgeEntryPrice, &p.LegHedgeExitPrice,
+		&p.LegHedgeExchange, &p.LegHedgeSymbol,
+	)
+	if err == pgx.ErrNoRows || err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("active position for combo: %w", err)
+	}
+	return &p, nil
+}
+
+// MostRecentClosedPositionForCombo returns the latest closed/failed position for
+// the given combo, ordered by closed_at DESC. Returns nil if none exist.
+// Used by the auto-open loop to enforce the after-close cooldown.
+func (s *Store) MostRecentClosedPositionForCombo(ctx context.Context, combo string) (*ArbPosition, error) {
+	const q = `
+		SELECT id, combo_name, exch_long, exch_short, symbol, status,
+		       COALESCE(opened_at, '0001-01-01'::timestamptz),
+		       COALESCE(closed_at, '0001-01-01'::timestamptz),
+		       notional_usd,
+		       COALESCE(leg_long_size, 0), COALESCE(leg_short_size, 0),
+		       COALESCE(leg_long_entry_price, 0), COALESCE(leg_short_entry_price, 0),
+		       COALESCE(leg_long_exit_price, 0), COALESCE(leg_short_exit_price, 0),
+		       COALESCE(expected_apr_pct, 0),
+		       COALESCE(realized_pnl_usd, 0),
+		       COALESCE(total_entry_fees_usd, 0),
+		       COALESCE(total_exit_fees_usd, 0),
+		       COALESCE(total_funding_received_usd, 0),
+		       COALESCE(close_reason, ''),
+		       COALESCE(notes, ''),
+		       COALESCE(leverage, 1),
+		       COALESCE(partial_close_count, 0),
+		       COALESCE(combo_type, combo_name),
+		       COALESCE(leg_hedge_size, 0),
+		       COALESCE(leg_hedge_entry_price, 0),
+		       COALESCE(leg_hedge_exit_price, 0),
+		       COALESCE(leg_hedge_exchange, ''),
+		       COALESCE(leg_hedge_symbol, '')
+		FROM funding_arb_positions
+		WHERE combo_name = $1
+		  AND status IN ('closed','failed')
+		ORDER BY closed_at DESC NULLS LAST
+		LIMIT 1`
+	row := s.pool.QueryRow(ctx, q, combo)
+	var p ArbPosition
+	err := row.Scan(
+		&p.ID, &p.ComboName, &p.ExchLong, &p.ExchShort, &p.Symbol, &p.Status,
+		&p.OpenedAt, &p.ClosedAt,
+		&p.NotionalUSD,
+		&p.LegLongSize, &p.LegShortSize,
+		&p.LegLongEntryPrice, &p.LegShortEntryPrice,
+		&p.LegLongExitPrice, &p.LegShortExitPrice,
+		&p.ExpectedAPRPct,
+		&p.RealizedPnLUSD,
+		&p.TotalEntryFeesUSD, &p.TotalExitFeesUSD,
+		&p.TotalFundingReceivedUSD,
+		&p.CloseReason, &p.Notes,
+		&p.Leverage, &p.PartialCloseCount, &p.ComboType,
+		&p.LegHedgeSize, &p.LegHedgeEntryPrice, &p.LegHedgeExitPrice,
+		&p.LegHedgeExchange, &p.LegHedgeSymbol,
+	)
+	if err == pgx.ErrNoRows || err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("most recent closed for combo: %w", err)
+	}
+	return &p, nil
+}
+
 // InsertHealthSnapshot writes one row to funding_arb_health_snapshots.
 func (s *Store) InsertHealthSnapshot(ctx context.Context, snap HealthSnapshot) error {
 	const q = `

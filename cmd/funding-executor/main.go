@@ -175,6 +175,14 @@ func runMonitorCmd(log *zap.Logger, _ []string) {
 	deps := mustBuildDeps(ctx, log)
 	defer deps.Close()
 
+	// T-097: load + validate auto-config before starting any goroutines so we
+	// fail fast on misconfiguration.
+	autoCfg := loadAutoConfig()
+	if err := autoCfg.validate(); err != nil {
+		log.Fatal("invalid auto-config", zap.Error(err))
+	}
+	logAutoConfig(log, autoCfg)
+
 	// Trap signals so we exit cleanly.
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
@@ -185,7 +193,19 @@ func runMonitorCmd(log *zap.Logger, _ []string) {
 	}()
 
 	log.Info("funding-executor monitor starting")
+
+	// T-097: spawn the auto-open loop alongside the existing monitor.
+	// It returns immediately if AutoOpenEnabled=false (no goroutine leak).
+	autoDone := make(chan struct{})
+	go func() {
+		defer close(autoDone)
+		runAutoOpen(ctx, deps, autoCfg)
+	}()
+
 	runMonitor(ctx, deps)
+
+	// Wait for the auto-open goroutine to drain on shutdown.
+	<-autoDone
 	log.Info("funding-executor monitor stopped")
 }
 
@@ -203,6 +223,8 @@ type storeIface interface {
 	GetPosition(ctx context.Context, id int64) (*ArbPosition, error)
 	ListActivePositions(ctx context.Context) ([]ArbPosition, error)
 	ListHoldingPositions(ctx context.Context) ([]ArbPosition, error)
+	ActivePositionForCombo(ctx context.Context, combo string) (*ArbPosition, error)
+	MostRecentClosedPositionForCombo(ctx context.Context, combo string) (*ArbPosition, error)
 	InsertHealthSnapshot(ctx context.Context, snap HealthSnapshot) error
 	InsertFundingPayment(ctx context.Context, p FundingPaymentRow) error
 	InsertMarginEvent(ctx context.Context, e MarginEventRow) (int64, error)
