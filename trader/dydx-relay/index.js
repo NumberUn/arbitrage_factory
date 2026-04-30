@@ -13,10 +13,16 @@
 //   PORT           — HTTP port (default 3100)
 //
 // Endpoints:
-//   POST /order    — place an order
-//   DELETE /order  — cancel an order
-//   POST /deposit  — deposit USDC from bank balance into subaccount
-//   GET /health    — health check
+//   POST /order     — place an order
+//   DELETE /order   — cancel an order
+//   POST /deposit   — deposit USDC from bank balance into subaccount
+//   POST /withdraw  — withdraw USDC from subaccount to a wallet (own or external).
+//                     Builds MsgWithdrawFromSubaccount; the proto's `Recipient`
+//                     field can be any dydx1... bech32 address, so a single tx
+//                     atomically pulls USDC out of the subaccount and routes it
+//                     directly to the recipient's bank balance — no separate
+//                     MsgSend needed.
+//   GET /health     — health check
 // =============================================================================
 
 const express = require('express');
@@ -288,6 +294,63 @@ app.post('/deposit', async (req, res) => {
     });
   } catch (err) {
     console.error('Deposit error:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// POST /withdraw — withdraw USDC from a subaccount to a wallet (own or external).
+//
+// Body: { amount: <USDC float>, subaccount?: <int>, recipient?: "dydx1...",
+//         dry_run?: <bool> }
+//
+// Builds a single MsgWithdrawFromSubaccount whose Recipient field is the
+// supplied bech32 address. If `recipient` is omitted, USDC lands on the
+// signing wallet's own bank balance (recipient defaults to subaccount owner
+// inside the SDK's withdrawFromSubaccountMessage). If `recipient` is a
+// different dydx1... address, the same tx delivers USDC there atomically.
+//
+// SDK reference (v4-client-js v3.4.0):
+//   CompositeClient.withdrawFromSubaccount(subaccount, amount, recipient?, memo?)
+//   amount is a string in human USDC units (e.g. "48.5"); SDK converts via
+//   parseUnits(amount, USDC_DECIMALS) before composing the proto.
+app.post('/withdraw', async (req, res) => {
+  try {
+    const { amount, subaccount: subIdx, recipient, dry_run: dryRun } = req.body;
+    if (!amount || Number(amount) <= 0) {
+      return res.status(400).json({ error: 'amount must be positive USDC value' });
+    }
+    if (recipient && !/^dydx1[0-9a-z]{38,}$/.test(recipient)) {
+      return res.status(400).json({ error: `recipient ${recipient} is not a valid dydx1 bech32 address` });
+    }
+    const sub = new SubaccountClient(wallet, wallet.address, subIdx || 0);
+    const amountStr = String(amount);
+
+    if (dryRun) {
+      // Build the message but do not broadcast — lets the operator smoke-test.
+      const msg = client.withdrawFromSubaccountMessage(sub, amountStr, recipient);
+      return res.json({
+        status: 'dry_run',
+        amount_usdc: Number(amount),
+        sender: wallet.address,
+        sender_subaccount: sub.subaccountNumber,
+        recipient: recipient || wallet.address,
+        message_type: msg.typeUrl,
+      });
+    }
+
+    const tx = await client.withdrawFromSubaccount(sub, amountStr, recipient);
+
+    res.json({
+      status: 'withdrawn',
+      amount_usdc: Number(amount),
+      sender: wallet.address,
+      sender_subaccount: sub.subaccountNumber,
+      recipient: recipient || wallet.address,
+      tx_hash: tx?.hash || '',
+      raw: JSON.stringify(tx, (k, v) => typeof v === 'bigint' ? v.toString() : v),
+    });
+  } catch (err) {
+    console.error('Withdraw error:', err);
     res.status(500).json({ error: err.message });
   }
 });
