@@ -53,6 +53,16 @@ type ArbOpportunity struct {
 	SpreadBACount  int
 	NetBA          float64
 
+	// T-095: AVG(spread) computed ONLY over buckets where spread > 0.
+	// "Mean width during active periods" — true profitability signal.
+	// SpreadABMean above dilutes when pair is open <5% of window (24h reports);
+	// the renderer's validity filter uses NetABOpen / NetBAOpen so spiky pairs
+	// don't get filtered out.
+	SpreadABMeanOpen float64
+	SpreadBAMeanOpen float64
+	NetABOpen        float64
+	NetBAOpen        float64
+
 	// Depth
 	AvgDepthAUSD   float64
 	AvgDepthBUSD   float64
@@ -644,7 +654,15 @@ func (a *ArbAnalyzer) analyzeSpreadPair(
 			-- Round-trip gross sum in each scenario (forward + reverse spread)
 			-- Note: net = gross - 2*fees (both legs pay fees)
 			COALESCE(AVG(spread_ab + spread_ba) FILTER (WHERE spread_ab > $7), 0),
-			COALESCE(AVG(spread_ab + spread_ba) FILTER (WHERE spread_ba > $7), 0)
+			COALESCE(AVG(spread_ab + spread_ba) FILTER (WHERE spread_ba > $7), 0),
+
+			-- T-095: mean spread DURING positive-spread buckets (active-period mean).
+			-- Unconditional AVG above dilutes when a pair is open for only a fraction
+			-- of the window — typical of spiky pairs in 24h reports. These two
+			-- values capture "what's the spread WHEN profitable", which is the true
+			-- profitability signal.
+			COALESCE(AVG(spread_ab) FILTER (WHERE spread_ab > 0), 0),
+			COALESCE(AVG(spread_ba) FILTER (WHERE spread_ba > 0), 0)
 		FROM matched
 	`
 
@@ -657,6 +675,8 @@ func (a *ArbAnalyzer) analyzeSpreadPair(
 	var rtAvgReverseBA, rtMaxReverseBA float64 // avg/max AB when BA leads
 	var rtBACount int64
 	var rtGrossAB, rtGrossBA float64 // avg(spread_ab+spread_ba) per scenario
+	// T-095 active-period means
+	var spreadABMeanOpen, spreadBAMeanOpen float64
 
 	err := a.pool.QueryRow(ctx, query,
 		exchAID, pairA,
@@ -672,6 +692,7 @@ func (a *ArbAnalyzer) analyzeSpreadPair(
 		&rtAvgReverseAB, &rtMaxReverseAB, &rtABCount,
 		&rtAvgReverseBA, &rtMaxReverseBA, &rtBACount,
 		&rtGrossAB, &rtGrossBA,
+		&spreadABMeanOpen, &spreadBAMeanOpen,
 	)
 
 	if err != nil && err != pgx.ErrNoRows {
@@ -685,6 +706,10 @@ func (a *ArbAnalyzer) analyzeSpreadPair(
 	// Calculate net spreads (after fees) — feeA, feeB, totalFees already set above
 	netAB := spreadABMean - totalFees
 	netBA := spreadBAMean - totalFees
+	// T-095: active-period nets — used by the renderer's validity filter so
+	// spiky pairs (active <5% of window) don't get filtered out by dilution.
+	netABOpen := spreadABMeanOpen - totalFees
+	netBAOpen := spreadBAMeanOpen - totalFees
 
 	// Round-trip net: gross sum of both legs minus 2× fees (each leg pays fees)
 	// rtGrossAB = avg(spread_ab + spread_ba) when AB leads
@@ -725,14 +750,18 @@ func (a *ArbAnalyzer) analyzeSpreadPair(
 		ExchBMarket:   marketB,
 		ExchBPair:     pairB,
 		ExchBFee:      feeB,
-		SpreadABMean:  spreadABMean,
-		SpreadABMax:   spreadABMax,
-		SpreadABCount: int(spreadABCount),
-		NetAB:         netAB,
-		SpreadBAMean:  spreadBAMean,
-		SpreadBAMax:   spreadBAMax,
-		SpreadBACount: int(spreadBACount),
-		NetBA:         netBA,
+		SpreadABMean:     spreadABMean,
+		SpreadABMax:      spreadABMax,
+		SpreadABCount:    int(spreadABCount),
+		NetAB:            netAB,
+		SpreadBAMean:     spreadBAMean,
+		SpreadBAMax:      spreadBAMax,
+		SpreadBACount:    int(spreadBACount),
+		NetBA:            netBA,
+		SpreadABMeanOpen: spreadABMeanOpen,
+		SpreadBAMeanOpen: spreadBAMeanOpen,
+		NetABOpen:        netABOpen,
+		NetBAOpen:        netBAOpen,
 		AvgDepthAUSD:  avgDepthA,
 		AvgDepthBUSD:  avgDepthB,
 		MinDepthUSD:   minDepth,

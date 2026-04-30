@@ -257,18 +257,36 @@ func GenerateScoutHTMLReport(report *HourlyReport) string {
 		location = "Unknown"
 	}
 
-	// Sort opportunities by max(NetAB, NetBA) descending (defensive copy)
+	// Sort opportunities by max(NetABOpen, NetBAOpen) descending (defensive copy).
+	// T-095: NetABOpen / NetBAOpen = net spreads computed only over buckets where
+	// the spread was positive — true profitability signal when pair is actively
+	// in spread, not diluted by inactive periods. Legacy NetAB / NetBA dilute
+	// spiky pairs to ~0 in 24h reports. Falls back to legacy when Open = 0
+	// (older data points before T-095 deploy).
 	opps := make([]ArbOpportunity, len(report.Opportunities))
 	copy(opps, report.Opportunities)
+	scoreOf := func(o ArbOpportunity) float64 {
+		s := math.Max(o.NetABOpen, o.NetBAOpen)
+		if s != 0 {
+			return s
+		}
+		return math.Max(o.NetAB, o.NetBA)
+	}
 	sort.Slice(opps, func(i, j int) bool {
-		return math.Max(opps[i].NetAB, opps[i].NetBA) > math.Max(opps[j].NetAB, opps[j].NetBA)
+		return scoreOf(opps[i]) > scoreOf(opps[j])
 	})
 
-	// Valid opportunities: net > 0 in at least one direction, exclude SPOT↔SPOT
-	// (SPOT↔SPOT can't be hedged — no short leg — so not actionable for arb)
+	// Valid opportunities: net > 0 in at least one direction, exclude SPOT↔SPOT.
+	// T-095: also accept pairs whose ACTIVE-PERIOD net is positive even if the
+	// whole-window mean diluted to ≤0. Minimum-active-seconds guard prevents
+	// single-tick noise from polluting the report.
+	const minActiveSeconds = 60 // 1 min of active spread for spiky-pair acceptance
 	var validOpps []ArbOpportunity
 	for _, o := range opps {
-		if (o.NetAB > 0 || o.NetBA > 0) && !strings.Contains(o.HedgeType, "SPOT↔SPOT") {
+		activeAB := o.NetABOpen > 0 && o.SpreadABCount >= minActiveSeconds
+		activeBA := o.NetBAOpen > 0 && o.SpreadBACount >= minActiveSeconds
+		legacy := o.NetAB > 0 || o.NetBA > 0
+		if (activeAB || activeBA || legacy) && !strings.Contains(o.HedgeType, "SPOT↔SPOT") {
 			validOpps = append(validOpps, o)
 		}
 	}
@@ -309,7 +327,11 @@ func GenerateScoutHTMLReport(report *HourlyReport) string {
 	bestNet := 0.0
 	bestNetPair := "-"
 	for _, o := range validOpps {
-		n := math.Max(o.NetAB, o.NetBA)
+		// T-095: prefer NetABOpen/NetBAOpen for "best net" — same rationale as the sort
+		n := math.Max(o.NetABOpen, o.NetBAOpen)
+		if n == 0 {
+			n = math.Max(o.NetAB, o.NetBA)
+		}
 		if n > bestNet {
 			bestNet = n
 			bestNetPair = o.NormPair
@@ -445,16 +467,34 @@ func GenerateScoutHTMLReport(report *HourlyReport) string {
 	var top3HTML strings.Builder
 	rankColors := []string{"#d29922", "#888", "#a371f7"}
 	for i, o := range top3 {
-		net := math.Max(o.NetAB, o.NetBA)
-		var gross float64
+		// T-095: prefer active-period nets — see All Opportunities loop comment.
+		var net, gross float64
 		var dir string
 		var freq int
-		if o.NetAB >= o.NetBA {
-			gross = o.SpreadABMean
+		preferAB := o.NetABOpen >= o.NetBAOpen
+		if o.NetABOpen == 0 && o.NetBAOpen == 0 {
+			preferAB = o.NetAB >= o.NetBA
+		}
+		if preferAB {
+			net = o.NetABOpen
+			if net == 0 {
+				net = o.NetAB
+			}
+			gross = o.SpreadABMeanOpen
+			if gross == 0 {
+				gross = o.SpreadABMean
+			}
 			dir = fmt.Sprintf("%s → %s", o.ExchAName, o.ExchBName)
 			freq = o.SpreadABCount
 		} else {
-			gross = o.SpreadBAMean
+			net = o.NetBAOpen
+			if net == 0 {
+				net = o.NetBA
+			}
+			gross = o.SpreadBAMeanOpen
+			if gross == 0 {
+				gross = o.SpreadBAMean
+			}
 			dir = fmt.Sprintf("%s → %s", o.ExchBName, o.ExchAName)
 			freq = o.SpreadBACount
 		}
@@ -503,16 +543,37 @@ func GenerateScoutHTMLReport(report *HourlyReport) string {
 			<th>Freq (sec/hr)</th><th>Depth</th><th>Type</th><th>Flags</th>
 		</tr></thead><tbody>`)
 	for _, o := range validOpps {
-		net := math.Max(o.NetAB, o.NetBA)
-		var gross float64
+		// T-095: pick the better direction by NetABOpen/NetBAOpen — true active-period
+		// net. For display, show NET (from active-period when available, fallback to
+		// whole-window) and GROSS = corresponding mean (active-period when available).
+		var net, gross float64
 		var dir string
 		var freq int
-		if o.NetAB >= o.NetBA {
-			gross = o.SpreadABMean
+		// Decide direction: prefer active-period nets when populated
+		preferAB := o.NetABOpen >= o.NetBAOpen
+		if o.NetABOpen == 0 && o.NetBAOpen == 0 {
+			preferAB = o.NetAB >= o.NetBA
+		}
+		if preferAB {
+			net = o.NetABOpen
+			if net == 0 {
+				net = o.NetAB
+			}
+			gross = o.SpreadABMeanOpen
+			if gross == 0 {
+				gross = o.SpreadABMean
+			}
 			dir = fmt.Sprintf("%s → %s", o.ExchAName, o.ExchBName)
 			freq = o.SpreadABCount
 		} else {
-			gross = o.SpreadBAMean
+			net = o.NetBAOpen
+			if net == 0 {
+				net = o.NetBA
+			}
+			gross = o.SpreadBAMeanOpen
+			if gross == 0 {
+				gross = o.SpreadBAMean
+			}
 			dir = fmt.Sprintf("%s → %s", o.ExchBName, o.ExchAName)
 			freq = o.SpreadBACount
 		}
