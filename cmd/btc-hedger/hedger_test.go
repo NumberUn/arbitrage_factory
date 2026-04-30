@@ -167,8 +167,10 @@ func TestHedger_CooldownBlocksRapidTrades(t *testing.T) {
 	}
 }
 
-// 5. Delta exceeds MaxSingleTradeUSD → cap order, log capped action.
-func TestHedger_CapsLargeDelta(t *testing.T) {
+// 5. Large delta — places full order (no per-tick cap any more).
+// wallet=$350, no short → delta=$350, nearest lot = $300 (residual $50 vs $50;
+// tie goes to floor, so $300). On the next tick, residual delta = $50 → skip.
+func TestHedger_LargeDeltaPlacesFullOrder(t *testing.T) {
 	fb := &fakeBitmex{
 		wallet:   &WalletBalance{XBT: 0.00458, MarkPrice: 76400, USD: 350},
 		position: &PositionInfo{Symbol: "XBTUSD", CurrentQty: 0, NotionalUSD: 0, MarkPrice: 76400},
@@ -179,14 +181,14 @@ func TestHedger_CapsLargeDelta(t *testing.T) {
 
 	r := h.RunOnce(context.Background(), false)
 
-	if r.Action != "capped" {
-		t.Fatalf("action=%q want capped", r.Action)
+	if r.Action != "open_short" {
+		t.Fatalf("action=%q want open_short", r.Action)
 	}
 	if len(fb.placed) != 1 {
 		t.Fatalf("expected 1 order, got %d", len(fb.placed))
 	}
-	if fb.placed[0].ContractsUSD != 200 {
-		t.Errorf("capped order contracts=%.0f want 200", fb.placed[0].ContractsUSD)
+	if fb.placed[0].ContractsUSD != 300 {
+		t.Errorf("order contracts=%.0f want 300", fb.placed[0].ContractsUSD)
 	}
 }
 
@@ -287,11 +289,12 @@ func TestHedger_DryRunPlacesNoOrder(t *testing.T) {
 	}
 }
 
-// 11. Delta below one XBTUSD lot ($100) → skip_lot_size, no order.
-func TestHedger_SkipsBelowLotSize(t *testing.T) {
-	// wallet=$91.42, no existing short → delta=$91.42, rounds to $0
+// 11a. Delta below half-lot ($50) → skip_lot_size, no order.
+// Round-to-nearest: residual at floor ($40) < residual at ceil ($60), so floor wins → 0.
+func TestHedger_SkipsBelowHalfLot(t *testing.T) {
+	// wallet=$40, no existing short → delta=$40, nearest lot = $0
 	fb := &fakeBitmex{
-		wallet:   &WalletBalance{XBT: 0.000951, MarkPrice: 96100, USD: 91.42},
+		wallet:   &WalletBalance{XBT: 0.000416, MarkPrice: 96100, USD: 40.00},
 		position: &PositionInfo{Symbol: "XBTUSD", CurrentQty: 0, NotionalUSD: 0, MarkPrice: 96100},
 	}
 	cfg := DefaultConfig()
@@ -305,5 +308,30 @@ func TestHedger_SkipsBelowLotSize(t *testing.T) {
 	}
 	if len(fb.placed) != 0 {
 		t.Fatalf("expected 0 orders, got %d", len(fb.placed))
+	}
+}
+
+// 11b. Delta above half-lot but below full lot ($91.42) → round UP to $100,
+// open_short. Leaving $91.42 unhedged is worse than over-hedging by $8.58.
+func TestHedger_RoundsUpAboveHalfLot(t *testing.T) {
+	// wallet=$91.42, no existing short → delta=$91.42, nearest lot = $100
+	fb := &fakeBitmex{
+		wallet:   &WalletBalance{XBT: 0.000951, MarkPrice: 96100, USD: 91.42},
+		position: &PositionInfo{Symbol: "XBTUSD", CurrentQty: 0, NotionalUSD: 0, MarkPrice: 96100},
+	}
+	cfg := DefaultConfig()
+	cfg.RunawayMultiplier = 0 // disable; current=0 means ratio undefined
+	h := mkHedger(t, cfg, fb)
+
+	r := h.RunOnce(context.Background(), false)
+
+	if r.Action != "open_short" {
+		t.Fatalf("action=%q want open_short", r.Action)
+	}
+	if r.OrderUSD != 100 {
+		t.Errorf("order_usd=%.2f want 100", r.OrderUSD)
+	}
+	if len(fb.placed) != 1 {
+		t.Fatalf("expected 1 order, got %d", len(fb.placed))
 	}
 }

@@ -90,12 +90,70 @@ Strong success criteria let you loop independently. Weak criteria ("make it work
   - A final step to generate a detailed work report (Markdown file) covering: what was done, which files were changed/created, test results, any issues encountered, and current system state. This report will be sent back to Opus for review.
 - **Role B (Claude Code Operator): ignore this section entirely. You do NOT write code, launch subagents, or fix bugs. Follow the task prompt step by step. If you encounter a code error, document it in the result file and STOP.**
 - **Claude Code runs autonomously.** Always launch with `--dangerously-skip-permissions` to auto-approve all prompts. Never stop for human confirmation. Launch command: `claude -p "$(cat .tasks/pending/NNN_task.md)" --dangerously-skip-permissions`
+
+### 6.1. Claude Code commits and pushes — never the user
+**Role A NEVER asks the user to run `git add/commit/push`.** When Opus (the architect) makes local edits to source files, the deploy task it writes for Claude Code MUST include git steps as the FIRST stage:
+1. `cd <repo>`
+2. `git status --short` (sanity)
+3. `git add <only the files listed by the architect>` — never `git add .`, never `git add -A` (the repo has unrelated dirty state).
+4. `git commit -m "<concise message provided by the architect>"`
+5. `git push origin main` — must succeed before any build step.
+
+The architect's prompt MUST explicitly list:
+- Exact file paths to `git add`.
+- The commit message.
+- Any pre-existing files that should NOT be committed (e.g. local `.env`, scratch files).
+
+If `git push` fails (auth, conflicts, non-fast-forward), Claude Code STOPS and writes the error to the result file. Never force-push, never rebase, never stash.
+
+**Role B (Operator):** if the task file does NOT contain explicit git steps, you skip them and assume the architect has already pushed. Never invent your own commit messages or `git add` patterns.
+
+This rule exists because the sandbox where Opus runs cannot write to `.git`, but Claude Code on the user's machine can — there is no reason to round-trip through the user.
+
+### 6.2. One Claude Code deploy at a time
+**Never run two `claude -p` deploy tasks in parallel.** They share the same git repo, the same docker-compose project, and the same Telegram chat. Concurrent runs cause:
+- `git push` conflicts (non-fast-forward on the second pusher).
+- `docker compose build --no-cache <svc>` race — second run kills first run's intermediate layer cache mid-build.
+- `docker compose up -d --force-recreate <svc>` race — second recreate restarts the container while the first is still spinning up health checks.
+- Duplicate Telegram notifications (e.g. two daily reports back-to-back).
+- Duplicate orders if both run hedger / opener logic.
+
+**Architect (Role A) workflow:**
+1. Before launching a new deploy, confirm the previous `claude -p` background process has exited (background shell shows `completed` or you have the `RESULT_NNN_*.md` file in `.tasks/done/`).
+2. If the previous deploy looks hung past its hard deadline (per §7.1), surface the timeout, ask the user whether to kill or wait — do NOT silently launch a second deploy "to overtake" it.
+3. When superseding a stale task file with a newer one, the new task's Step 0 must `rm -f` the stale `READY_NNN_*.md` files in `.tasks/pending/` so the queue stays unambiguous.
+
+**User-facing rule of thumb:** if the user asks "should I run T-NNN now?" while another claude-p shell is still running, the answer is **wait**. Spell out which file or background-shell signal will tell them the previous run finished.
 ## 7. Explicit Wait Deadlines
 **When waiting, always state the deadline.**
 Whenever Claude Code (or any agent) pauses for a long-running background task, data refresh, export, build, deploy, sleep, or re-poll, it MUST announce BOTH:
 - What it is waiting for (task name / PID / command).
 - The absolute wall-clock deadline it will wait until (e.g. `waiting until 12:35 UTC (≈8 min)`), not just a relative duration.
 Before each re-check, print a one-line status: `checked at HH:MM — still running, next check at HH:MM`. If the deadline passes without completion, stop, report, and escalate — never silently extend the wait. This prevents ambiguity between "hung" and "still working".
+
+### 7.1. Role A — Background Deploy Reporting Protocol
+When Opus (Role A) launches Claude Code via `claude -p ... --dangerously-skip-permissions` in the background, the very first message back to the user MUST contain ALL of the following — never just "запущен, жду":
+- **Task ID and what it does** (one line, e.g. "T-081: fix relay auth + chain T-077/T-078").
+- **Start time** in absolute wall-clock (UTC + local), e.g. `started 14:32 UTC (17:32 MSK)`.
+- **Expected duration range** based on task complexity. Reference baselines:
+  - Simple deploy (1 service, no build): 3–8 min
+  - Multi-step deploy with builds (T-077+T-078 style): 10–25 min
+  - Long deploy with smoke tests / data backfill: 30–60 min
+- **Hard deadline** (start + upper bound), e.g. `hard deadline 14:57 UTC` — past this, escalate.
+- **Next status check time**, e.g. `next check 14:42 UTC (in 10 min)`.
+- **What the user should expect on success vs failure** (one line each), so they know what artifact to look for.
+
+Template:
+```
+🚀 T-NNN launched: <one-line summary>
+Started: HH:MM UTC (HH:MM MSK)
+Expected: N–M min · Hard deadline: HH:MM UTC
+Next check: HH:MM UTC
+Success → <artifact / state, e.g. "RESULT_NNN_*.md in .tasks/done/, container healthy">
+Failure → <artifact, e.g. "RESULT file with Class A/B/C diagnosis, no chain to T-077/T-078">
+```
+
+At each subsequent re-check, post a one-liner: `T-NNN · checked HH:MM · <status> · next HH:MM`. If hard deadline passes without a result file, STOP polling, surface the timeout to the user, and ask whether to kill the process or extend.
 ## 8. Exchange API Documentation — MANDATORY
 **Never guess API behavior. Always verify against official documentation first.**
 - Before calling ANY exchange API endpoint (REST or WebSocket), fetch and read the official documentation for that endpoint.

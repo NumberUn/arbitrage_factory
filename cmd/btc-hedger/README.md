@@ -31,8 +31,10 @@ Every `BTC_HEDGER_POLL_INTERVAL_SECONDS` (default 60s):
 6. If still in cooldown (`< BTC_HEDGER_COOLDOWN_SECONDS` since last order) → skip.
 7. `delta > 0` → market SELL `delta` contracts (open more short).
    `delta < 0` → market BUY `|delta|` contracts with `ReduceOnly` (shrink short).
-8. Cap each order at `BTC_HEDGER_MAX_SINGLE_TRADE_USD`; let the next tick converge.
-9. Telegram-notify per action (success, cap, critical-skip).
+8. Round to the **nearest** XBTUSD lot ($100). If `|residual over-hedge| <
+   |residual under-hedge|`, step into the lot; otherwise skip the tick.
+   No per-tick USD cap — hedging closes risk, clipping leaves it open.
+9. Telegram-notify per action (success, critical-skip).
 
 ## Environment variables
 
@@ -43,7 +45,6 @@ Every `BTC_HEDGER_POLL_INTERVAL_SECONDS` (default 60s):
 | `BTC_HEDGER_THRESHOLD_USD`         | `10`    | Skip ticks with `|delta| < threshold`.        |
 | `BTC_HEDGER_COOLDOWN_SECONDS`      | `30`    | Min wall-clock between hedge orders.          |
 | `BTC_HEDGER_POLL_INTERVAL_SECONDS` | `60`    | Daemon loop interval.                         |
-| `BTC_HEDGER_MAX_SINGLE_TRADE_USD`  | `200`   | Hard cap per single order.                    |
 | `TELEGRAM_BOT_TOKEN`               |         | If empty, telegram is disabled.               |
 | `TELEGRAM_FUNDING_CHAT_ID`         |         | Falls back to `TELEGRAM_TRADE_CHAT_ID` then `TELEGRAM_CHAT_ID`. |
 

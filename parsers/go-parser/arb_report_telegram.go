@@ -68,9 +68,13 @@ func FormatHourlyReport(report *HourlyReport) string {
 		buf.WriteString(fmt.Sprintf("No arbitrage opportunities found (0 pairs with net spread &gt; 0).\n"))
 		buf.WriteString(fmt.Sprintf("Analyzed %d cross-exchange pair combinations.\n\n", report.TotalPairsAnalyzed))
 	} else {
-		// Filter and sort opportunities with net > 0
+		// Filter and sort opportunities with net > 0.
+		// Skip SPOT↔SPOT pairs entirely — we don't trade unhedgeable arb.
 		var validOpps []ArbOpportunity
 		for _, opp := range report.Opportunities {
+			if opp.ExchAMarket == "SPOT" && opp.ExchBMarket == "SPOT" {
+				continue
+			}
 			if opp.NetAB > 0 || opp.NetBA > 0 {
 				validOpps = append(validOpps, opp)
 			}
@@ -460,14 +464,9 @@ func collectWarnings(report *HourlyReport, validOpps []ArbOpportunity) []string 
 		}
 	}
 
-	// Check for stale pairs
-	for _, row := range report.Quality {
-		if row.StalePairs > 0 {
-			warnings = append(warnings, fmt.Sprintf("⚠️ %s: %d stale pairs",
-				row.ExchangeName, row.StalePairs,
-			))
-		}
-	}
+	// Stale-pair warnings intentionally suppressed: they're high-frequency noise
+	// (per-exchange pair count) and don't drive any action. Re-enable here if
+	// we ever need a stale-pair SLA alert.
 
 	// Check for bidirectional or round-trip opportunities
 	hasBidirectional := false
@@ -484,13 +483,8 @@ func collectWarnings(report *HourlyReport, validOpps []ArbOpportunity) []string 
 		warnings = append(warnings, "⚠️ No bidirectional or round-trip opportunities found")
 	}
 
-	// Check for SPOT↔SPOT pairs
-	for _, opp := range validOpps {
-		if opp.ExchAMarket == "SPOT" && opp.ExchBMarket == "SPOT" {
-			warnings = append(warnings, "⚠️ SPOT↔SPOT pairs cannot be hedged")
-			break
-		}
-	}
+	// SPOT↔SPOT warning is no longer needed: such pairs are filtered out of
+	// validOpps before they reach this point (see FormatHourlyReport).
 
 	return warnings
 }

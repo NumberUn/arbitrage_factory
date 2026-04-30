@@ -27,7 +27,6 @@ import (
 //   BTC_HEDGER_THRESHOLD_USD              default 10
 //   BTC_HEDGER_COOLDOWN_SECONDS           default 30
 //   BTC_HEDGER_POLL_INTERVAL_SECONDS      default 60
-//   BTC_HEDGER_MAX_SINGLE_TRADE_USD       default 200
 // =============================================================================
 
 func main() {
@@ -83,11 +82,9 @@ func buildHedger(log *zap.Logger) *Hedger {
 			cfg.PollInterval = time.Duration(n) * time.Second
 		}
 	}
-	if v := os.Getenv("BTC_HEDGER_MAX_SINGLE_TRADE_USD"); v != "" {
-		if f, err := strconv.ParseFloat(v, 64); err == nil {
-			cfg.MaxSingleTradeUSD = f
-		}
-	}
+	// BTC_HEDGER_MAX_SINGLE_TRADE_USD removed: hedging is risk-reduction; clipping
+	// the order leaves the position uncovered for an extra polling interval.
+	// RunawayMultiplier handles bad-API-data protection upstream.
 
 	bmKey := os.Getenv("BITMEX_API_KEY")
 	bmSecret := os.Getenv("BITMEX_API_SECRET")
@@ -124,7 +121,6 @@ func runDaemon(log *zap.Logger) {
 		zap.Float64("threshold_usd", h.cfg.ThresholdUSD),
 		zap.Duration("cooldown", h.cfg.Cooldown),
 		zap.Duration("poll_interval", h.cfg.PollInterval),
-		zap.Float64("max_single_trade_usd", h.cfg.MaxSingleTradeUSD),
 	)
 	h.Run(ctx)
 	log.Info("btc-hedger stopped")
@@ -160,8 +156,8 @@ func runStatus(log *zap.Logger) {
 	fmt.Printf("Current short USD    : $%.2f\n", currentShort)
 	fmt.Printf("Target short USD     : $%.2f\n", wallet.USD)
 	fmt.Printf("Delta (target-cur)   : $%+.2f\n", delta)
-	fmt.Printf("Threshold            : $%.2f   Cooldown: %s   Cap: $%.0f\n",
-		h.cfg.ThresholdUSD, h.cfg.Cooldown, h.cfg.MaxSingleTradeUSD)
+	fmt.Printf("Threshold            : $%.2f   Cooldown: %s\n",
+		h.cfg.ThresholdUSD, h.cfg.Cooldown)
 }
 
 // runHedge handles one-shot dry-run: computes action without placing an order.

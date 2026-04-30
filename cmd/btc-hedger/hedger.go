@@ -28,7 +28,9 @@ import (
 //   5. If |delta| < threshold or in cooldown: skip.
 //   6. delta > 0 → SELL  delta contracts (open more short)
 //      delta < 0 → BUY  |delta| contracts (reduce-only, shrink short)
-//   7. Cap each tick at MaxSingleTradeUSD.
+//   7. No per-tick cap. Hedging closes risk; clipping the order leaves residual
+//      exposure for an extra polling interval. RunawayMultiplier already
+//      protects against API glitches that would request a wildly wrong size.
 // =============================================================================
 
 // bitmexAPI is the subset of *BitMEXClient that hedger.go needs. Tests inject
@@ -41,12 +43,11 @@ type bitmexAPI interface {
 
 // Config bundles the env-driven thresholds.
 type Config struct {
-	ThresholdUSD       float64       // skip if |delta| < ThresholdUSD
-	Cooldown           time.Duration // min wall-clock between hedge orders
-	PollInterval       time.Duration
-	MaxSingleTradeUSD  float64       // cap per single hedge order
-	MinWalletUSD       float64       // skip if wallet equity below this
-	RunawayMultiplier  float64       // |target/current| > this → CRITICAL, no auto-hedge
+	ThresholdUSD      float64       // skip if |delta| < ThresholdUSD
+	Cooldown          time.Duration // min wall-clock between hedge orders
+	PollInterval      time.Duration
+	MinWalletUSD      float64 // skip if wallet equity below this
+	RunawayMultiplier float64 // |target/current| > this → CRITICAL, no auto-hedge
 }
 
 // DefaultConfig returns the spec defaults.
@@ -55,7 +56,6 @@ func DefaultConfig() Config {
 		ThresholdUSD:      10,
 		Cooldown:          30 * time.Second,
 		PollInterval:      60 * time.Second,
-		MaxSingleTradeUSD: 200,
 		MinWalletUSD:      20,
 		RunawayMultiplier: 5,
 	}
@@ -91,10 +91,10 @@ type TickResult struct {
 	PositionUSD     float64 // signed (+long, -short, 0 flat)
 	CurrentShortUSD float64 // |short notional| if short, else 0
 	DeltaUSD        float64 // signed: + = need more short, - = need less short
-	Action          string  // "open_short", "reduce_short", "skip_threshold",
-	                       // "skip_cooldown", "skip_long_position", "skip_tiny_wallet",
-	                       // "skip_runaway", "skip_api_error", "capped"
-	OrderUSD        float64 // capped contract count actually requested (0 if no order)
+	Action      string  // "open_short", "reduce_short", "skip_threshold",
+	                   // "skip_cooldown", "skip_long_position", "skip_tiny_wallet",
+	                   // "skip_runaway", "skip_lot_size", "skip_api_error"
+	OrderUSD    float64 // contract count actually requested (0 if no order)
 	OrderResult     *OrderResult
 	Err             error
 }
@@ -194,20 +194,30 @@ func (h *Hedger) RunOnce(ctx context.Context, dryRun bool) TickResult {
 		return r
 	}
 
-	// Cap the order size per tick.
-	orderUSD := abs
-	capped := false
-	if h.cfg.MaxSingleTradeUSD > 0 && orderUSD > h.cfg.MaxSingleTradeUSD {
-		orderUSD = h.cfg.MaxSingleTradeUSD
-		capped = true
-	}
 	// XBTUSD requires order sizes to be multiples of 100 contracts ($100 min lot).
+	// Round to the NEAREST lot, not floor: if rounding up reduces residual
+	// unhedged exposure (|over-hedge| < |under-hedge|), we step into the lot.
+	// Wallet balance is rarely a clean multiple of $100, so leaving e.g. $91.5
+	// unhedged is worse than over-hedging by $8.5.
+	// No per-tick cap: hedging is risk-reduction, clipping just leaves the
+	// position uncovered for an extra polling interval. Runaway protection is
+	// handled upstream by RunawayMultiplier.
 	const xbtusdLotSize = 100.0
-	orderUSD = math.Floor(orderUSD/xbtusdLotSize) * xbtusdLotSize
+	orderUSD := abs
+	floorLotUSD := math.Floor(orderUSD/xbtusdLotSize) * xbtusdLotSize
+	ceilLotUSD := floorLotUSD + xbtusdLotSize
+	residualFloor := orderUSD - floorLotUSD // unhedged $ if we use floor
+	residualCeil := ceilLotUSD - orderUSD   // over-hedged $ if we use ceil
+	if residualCeil < residualFloor {
+		orderUSD = ceilLotUSD
+	} else {
+		orderUSD = floorLotUSD
+	}
 	r.OrderUSD = orderUSD
 	if orderUSD == 0 {
-		h.log.Info("hedger: delta below XBTUSD min lot ($100); waiting for wallet to grow",
-			zap.Float64("raw_delta_usd", abs))
+		h.log.Info("hedger: residual below half-lot; nearest-lot rounds to 0, skipping",
+			zap.Float64("raw_delta_usd", abs),
+			zap.Float64("lot_size_usd", xbtusdLotSize))
 		r.Action = "skip_lot_size"
 		return r
 	}
@@ -220,17 +230,7 @@ func (h *Hedger) RunOnce(ctx context.Context, dryRun bool) TickResult {
 		reduceOnly = true
 		action = "reduce_short"
 	}
-	if capped {
-		action = "capped"
-	}
 	r.Action = action
-
-	if capped && h.telegram != nil {
-		// Inform operator immediately when we cap.
-		h.telegram.SendNotification(fmt.Sprintf(
-			"WARN: BTC hedge capped at $%.0f/tick (delta was $%.2f). Will continue converging next tick.",
-			h.cfg.MaxSingleTradeUSD, delta))
-	}
 
 	if dryRun {
 		h.log.Info("hedger: dry-run, no order placed",
