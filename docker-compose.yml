@@ -208,6 +208,67 @@ services:
           cpus: "0.2"
 
   # ---------------------------------------------------------------------------
+  # Daily Report Runner — one-shot quarantined daily arb report (T-088b)
+  # Activated via the `daily-quarantine` compose profile. Not started by
+  # `docker compose up`; invoked by scripts/run_daily_quarantine.sh from cron
+  # AFTER parser + funding-scout have been stopped, so the heavy 24h
+  # aggregation has the Postgres host to itself.
+  # ---------------------------------------------------------------------------
+  daily-report-runner:
+    build:
+      context: .
+      dockerfile: cmd/daily-report-runner/Dockerfile
+    container_name: arb-daily-report-runner
+    profiles: ["daily-quarantine"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_USER: ${POSTGRES_USER:-arb}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-arbdata}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_REPORT_CHAT_ID: ${TELEGRAM_REPORT_CHAT_ID:-}
+      TELEGRAM_TRADE_CHAT_ID: ${TELEGRAM_TRADE_CHAT_ID:-}
+      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
+      SERVER_LOCATION: ${SERVER_LOCATION:-unknown}
+
+  # ---------------------------------------------------------------------------
+  # BTC Hedger — standing XBTUSD-short auto-hedger for BitMEX BTC collateral (T-076)
+  # Polls every 60s; maintains |XBTUSD short notional| ≈ XBt wallet equity (USD).
+  # Independent of funding-executor. Conservative thresholds prevent thrashing.
+  # ---------------------------------------------------------------------------
+  btc-hedger:
+    build:
+      context: .
+      dockerfile: cmd/btc-hedger/Dockerfile
+    container_name: arb-btc-hedger
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      BITMEX_API_KEY: ${BITMEX_API_KEY:-}
+      BITMEX_API_SECRET: ${BITMEX_API_SECRET:-}
+      BTC_HEDGER_THRESHOLD_USD: ${BTC_HEDGER_THRESHOLD_USD:-10}
+      BTC_HEDGER_COOLDOWN_SECONDS: ${BTC_HEDGER_COOLDOWN_SECONDS:-30}
+      BTC_HEDGER_POLL_INTERVAL_SECONDS: ${BTC_HEDGER_POLL_INTERVAL_SECONDS:-60}
+      BTC_HEDGER_MAX_SINGLE_TRADE_USD: ${BTC_HEDGER_MAX_SINGLE_TRADE_USD:-200}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_FUNDING_CHAT_ID: ${TELEGRAM_FUNDING_CHAT_ID:-}
+      TELEGRAM_TRADE_CHAT_ID: ${TELEGRAM_TRADE_CHAT_ID:-}
+      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
+    command: ["/app/btc-hedger", "run"]
+    mem_limit: 64m
+    deploy:
+      resources:
+        limits:
+          memory: 64M
+          cpus: "0.1"
+
+  # ---------------------------------------------------------------------------
   # Telegram Bot — notifications + command interface
   # ---------------------------------------------------------------------------
   telegram-bot:
