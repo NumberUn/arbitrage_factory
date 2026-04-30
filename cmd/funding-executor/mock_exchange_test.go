@@ -26,16 +26,23 @@ type mockExchange struct {
 
 	name string
 
-	// PlaceMarketOrder responses, consumed in FIFO order.
-	placeResps []orderResp
-	placeCalls []MarketOrder
+	// PlaceMarketOrder responses. Two-tier lookup:
+	//   1. If placeRespsBySymbol[symbol] has entries, pop FIFO from that.
+	//   2. Otherwise pop FIFO from placeResps.
+	// This avoids race-conditions in concurrent multi-leg tests.
+	placeResps         []orderResp
+	placeRespsBySymbol map[string][]orderResp
+	placeCalls         []MarketOrder
 
 	// CancelOrder behaviour.
 	cancelErr   error
 	cancelCalls []string
 
 	// State queried by monitor + open preflight.
+	// `positions` lets a test return different states per symbol (3-leg combos).
+	// If empty, `position` is returned for any symbol.
 	position    *PositionInfo
+	positions   map[string]*PositionInfo
 	positionErr error
 
 	funding    *FundingInfo
@@ -43,6 +50,19 @@ type mockExchange struct {
 
 	lastPay    *FundingPayment
 	lastPayErr error
+
+	// SetLeverage observed calls (test asserts).
+	setLeverageCalls []struct {
+		Symbol   string
+		Leverage int
+	}
+	setLeverageErr error
+
+	// GetAccountBalance: configurable response for T-092 enriched funding-event
+	// notifications. Default `balance` is non-nil with zero amounts so existing
+	// tests don't trip on a nil deref. Set `balanceErr` to simulate failures.
+	balance    *AccountBalance
+	balanceErr error
 }
 
 func (m *mockExchange) Name() string { return m.name }
@@ -51,6 +71,13 @@ func (m *mockExchange) PlaceMarketOrder(_ context.Context, o MarketOrder) (*Orde
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.placeCalls = append(m.placeCalls, o)
+	if m.placeRespsBySymbol != nil {
+		if q, ok := m.placeRespsBySymbol[o.Symbol]; ok && len(q) > 0 {
+			r := q[0]
+			m.placeRespsBySymbol[o.Symbol] = q[1:]
+			return r.res, r.err
+		}
+	}
 	if len(m.placeResps) == 0 {
 		return nil, errors.New("mockExchange: no placeResp queued")
 	}
@@ -66,7 +93,14 @@ func (m *mockExchange) CancelOrder(_ context.Context, orderID string) error {
 	return m.cancelErr
 }
 
-func (m *mockExchange) GetPosition(_ context.Context, _ string) (*PositionInfo, error) {
+func (m *mockExchange) GetPosition(_ context.Context, symbol string) (*PositionInfo, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.positions != nil {
+		if p, ok := m.positions[symbol]; ok {
+			return p, m.positionErr
+		}
+	}
 	return m.position, m.positionErr
 }
 
@@ -76,6 +110,36 @@ func (m *mockExchange) GetCurrentFunding(_ context.Context, _ string) (*FundingI
 
 func (m *mockExchange) GetLastFundingPayment(_ context.Context, _ string) (*FundingPayment, error) {
 	return m.lastPay, m.lastPayErr
+}
+
+func (m *mockExchange) SetLeverage(_ context.Context, symbol string, leverage int) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.setLeverageCalls = append(m.setLeverageCalls, struct {
+		Symbol   string
+		Leverage int
+	}{symbol, leverage})
+	return m.setLeverageErr
+}
+
+func (m *mockExchange) GetAccountBalance(_ context.Context) (*AccountBalance, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.balanceErr != nil {
+		return nil, m.balanceErr
+	}
+	if m.balance != nil {
+		cp := *m.balance
+		return &cp, nil
+	}
+	// Default: small non-zero balance so existing tests don't break and the
+	// enriched message has something to render.
+	return &AccountBalance{
+		Exchange:       m.name,
+		TotalEquityUSD: 50,
+		FreeUSD:        50,
+		Currency:       "USDC",
+	}, nil
 }
 
 func (m *mockExchange) calls() []MarketOrder {
@@ -104,14 +168,55 @@ type mockStore struct {
 
 	// Historical mean by (exchange,symbol). Tests set directly.
 	histMean map[string]float64
+
+	// T-092: latest live funding rows by "<exchange>:<canonical_symbol>".
+	// Tests set directly via setLiveFundingRow().
+	liveFunding map[string]liveFundingRow
+
+	// T-091: margin events + partial closes audit.
+	marginEvents      []MarginEventRow
+	nextMarginEventID int64
+	partialCloses     []struct {
+		PositionID int64
+		Reason     string
+		Fraction   float64
+		Fees       float64
+	}
+}
+
+// liveFundingRow is a mock funding_rates_live row.
+type liveFundingRow struct {
+	rate     float64
+	interval int
+	polledAt time.Time
 }
 
 func newMockStore() *mockStore {
 	return &mockStore{
-		positions:  map[int64]*ArbPosition{},
-		shortRates: map[string][]float64{},
-		histMean:   map[string]float64{},
+		positions:   map[int64]*ArbPosition{},
+		shortRates:  map[string][]float64{},
+		histMean:    map[string]float64{},
+		liveFunding: map[string]liveFundingRow{},
 	}
+}
+
+// setLiveFundingRow installs a synthetic latest funding_rates_live entry.
+func (m *mockStore) setLiveFundingRow(exchange, canonicalSymbol string, rate float64, intervalH int, polledAt time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.liveFunding[exchange+":"+canonicalSymbol] = liveFundingRow{
+		rate: rate, interval: intervalH, polledAt: polledAt,
+	}
+}
+
+func (m *mockStore) LatestLiveFundingRow(_ context.Context, exchange, canonicalSymbol string) (float64, int, time.Time, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	r, ok := m.liveFunding[exchange+":"+canonicalSymbol]
+	if !ok {
+		return 0, 0, time.Time{}, false
+	}
+	return r.rate, r.interval, r.polledAt, true
 }
 
 func (m *mockStore) InsertOpeningPosition(_ context.Context, p ArbPosition) (int64, error) {
@@ -263,4 +368,73 @@ func (m *mockStore) HistoricalFundingMean(_ context.Context, exchange, symbol st
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.histMean[exchange+":"+symbol], nil
+}
+
+func (m *mockStore) MarkHoldingHedge(_ context.Context, id int64, hedgeSize, hedgeEntry float64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p := m.positions[id]
+	if p == nil {
+		return errors.New("not found")
+	}
+	p.LegHedgeSize = hedgeSize
+	p.LegHedgeEntryPrice = hedgeEntry
+	return nil
+}
+
+func (m *mockStore) SetHedgeExit(_ context.Context, id int64, hedgeExit float64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p := m.positions[id]
+	if p == nil {
+		return errors.New("not found")
+	}
+	p.LegHedgeExitPrice = hedgeExit
+	return nil
+}
+
+func (m *mockStore) RecordPartialClose(_ context.Context, id int64,
+	newLong, newShort, newHedge, feesUSD, fraction float64, reason string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p := m.positions[id]
+	if p == nil {
+		return errors.New("not found")
+	}
+	p.LegLongSize = newLong
+	p.LegShortSize = newShort
+	if p.LegHedgeSize > 0 {
+		p.LegHedgeSize = newHedge
+	}
+	p.PartialCloseCount++
+	p.TotalExitFeesUSD += feesUSD
+	m.partialCloses = append(m.partialCloses, struct {
+		PositionID int64
+		Reason     string
+		Fraction   float64
+		Fees       float64
+	}{id, reason, fraction, feesUSD})
+	return nil
+}
+
+func (m *mockStore) InsertMarginEvent(_ context.Context, e MarginEventRow) (int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.nextMarginEventID++
+	e.ID = m.nextMarginEventID
+	e.Ts = time.Now()
+	m.marginEvents = append(m.marginEvents, e)
+	return e.ID, nil
+}
+
+func (m *mockStore) ResolveMarginEvent(_ context.Context, id int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i := range m.marginEvents {
+		if m.marginEvents[i].ID == id && m.marginEvents[i].ResolvedAt.IsZero() {
+			m.marginEvents[i].ResolvedAt = time.Now()
+			return nil
+		}
+	}
+	return nil
 }

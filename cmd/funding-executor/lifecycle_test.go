@@ -48,7 +48,7 @@ func TestOpen_BothLegsFilled(t *testing.T) {
 	dy.placeResps = []orderResp{{res: &OrderResult{OrderID: "L", FilledSize: 0.5, FilledPrice: 2001, Status: "filled", FeeUSD: 1.0}}}
 	bm.placeResps = []orderResp{{res: &OrderResult{OrderID: "S", FilledSize: 0.5, FilledPrice: 1999, Status: "filled", FeeUSD: 1.5}}}
 
-	id, err := openPosition(context.Background(), d, "dydx-bitmex-eth", 1000)
+	id, err := openPosition(context.Background(), d, "dydx-bitmex-eth", 1000, 1)
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -79,7 +79,7 @@ func TestOpen_BothLegsFailed(t *testing.T) {
 	dy.placeResps = []orderResp{{err: errors.New("dydx 503")}}
 	bm.placeResps = []orderResp{{err: errors.New("bitmex 503")}}
 
-	_, err := openPosition(context.Background(), d, "dydx-bitmex-eth", 1000)
+	_, err := openPosition(context.Background(), d, "dydx-bitmex-eth", 1000, 1)
 	if err == nil {
 		t.Fatalf("expected error")
 	}
@@ -107,7 +107,7 @@ func TestOpen_AsymmetricFill_LongFilledShortFailed(t *testing.T) {
 	}
 	bm.placeResps = []orderResp{{err: errors.New("bitmex rejected")}}
 
-	_, err := openPosition(context.Background(), d, "dydx-bitmex-eth", 1000)
+	_, err := openPosition(context.Background(), d, "dydx-bitmex-eth", 1000, 1)
 	if err == nil {
 		t.Fatalf("expected asymmetric error")
 	}
@@ -147,7 +147,7 @@ func TestOpen_AsymmetricFill_FlattenAlsoFails(t *testing.T) {
 	}
 	bm.placeResps = []orderResp{{err: errors.New("bitmex rejected")}}
 
-	_, err := openPosition(context.Background(), d, "dydx-bitmex-eth", 1000)
+	_, err := openPosition(context.Background(), d, "dydx-bitmex-eth", 1000, 1)
 	if err == nil {
 		t.Fatalf("expected error")
 	}
@@ -174,7 +174,7 @@ func TestOpen_SpreadAprNegative(t *testing.T) {
 	dy.funding = &FundingInfo{Rate: 0.001, IntervalHours: 1}
 	bm.funding = &FundingInfo{Rate: 0.0001, IntervalHours: 8}
 
-	_, err := openPosition(context.Background(), d, "dydx-bitmex-eth", 1000)
+	_, err := openPosition(context.Background(), d, "dydx-bitmex-eth", 1000, 1)
 	if err == nil {
 		t.Fatalf("expected error for negative spread APR")
 	}
@@ -243,6 +243,228 @@ func TestClose_AsymmetricFill(t *testing.T) {
 	}
 	if got := len(dy.calls()); got != 2 {
 		t.Errorf("dydx calls=%d want 2 (primary + flatten)", got)
+	}
+}
+
+// =============================================================================
+// T-091: 3-leg combo + leverage + partial close tests.
+// =============================================================================
+
+// preflight3Leg installs typical pre-flight responses for Scenario B (3-leg).
+func preflight3Leg(dy, bm *mockExchange) {
+	dy.position = &PositionInfo{Symbol: "ETH-USD", MarkPrice: 2000}
+	dy.funding = &FundingInfo{Rate: -0.0001, IntervalHours: 1}
+	bm.positions = map[string]*PositionInfo{
+		"ETHUSD":  {Symbol: "ETHUSD", MarkPrice: 2000},
+		"XBTUSDT": {Symbol: "XBTUSDT", MarkPrice: 75000},
+	}
+	bm.funding = &FundingInfo{Rate: 0.0003, IntervalHours: 8}
+}
+
+func TestOpen_3Leg_AllFilled(t *testing.T) {
+	d, ms, dy, bm := newTestDeps(t)
+	preflight3Leg(dy, bm)
+	dy.placeResps = []orderResp{{res: &OrderResult{OrderID: "L", FilledSize: 0.125, FilledPrice: 2001, Status: "filled", FeeUSD: 0.5}}}
+	// Use symbol-keyed responses to avoid concurrent-call race in mock FIFO.
+	bm.placeRespsBySymbol = map[string][]orderResp{
+		"ETHUSD":  {{res: &OrderResult{OrderID: "S", FilledSize: 0.125, FilledPrice: 1999, Status: "filled", FeeUSD: 0.5}}},
+		"XBTUSDT": {{res: &OrderResult{OrderID: "H", FilledSize: 0.0033, FilledPrice: 75000, Status: "filled", FeeUSD: 0.3}}},
+	}
+
+	id, err := openPosition(context.Background(), d, "dydx-bitmex-eth-b", 50, 5)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	pos := ms.positions[id]
+	if pos.Status != "holding" {
+		t.Errorf("status=%q want holding", pos.Status)
+	}
+	if pos.Leverage != 5 {
+		t.Errorf("leverage=%d want 5", pos.Leverage)
+	}
+	if pos.LegHedgeSize <= 0 {
+		t.Errorf("hedge size not persisted: %f", pos.LegHedgeSize)
+	}
+	// SetLeverage called on dydx (1×) and bitmex (3×).
+	if got := len(dy.setLeverageCalls); got != 1 {
+		t.Errorf("dydx SetLeverage calls=%d want 1", got)
+	}
+	if got := len(bm.setLeverageCalls); got != 2 {
+		t.Errorf("bitmex SetLeverage calls=%d want 2 (short + hedge)", got)
+	}
+}
+
+func TestOpen_3Leg_HedgeFails(t *testing.T) {
+	d, ms, dy, bm := newTestDeps(t)
+	preflight3Leg(dy, bm)
+	// dydx long + bitmex short fill, hedge errors → safety net flattens 2 legs.
+	dy.placeResps = []orderResp{
+		{res: &OrderResult{OrderID: "L", FilledSize: 0.125, FilledPrice: 2001, Status: "filled"}},
+		// safety net flatten on dydx
+		{res: &OrderResult{OrderID: "F1", FilledSize: 0.125, FilledPrice: 2002, Status: "filled"}},
+	}
+	bm.placeRespsBySymbol = map[string][]orderResp{
+		"ETHUSD": {
+			{res: &OrderResult{OrderID: "S", FilledSize: 0.125, FilledPrice: 1999, Status: "filled"}},
+			// safety net flatten on bitmex short
+			{res: &OrderResult{OrderID: "F2", FilledSize: 0.125, FilledPrice: 2000, Status: "filled"}},
+		},
+		"XBTUSDT": {
+			{err: errors.New("bitmex hedge rejected")},
+		},
+	}
+
+	_, err := openPosition(context.Background(), d, "dydx-bitmex-eth-b", 50, 5)
+	if err == nil {
+		t.Fatalf("expected asymmetric error")
+	}
+	var pos *ArbPosition
+	for _, x := range ms.positions {
+		pos = x
+	}
+	if pos == nil || pos.Status != "failed" {
+		t.Fatalf("expected status=failed, got %+v", pos)
+	}
+	if pos.CloseReason != "naked_open_flattened" {
+		t.Errorf("reason=%q want naked_open_flattened", pos.CloseReason)
+	}
+}
+
+func TestPartialClose_3Leg_HappyPath(t *testing.T) {
+	d, ms, dy, bm := newTestDeps(t)
+	id, _ := ms.InsertOpeningPosition(context.Background(), ArbPosition{
+		ComboName: "dydx-bitmex-eth-b", ExchLong: "dydx", ExchShort: "bitmex",
+		Symbol: "ETH", NotionalUSD: 50, Leverage: 5,
+		LegHedgeExchange: "bitmex", LegHedgeSymbol: "XBTUSDT",
+	})
+	_ = ms.MarkHolding(context.Background(), id, 0.125, 0.125, 2000, 2000, 1.0)
+	_ = ms.MarkHoldingHedge(context.Background(), id, 0.0033, 75000)
+	pos, _ := ms.GetPosition(context.Background(), id)
+
+	dy.placeResps = []orderResp{{res: &OrderResult{OrderID: "PL", FilledSize: 0.0625, FilledPrice: 2000, Status: "filled", FeeUSD: 0.2}}}
+	bm.placeRespsBySymbol = map[string][]orderResp{
+		"ETHUSD":  {{res: &OrderResult{OrderID: "PS", FilledSize: 0.0625, FilledPrice: 2000, Status: "filled", FeeUSD: 0.2}}},
+		"XBTUSDT": {{res: &OrderResult{OrderID: "PH", FilledSize: 0.00165, FilledPrice: 75000, Status: "filled", FeeUSD: 0.1}}},
+	}
+
+	if err := partialClosePosition(context.Background(), d, pos, 0.50, "test"); err != nil {
+		t.Fatalf("partialClose: %v", err)
+	}
+	cur := ms.positions[id]
+	if cur.PartialCloseCount != 1 {
+		t.Errorf("partial_close_count=%d want 1", cur.PartialCloseCount)
+	}
+	if cur.LegLongSize > 0.0626 || cur.LegLongSize < 0.0624 {
+		t.Errorf("long size=%f want ~0.0625", cur.LegLongSize)
+	}
+	if cur.LegHedgeSize > 0.00166 || cur.LegHedgeSize < 0.00164 {
+		t.Errorf("hedge size=%f want ~0.00165", cur.LegHedgeSize)
+	}
+}
+
+func TestPartialClose_RetryOnAsymmetricFill(t *testing.T) {
+	d, ms, dy, bm := newTestDeps(t)
+	id, _ := ms.InsertOpeningPosition(context.Background(), ArbPosition{
+		ComboName: "dydx-bitmex-eth-b", ExchLong: "dydx", ExchShort: "bitmex",
+		Symbol: "ETH", NotionalUSD: 50, Leverage: 5,
+		LegHedgeExchange: "bitmex", LegHedgeSymbol: "XBTUSDT",
+	})
+	_ = ms.MarkHolding(context.Background(), id, 0.125, 0.125, 2000, 2000, 1.0)
+	_ = ms.MarkHoldingHedge(context.Background(), id, 0.0033, 75000)
+	pos, _ := ms.GetPosition(context.Background(), id)
+
+	// First batch: long fails, short OK, hedge OK. Retry: all OK.
+	dy.placeResps = []orderResp{
+		{err: errors.New("dydx 503")},
+		{res: &OrderResult{OrderID: "PL2", FilledSize: 0.0625, FilledPrice: 2000, Status: "filled", FeeUSD: 0.2}},
+	}
+	bm.placeRespsBySymbol = map[string][]orderResp{
+		"ETHUSD": {
+			{res: &OrderResult{OrderID: "PS", FilledSize: 0.0625, FilledPrice: 2000, Status: "filled", FeeUSD: 0.2}},
+			{res: &OrderResult{OrderID: "PS2", FilledSize: 0.0001, FilledPrice: 2000, Status: "filled", FeeUSD: 0.0}},
+		},
+		"XBTUSDT": {
+			{res: &OrderResult{OrderID: "PH", FilledSize: 0.00165, FilledPrice: 75000, Status: "filled", FeeUSD: 0.1}},
+			{res: &OrderResult{OrderID: "PH2", FilledSize: 0.0001, FilledPrice: 75000, Status: "filled", FeeUSD: 0.0}},
+		},
+	}
+
+	if err := partialClosePosition(context.Background(), d, pos, 0.50, "test"); err != nil {
+		t.Fatalf("partialClose: %v", err)
+	}
+	cur := ms.positions[id]
+	if cur.PartialCloseCount != 1 {
+		t.Errorf("partial_close_count=%d want 1 (retry should have succeeded)", cur.PartialCloseCount)
+	}
+}
+
+func TestPartialClose_FallbackToFullClose(t *testing.T) {
+	d, ms, dy, bm := newTestDeps(t)
+	id, _ := ms.InsertOpeningPosition(context.Background(), ArbPosition{
+		ComboName: "dydx-bitmex-eth-b", ExchLong: "dydx", ExchShort: "bitmex",
+		Symbol: "ETH", NotionalUSD: 50, Leverage: 5,
+		LegHedgeExchange: "bitmex", LegHedgeSymbol: "XBTUSDT",
+	})
+	_ = ms.MarkHolding(context.Background(), id, 0.125, 0.125, 2000, 2000, 1.0)
+	_ = ms.MarkHoldingHedge(context.Background(), id, 0.0033, 75000)
+	pos, _ := ms.GetPosition(context.Background(), id)
+
+	// Both batch attempts fail on dydx. Then fallback full close is triggered.
+	dy.placeResps = []orderResp{
+		{err: errors.New("dydx 503")},
+		{err: errors.New("dydx 503")},
+		// fallback closePosition full close on dydx
+		{res: &OrderResult{OrderID: "FC1", FilledSize: 0.125, FilledPrice: 2000, Status: "filled"}},
+	}
+	bm.placeRespsBySymbol = map[string][]orderResp{
+		"ETHUSD": {
+			{res: &OrderResult{OrderID: "PS", FilledSize: 0.0625, FilledPrice: 2000, Status: "filled"}},
+			{res: &OrderResult{OrderID: "PS2", FilledSize: 0.0625, FilledPrice: 2000, Status: "filled"}},
+			{res: &OrderResult{OrderID: "FC2", FilledSize: 0.125, FilledPrice: 2000, Status: "filled"}},
+		},
+		"XBTUSDT": {
+			{res: &OrderResult{OrderID: "PH", FilledSize: 0.00165, FilledPrice: 75000, Status: "filled"}},
+			{res: &OrderResult{OrderID: "PH2", FilledSize: 0.00165, FilledPrice: 75000, Status: "filled"}},
+			{res: &OrderResult{OrderID: "FC3", FilledSize: 0.0033, FilledPrice: 75000, Status: "filled"}},
+		},
+	}
+
+	err := partialClosePosition(context.Background(), d, pos, 0.50, "test")
+	if err != nil {
+		t.Fatalf("expected fallback to succeed, got %v", err)
+	}
+	cur := ms.positions[id]
+	if cur.Status != "closed" {
+		t.Errorf("status=%q want closed (fallback to full close)", cur.Status)
+	}
+}
+
+func TestLeverageValidation(t *testing.T) {
+	d, _, dy, bm := newTestDeps(t)
+	preflightOK(dy, bm)
+	if _, err := openPosition(context.Background(), d, "dydx-bitmex-eth", 1000, 0); err == nil {
+		t.Errorf("leverage=0 should error")
+	}
+	if _, err := openPosition(context.Background(), d, "dydx-bitmex-eth", 1000, 7); err == nil {
+		t.Errorf("leverage=7 should error")
+	}
+}
+
+func TestLeverageSizing(t *testing.T) {
+	d, ms, dy, bm := newTestDeps(t)
+	preflightOK(dy, bm)
+	// At leverage=5, $50 capital × 5 = $250 notional per leg → 0.125 ETH at $2000 mark.
+	dy.placeResps = []orderResp{{res: &OrderResult{OrderID: "L", FilledSize: 0.125, FilledPrice: 2000, Status: "filled", FeeUSD: 0.5}}}
+	bm.placeResps = []orderResp{{res: &OrderResult{OrderID: "S", FilledSize: 0.125, FilledPrice: 2000, Status: "filled", FeeUSD: 0.5}}}
+
+	id, err := openPosition(context.Background(), d, "dydx-bitmex-eth", 50, 5)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	cur := ms.positions[id]
+	// LegLongSize should be 0.125 (notional 250 / mark 2000).
+	if cur.LegLongSize > 0.126 || cur.LegLongSize < 0.124 {
+		t.Errorf("long size=%f want ~0.125", cur.LegLongSize)
 	}
 }
 

@@ -86,4 +86,47 @@ type ArbPosition struct {
 	TotalFundingReceivedUSD float64
 	CloseReason             string
 	Notes                   string
+
+	// T-091 extensions.
+	Leverage          int     // 1..6 (validated by CLI)
+	PartialCloseCount int     // 0..2; 3rd RED triggers full close instead
+	ComboType         string  // duplicate of ComboName for queries; "dydx-bitmex-eth" or "dydx-bitmex-eth-b"
+	LegHedgeSize      float64 // base units of leg-3 (XBTUSDT short), 0 for 2-leg combos
+	LegHedgeEntryPrice float64
+	LegHedgeExitPrice  float64
+	LegHedgeExchange   string // "bitmex" for Scenario B
+	LegHedgeSymbol     string // "XBTUSDT" for Scenario B
+}
+
+// MarginTier is the categorical health bucket per leg.
+type MarginTier string
+
+const (
+	TierGreen    MarginTier = "GREEN"
+	TierYellow   MarginTier = "YELLOW"
+	TierOrange   MarginTier = "ORANGE"
+	TierRed      MarginTier = "RED"
+	TierHardStop MarginTier = "HARD_STOP"
+)
+
+// MarginEventRow is one inserted row in funding_arb_margin_events.
+type MarginEventRow struct {
+	ID                 int64
+	PositionID         int64
+	Ts                 time.Time
+	Severity           string
+	AffectedLeg        string
+	MarginPct          float64
+	RecommendedAction  string
+	ResolvedAt         time.Time // zero if active
+}
+
+// PartialCloseRow is one inserted row in funding_arb_partial_closes.
+type PartialCloseRow struct {
+	PositionID       int64
+	TriggerReason    string
+	MarginPctBefore  string  // JSON
+	SizeClosedPct    float64
+	FeesUSD          float64
+	MarginPctAfter   string // JSON; may be ""
 }

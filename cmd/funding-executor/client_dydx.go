@@ -377,6 +377,61 @@ func (d *DYDXClient) GetLastFundingPayment(ctx context.Context, symbol string) (
 	return &FundingPayment{Ts: ts, Rate: parseFloat(resp.HistoricalFunding[0].Rate)}, nil
 }
 
+// GetAccountBalance fetches the subaccount equity + freeCollateral in USDC
+// (USD-equivalent) from the indexer.
+//
+// Endpoint: GET /v4/addresses/<addr>/subaccountNumber/<n>
+// Response (verified against trader/client_dydx.go and dYdX v4 indexer docs):
+//   { "subaccount": {
+//       "equity": "1234.56",            // USD-quote (USDC), as decimal string
+//       "freeCollateral": "987.65",
+//       ...
+//   } }
+func (d *DYDXClient) GetAccountBalance(ctx context.Context) (*AccountBalance, error) {
+	subPath := fmt.Sprintf("/addresses/%s/subaccountNumber/%d", d.address, d.subaccount)
+	raw, err := d.indexerGet(ctx, subPath)
+	if err != nil {
+		return nil, err
+	}
+	var subResp struct {
+		Subaccount struct {
+			Equity         string `json:"equity"`
+			FreeCollateral string `json:"freeCollateral"`
+		} `json:"subaccount"`
+	}
+	if err := json.Unmarshal(raw, &subResp); err != nil {
+		return nil, fmt.Errorf("dydx parse subaccount: %w", err)
+	}
+	return &AccountBalance{
+		Exchange:       "dydx",
+		TotalEquityUSD: parseFloat(subResp.Subaccount.Equity),
+		FreeUSD:        parseFloat(subResp.Subaccount.FreeCollateral),
+		Currency:       "USDC",
+		Raw:            truncateRaw(string(raw)),
+	}, nil
+}
+
+// truncateRaw clips a raw JSON snippet to 500 chars for audit storage.
+func truncateRaw(s string) string {
+	if len(s) <= 500 {
+		return s
+	}
+	return s[:500] + "...(truncated)"
+}
+
+// SetLeverage on dYdX v4 is a no-op: leverage on dYdX v4 is a property of the
+// subaccount cross-margin equity, not configurable per-symbol via the indexer
+// or order-relay. The actual effective leverage is determined by deposited
+// collateral vs. open notional. We log the requested value and return nil so
+// callers can run uniformly across exchanges.
+func (d *DYDXClient) SetLeverage(_ context.Context, symbol string, leverage int) error {
+	d.log.Info("dydx: SetLeverage is a no-op (cross-margin subaccount)",
+		zap.String("symbol", symbol),
+		zap.Int("requested_leverage", leverage),
+	)
+	return nil
+}
+
 // --- helpers ---
 
 func parseFloat(s string) float64 {

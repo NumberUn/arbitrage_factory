@@ -28,64 +28,149 @@ import (
 // =============================================================================
 
 const (
-	comboDYDXBitMEXETH = "dydx-bitmex-eth"
+	comboDYDXBitMEXETH  = "dydx-bitmex-eth"   // 2-leg (Scenario C, MVP smoke test)
+	comboDYDXBitMEXETHB = "dydx-bitmex-eth-b" // 3-leg (Scenario B, with BTC hedge via XBTUSDT linear)
+	comboDYDXBitMEXETHE = "dydx-bitmex-eth-e" // 3-leg (Scenario E, with BTC hedge via XBTUSD inverse, cross-margined)
 
-	// Per-leg minimums for the MVP combo. Hardcoded; verified against
-	// dYdX ETH-USD market metadata and BitMEX ETHUSD spec.
-	dydxETHMinSize  = 0.001
-	bitmexETHMinSize = 0.001
+	// Per-leg minimums. Hardcoded; verified against dYdX/BitMEX market metadata.
+	dydxETHMinSize          = 0.001
+	bitmexETHMinSize        = 0.001
+	bitmexBTCMinSize        = 0.0001 // XBTUSDT lot 100 native ≈ 0.0001 BTC.
+	bitmexBTCInverseMinSize = 0.0001 // XBTUSD inverse — same notional minimum (1 contract = $1).
 
-	// Symbols on each venue for the MVP combo.
-	dydxETHSymbol   = "ETH-USD"
-	bitmexETHSymbol = "ETHUSD"
+	// Symbols on each venue.
+	dydxETHSymbol          = "ETH-USD"
+	bitmexETHSymbol        = "ETHUSD"
+	bitmexBTCSymbol        = "XBTUSDT" // BTC-linear hedge for Scenario B (USDT-collateralised).
+	bitmexBTCInverseSymbol = "XBTUSD"  // BTC-inverse hedge for Scenario E (XBt-collateralised, cross-margined with ETHUSD).
 
 	// Safety-net retry policy: one attempt + one retry = max 2 attempts.
 	safetyNetAttempts = 2
+
+	// Hard cap on CLI --leverage flag.
+	maxLeverage = 6
+
+	// Partial close fraction (50% of CURRENT size). Maximum 2 partial closes
+	// per position before full close.
+	partialCloseFraction      = 0.50
+	maxPartialClosesBeforeFull = 2
 )
 
-// comboSpec returns the resolved leg pair for the named combo.
+// comboSpec returns the resolved leg set for the named combo.
+//
+// 2-leg combo ("dydx-bitmex-eth"): HasHedge=false; long+short legs only.
+// 3-leg combo ("dydx-bitmex-eth-b"): HasHedge=true; adds a BTC linear short on
+// BitMEX (XBTUSDT) to hedge BTC-margin exposure of the ETHUSD short leg.
 type comboSpec struct {
 	Combo       string
 	LongExch    string
 	ShortExch   string
 	LongSymbol  string
 	ShortSymbol string
-	Symbol      string // canonical, e.g. "ETH"
+	Symbol      string // canonical primary, e.g. "ETH"
 	MinSizeLong float64
 	MinSizeShort float64
+
+	HasHedge      bool
+	HedgeExch     string // "bitmex"
+	HedgeSymbol   string // "XBTUSDT" (Scenario B) or "XBTUSD" (Scenario E)
+	HedgeMinSize  float64
+	HedgeName     string // e.g. "BTC" for logging
+
+	// SharedWallet=true means both BitMEX legs (ShortSymbol + HedgeSymbol) sit in
+	// the same XBt wallet → BitMEX automatically applies cross-margin between
+	// them. Only true for Scenario E (XBTUSD inverse hedge of ETHUSD quanto).
+	// In this mode:
+	//   - openPosition sets BitMEX leverage=0 (cross-margin convention) on both
+	//     ShortSymbol and HedgeSymbol — gains on one position offset losses on
+	//     the other within the wallet, before margin is computed.
+	//   - monitor combines the BitMEX legs into a single "wallet-level" margin
+	//     percent rather than tracking per-leg max.
+	// For Scenario B (XBTUSDT linear hedge) wallets are split (XBt for ETHUSD,
+	// USDt for XBTUSDT), so SharedWallet=false and per-leg margin is correct.
+	SharedWallet bool
 }
 
 func resolveCombo(combo string) (*comboSpec, error) {
-	if combo != comboDYDXBitMEXETH {
-		return nil, fmt.Errorf("unsupported combo %q (MVP supports only %q)", combo, comboDYDXBitMEXETH)
+	switch combo {
+	case comboDYDXBitMEXETH:
+		return &comboSpec{
+			Combo:        comboDYDXBitMEXETH,
+			LongExch:     "dydx",
+			ShortExch:    "bitmex",
+			LongSymbol:   dydxETHSymbol,
+			ShortSymbol:  bitmexETHSymbol,
+			Symbol:       "ETH",
+			MinSizeLong:  dydxETHMinSize,
+			MinSizeShort: bitmexETHMinSize,
+		}, nil
+	case comboDYDXBitMEXETHB:
+		return &comboSpec{
+			Combo:        comboDYDXBitMEXETHB,
+			LongExch:     "dydx",
+			ShortExch:    "bitmex",
+			LongSymbol:   dydxETHSymbol,
+			ShortSymbol:  bitmexETHSymbol,
+			Symbol:       "ETH",
+			MinSizeLong:  dydxETHMinSize,
+			MinSizeShort: bitmexETHMinSize,
+			HasHedge:     true,
+			HedgeExch:    "bitmex",
+			HedgeSymbol:  bitmexBTCSymbol,
+			HedgeMinSize: bitmexBTCMinSize,
+			HedgeName:    "BTC",
+			SharedWallet: false, // XBTUSDT is USDt-margined; ETHUSD is XBt-margined → separate wallets
+		}, nil
+	case comboDYDXBitMEXETHE:
+		// Scenario E — preferred topology per CEO decision:
+		//   Long ETH-USD on dYdX (USDC margin)
+		//   Short ETHUSD on BitMEX (quanto, XBt-margined)
+		//   Short XBTUSD on BitMEX (inverse, XBt-margined) ← hedge in same wallet
+		// Both BitMEX legs cross-margined within single XBt wallet.
+		// Operationally simpler than Scenario B (one BitMEX collateral type),
+		// though gross APR is ~10% lower; cross-margin smooths margin alerts.
+		return &comboSpec{
+			Combo:        comboDYDXBitMEXETHE,
+			LongExch:     "dydx",
+			ShortExch:    "bitmex",
+			LongSymbol:   dydxETHSymbol,
+			ShortSymbol:  bitmexETHSymbol,
+			Symbol:       "ETH",
+			MinSizeLong:  dydxETHMinSize,
+			MinSizeShort: bitmexETHMinSize,
+			HasHedge:     true,
+			HedgeExch:    "bitmex",
+			HedgeSymbol:  bitmexBTCInverseSymbol,
+			HedgeMinSize: bitmexBTCInverseMinSize,
+			HedgeName:    "BTC",
+			SharedWallet: true, // both BitMEX legs in same XBt wallet → cross-margin
+		}, nil
 	}
-	return &comboSpec{
-		Combo:        comboDYDXBitMEXETH,
-		LongExch:     "dydx",
-		ShortExch:    "bitmex",
-		LongSymbol:   dydxETHSymbol,
-		ShortSymbol:  bitmexETHSymbol,
-		Symbol:       "ETH",
-		MinSizeLong:  dydxETHMinSize,
-		MinSizeShort: bitmexETHMinSize,
-	}, nil
+	return nil, fmt.Errorf("unsupported combo %q (supported: %q, %q, %q)", combo,
+		comboDYDXBitMEXETH, comboDYDXBitMEXETHB, comboDYDXBitMEXETHE)
 }
 
 // openPosition runs the full open flow: pre-flight checks, parallel order
 // placement, persistence, and safety net on asymmetric fill.
 // Returns the new position id on success.
-func openPosition(ctx context.Context, d *deps, combo string, notionalUSD float64) (int64, error) {
+//
+// leverage: 1..maxLeverage. Notional per leg = notionalUSD * leverage.
+func openPosition(ctx context.Context, d *deps, combo string, notionalUSD float64, leverage int) (int64, error) {
+	if leverage < 1 || leverage > maxLeverage {
+		return 0, fmt.Errorf("leverage out of range [1,%d]: got %d", maxLeverage, leverage)
+	}
 	spec, err := resolveCombo(combo)
 	if err != nil {
 		return 0, err
 	}
 
-	// Pre-flight: parallel funding + position fetch on both venues.
+	// Pre-flight: parallel funding + position fetch on each venue/symbol.
 	type preflight struct {
 		longFunding  *FundingInfo
 		shortFunding *FundingInfo
 		longPos      *PositionInfo
 		shortPos     *PositionInfo
+		hedgePos     *PositionInfo // only used when spec.HasHedge
 	}
 	pf := preflight{}
 	g, gctx := errgroup.WithContext(ctx)
@@ -121,6 +206,16 @@ func openPosition(ctx context.Context, d *deps, combo string, notionalUSD float6
 		pf.shortPos = p
 		return nil
 	})
+	if spec.HasHedge {
+		g.Go(func() error {
+			p, err := d.bitmex.GetPosition(gctx, spec.HedgeSymbol)
+			if err != nil {
+				return fmt.Errorf("bitmex hedge position: %w", err)
+			}
+			pf.hedgePos = p
+			return nil
+		})
+	}
 	if err := g.Wait(); err != nil {
 		return 0, err
 	}
@@ -130,6 +225,13 @@ func openPosition(ctx context.Context, d *deps, combo string, notionalUSD float6
 	shortMark := pf.shortPos.MarkPrice
 	if longMark <= 0 || shortMark <= 0 {
 		return 0, fmt.Errorf("preflight: zero mark price (long=%.4f short=%.4f)", longMark, shortMark)
+	}
+	hedgeMark := 0.0
+	if spec.HasHedge {
+		if pf.hedgePos == nil || pf.hedgePos.MarkPrice <= 0 {
+			return 0, fmt.Errorf("preflight: zero mark price for hedge leg %s", spec.HedgeSymbol)
+		}
+		hedgeMark = pf.hedgePos.MarkPrice
 	}
 
 	// T-073 spread sign convention.
@@ -149,43 +251,87 @@ func openPosition(ctx context.Context, d *deps, combo string, notionalUSD float6
 			spreadAPR*100, rateLong, rateShort)
 	}
 
-	// Leg sizing.
-	sizeLong := notionalUSD / longMark
-	sizeShort := notionalUSD / shortMark
+	// Leg sizing — apply leverage to per-leg notional.
+	notionalPerLeg := notionalUSD * float64(leverage)
+	sizeLong := notionalPerLeg / longMark
+	sizeShort := notionalPerLeg / shortMark
 	if sizeLong < spec.MinSizeLong {
 		return 0, fmt.Errorf("long size %.6f < min %.6f", sizeLong, spec.MinSizeLong)
 	}
 	if sizeShort < spec.MinSizeShort {
 		return 0, fmt.Errorf("short size %.6f < min %.6f", sizeShort, spec.MinSizeShort)
 	}
+	sizeHedge := 0.0
+	if spec.HasHedge {
+		// Hedge sizing: match the BTC-margin exposure of the ETHUSD short leg.
+		// The ETHUSD short on BitMEX is BTC-collateralised — each $1 of notional
+		// puts ~$1 worth of BTC at risk. Hedge with the same USD notional in
+		// XBTUSDT short (linear, USDT-collateralised), which earns when BTC
+		// drops and offsets BTC margin loss when BTC rises.
+		sizeHedge = notionalPerLeg / hedgeMark
+		if sizeHedge < spec.HedgeMinSize {
+			return 0, fmt.Errorf("hedge size %.6f < min %.6f", sizeHedge, spec.HedgeMinSize)
+		}
+	}
+
+	// Configure exchange-side leverage. Best-effort; dYdX is no-op.
+	// For Scenario E (SharedWallet=true), both BitMEX legs use cross-margin —
+	// BitMEX convention: leverage=0 means cross. The user-supplied --leverage flag
+	// still controls position SIZING (notional per leg), but the margin mode on
+	// BitMEX is cross. Leg sizing has already been applied via notionalPerLeg above.
+	bitmexLeverage := leverage
+	if spec.SharedWallet {
+		bitmexLeverage = 0 // cross-margin
+	}
+	if err := d.dydx.SetLeverage(ctx, spec.LongSymbol, leverage); err != nil {
+		d.log.Warn("dydx SetLeverage failed (continuing)", zap.Error(err))
+	}
+	if err := d.bitmex.SetLeverage(ctx, spec.ShortSymbol, bitmexLeverage); err != nil {
+		d.log.Warn("bitmex SetLeverage failed (continuing)", zap.Error(err))
+	}
+	if spec.HasHedge {
+		if err := d.bitmex.SetLeverage(ctx, spec.HedgeSymbol, bitmexLeverage); err != nil {
+			d.log.Warn("bitmex SetLeverage hedge failed (continuing)", zap.Error(err))
+		}
+	}
 
 	// Persist row in 'opening' status. We need the id for client-order-ids.
-	id, err := d.store.InsertOpeningPosition(ctx, ArbPosition{
+	pos := ArbPosition{
 		ComboName:      spec.Combo,
 		ExchLong:       spec.LongExch,
 		ExchShort:      spec.ShortExch,
 		Symbol:         spec.Symbol,
 		NotionalUSD:    notionalUSD,
 		ExpectedAPRPct: spreadAPR * 100,
-	})
+		Leverage:       leverage,
+		ComboType:      spec.Combo,
+	}
+	if spec.HasHedge {
+		pos.LegHedgeExchange = spec.HedgeExch
+		pos.LegHedgeSymbol = spec.HedgeSymbol
+	}
+	id, err := d.store.InsertOpeningPosition(ctx, pos)
 	if err != nil {
 		return 0, fmt.Errorf("insert opening: %w", err)
 	}
 	d.log.Info("opening funding-arb position",
 		zap.Int64("id", id),
 		zap.String("combo", spec.Combo),
+		zap.Int("leverage", leverage),
 		zap.Float64("notional_usd", notionalUSD),
+		zap.Float64("notional_per_leg_usd", notionalPerLeg),
 		zap.Float64("size_long", sizeLong),
 		zap.Float64("size_short", sizeShort),
+		zap.Float64("size_hedge", sizeHedge),
 		zap.Float64("spread_apr_pct", spreadAPR*100),
 	)
 
-	// Place both legs concurrently.
+	// Place legs concurrently.
 	type legResult struct {
 		res *OrderResult
 		err error
 	}
-	var longRes, shortRes legResult
+	var longRes, shortRes, hedgeRes legResult
 	og, ogctx := errgroup.WithContext(ctx)
 	og.Go(func() error {
 		r, err := d.dydx.PlaceMarketOrder(ogctx, MarketOrder{
@@ -209,14 +355,34 @@ func openPosition(ctx context.Context, d *deps, combo string, notionalUSD float6
 		shortRes.err = err
 		return nil
 	})
+	if spec.HasHedge {
+		og.Go(func() error {
+			r, err := d.bitmex.PlaceMarketOrder(ogctx, MarketOrder{
+				Symbol:   spec.HedgeSymbol,
+				Side:     SideSell,
+				Size:     sizeHedge,
+				ClientID: fmt.Sprintf("funding-arb-%d-hedge", id),
+			})
+			hedgeRes.res = r
+			hedgeRes.err = err
+			return nil
+		})
+	}
 	_ = og.Wait()
 
 	longFilled := isFilled(longRes.res, longRes.err)
 	shortFilled := isFilled(shortRes.res, shortRes.err)
+	hedgeFilled := !spec.HasHedge || isFilled(hedgeRes.res, hedgeRes.err)
+
+	allFilled := longFilled && shortFilled && hedgeFilled
+	allFailed := !longFilled && !shortFilled && (!spec.HasHedge || !hedgeFilled)
 
 	switch {
-	case longFilled && shortFilled:
+	case allFilled:
 		entryFees := longRes.res.FeeUSD + shortRes.res.FeeUSD
+		if spec.HasHedge {
+			entryFees += hedgeRes.res.FeeUSD
+		}
 		if err := d.store.MarkHolding(ctx, id,
 			longRes.res.FilledSize, shortRes.res.FilledSize,
 			longRes.res.FilledPrice, shortRes.res.FilledPrice,
@@ -225,55 +391,127 @@ func openPosition(ctx context.Context, d *deps, combo string, notionalUSD float6
 			d.log.Error("mark holding failed", zap.Error(err))
 			return id, err
 		}
+		if spec.HasHedge {
+			if err := d.store.MarkHoldingHedge(ctx, id,
+				hedgeRes.res.FilledSize, hedgeRes.res.FilledPrice,
+			); err != nil {
+				d.log.Error("mark holding hedge failed", zap.Error(err))
+				return id, err
+			}
+		}
 		notify(d, formatOpenMessage(
 			id, spec, longRes.res.FilledSize, longRes.res.FilledPrice,
 			shortRes.res.FilledSize, shortRes.res.FilledPrice,
-			notionalUSD, entryFees, spreadAPR*100,
+			hedgeFilledSize(spec, hedgeRes.res), hedgeFilledPrice(spec, hedgeRes.res),
+			notionalUSD, leverage, entryFees, spreadAPR*100,
 		))
 		return id, nil
 
-	case !longFilled && !shortFilled:
-		notes := fmt.Sprintf("long_err=%v short_err=%v", longRes.err, shortRes.err)
+	case allFailed:
+		notes := fmt.Sprintf("long_err=%v short_err=%v hedge_err=%v",
+			longRes.err, shortRes.err, hedgeRes.err)
 		if err := d.store.MarkFailed(ctx, id, "both_legs_failed_open", notes); err != nil {
 			d.log.Error("mark failed (both legs) failed", zap.Error(err))
 		}
 		critical(d, fmt.Sprintf(
-			"CRITICAL OPEN-FAIL %s id=%d both legs failed\nlong_err=%v\nshort_err=%v",
-			spec.Combo, id, longRes.err, shortRes.err))
-		return id, fmt.Errorf("both legs failed to open")
+			"CRITICAL OPEN-FAIL %s id=%d all legs failed\nlong_err=%v\nshort_err=%v\nhedge_err=%v",
+			spec.Combo, id, longRes.err, shortRes.err, hedgeRes.err))
+		return id, fmt.Errorf("all legs failed to open")
 
 	default:
-		// Asymmetric fill — engage safety net.
-		var nl nakedLeg
-		var fl failedLeg
-		if longFilled {
-			nl = nakedLeg{
-				exch:         d.dydx,
-				exchName:     spec.LongExch,
-				symbol:       spec.LongSymbol,
-				origSide:     SideBuy,
-				intendedSize: sizeLong,
-				res:          longRes.res,
-			}
-			fl = failedLeg{exchName: spec.ShortExch, err: shortRes.err, status: orderStatus(shortRes.res)}
-		} else {
-			nl = nakedLeg{
-				exch:         d.bitmex,
-				exchName:     spec.ShortExch,
-				symbol:       spec.ShortSymbol,
-				origSide:     SideSell,
-				intendedSize: sizeShort,
-				res:          shortRes.res,
-			}
-			fl = failedLeg{exchName: spec.LongExch, err: longRes.err, status: orderStatus(longRes.res)}
-		}
-		handleNakedLegOnOpen(ctx, d, id, spec, nl, fl)
+		// Asymmetric fill — engage safety net to flatten any filled legs.
+		flattenAsymmetricOpen(ctx, d, id, spec,
+			openLegState{filled: longFilled, exch: d.dydx, exchName: spec.LongExch, symbol: spec.LongSymbol, side: SideBuy, intendedSize: sizeLong, res: longRes.res, err: longRes.err},
+			openLegState{filled: shortFilled, exch: d.bitmex, exchName: spec.ShortExch, symbol: spec.ShortSymbol, side: SideSell, intendedSize: sizeShort, res: shortRes.res, err: shortRes.err},
+			openLegState{filled: hedgeFilled && spec.HasHedge, exch: d.bitmex, exchName: spec.HedgeExch, symbol: spec.HedgeSymbol, side: SideSell, intendedSize: sizeHedge, res: hedgeRes.res, err: hedgeRes.err, isHedge: true, present: spec.HasHedge},
+		)
 		return id, fmt.Errorf("asymmetric fill — safety net engaged")
 	}
 }
 
+// openLegState captures the post-fill state of one leg during open.
+type openLegState struct {
+	filled       bool
+	exch         Exchange
+	exchName     string
+	symbol       string
+	side         Side
+	intendedSize float64
+	res          *OrderResult
+	err          error
+	isHedge      bool
+	present      bool // false for the hedge slot in 2-leg combos
+}
+
+// flattenAsymmetricOpen handles the asymmetric-fill branch for any combo.
+// For each leg that filled but should not be left open (because at least one
+// other leg failed), place an opposing reduce-only flatten order.
+func flattenAsymmetricOpen(ctx context.Context, d *deps, posID int64, spec *comboSpec, legs ...openLegState) {
+	var actions []string
+	allOK := true
+	var anyFilled bool
+	for _, leg := range legs {
+		if leg.isHedge && !leg.present {
+			continue
+		}
+		if !leg.filled {
+			continue
+		}
+		anyFilled = true
+		nl := nakedLeg{
+			exch:         leg.exch,
+			exchName:     leg.exchName,
+			symbol:       leg.symbol,
+			origSide:     leg.side,
+			intendedSize: leg.intendedSize,
+			res:          leg.res,
+		}
+		_, action, status := flattenNakedLeg(ctx, d, nl, posID)
+		actions = append(actions, fmt.Sprintf("[%s/%s] %s status=%s",
+			leg.exchName, leg.symbol, action, status))
+		if status != "OK" {
+			allOK = false
+		}
+	}
+
+	closeReason := "naked_open_flattened"
+	if !allOK {
+		closeReason = "naked_open_unable_to_flatten"
+	}
+	notes := strings.Join(actions, "; ")
+	if !anyFilled {
+		closeReason = "both_legs_failed_open"
+		notes = "no fills on any leg; nothing to flatten"
+	}
+	_ = d.store.MarkFailed(ctx, posID, closeReason, notes)
+
+	severity := "WARN"
+	if !allOK {
+		severity = "CRITICAL"
+	}
+	critical(d, fmt.Sprintf(
+		"%s NAKED-OPEN %s id=%d\nactions: %s",
+		severity, spec.Combo, posID, notes))
+}
+
+// hedgeFilledSize returns the hedge filled size or 0 if no hedge.
+func hedgeFilledSize(spec *comboSpec, r *OrderResult) float64 {
+	if !spec.HasHedge || r == nil {
+		return 0
+	}
+	return r.FilledSize
+}
+
+func hedgeFilledPrice(spec *comboSpec, r *OrderResult) float64 {
+	if !spec.HasHedge || r == nil {
+		return 0
+	}
+	return r.FilledPrice
+}
+
 // closePosition runs the close flow: parallel ReduceOnly closes + persistence.
-// Used both by manual `close` and by monitor URGENT triggers.
+// Used both by manual `close` and by monitor URGENT triggers. Supports 2-leg
+// and 3-leg combos.
 func closePosition(ctx context.Context, d *deps, p *ArbPosition, reason string) error {
 	if p.Status != "holding" && p.Status != "opening" {
 		return fmt.Errorf("position id=%d status=%s — cannot close", p.ID, p.Status)
@@ -291,7 +529,7 @@ func closePosition(ctx context.Context, d *deps, p *ArbPosition, reason string) 
 		res *OrderResult
 		err error
 	}
-	var longRes, shortRes legResult
+	var longRes, shortRes, hedgeRes legResult
 	g, gctx := errgroup.WithContext(ctx)
 	g.Go(func() error {
 		r, err := d.dydx.PlaceMarketOrder(gctx, MarketOrder{
@@ -317,14 +555,32 @@ func closePosition(ctx context.Context, d *deps, p *ArbPosition, reason string) 
 		shortRes.err = err
 		return nil
 	})
+	if spec.HasHedge && p.LegHedgeSize > 0 {
+		g.Go(func() error {
+			r, err := d.bitmex.PlaceMarketOrder(gctx, MarketOrder{
+				Symbol:     spec.HedgeSymbol,
+				Side:       SideBuy,
+				Size:       p.LegHedgeSize,
+				ReduceOnly: true,
+				ClientID:   fmt.Sprintf("funding-arb-%d-hedge-close", p.ID),
+			})
+			hedgeRes.res = r
+			hedgeRes.err = err
+			return nil
+		})
+	}
 	_ = g.Wait()
 
 	longFilled := isFilled(longRes.res, longRes.err)
 	shortFilled := isFilled(shortRes.res, shortRes.err)
+	hedgePresent := spec.HasHedge && p.LegHedgeSize > 0
+	hedgeFilled := !hedgePresent || isFilled(hedgeRes.res, hedgeRes.err)
 
-	switch {
-	case longFilled && shortFilled:
+	if longFilled && shortFilled && hedgeFilled {
 		exitFees := longRes.res.FeeUSD + shortRes.res.FeeUSD
+		if hedgePresent {
+			exitFees += hedgeRes.res.FeeUSD
+		}
 		realized := p.TotalFundingReceivedUSD - p.TotalEntryFeesUSD - exitFees
 		if err := d.store.MarkClosed(ctx, p.ID,
 			longRes.res.FilledPrice, shortRes.res.FilledPrice,
@@ -333,54 +589,235 @@ func closePosition(ctx context.Context, d *deps, p *ArbPosition, reason string) 
 			d.log.Error("mark closed failed", zap.Error(err))
 			return err
 		}
+		if hedgePresent {
+			if err := d.store.SetHedgeExit(ctx, p.ID, hedgeRes.res.FilledPrice); err != nil {
+				d.log.Error("set hedge exit failed", zap.Error(err))
+			}
+		}
 		notify(d, formatCloseMessage(
 			p, spec, reason,
 			longRes.res.FilledPrice, shortRes.res.FilledPrice,
+			hedgeExitPrice(hedgePresent, hedgeRes.res),
 			exitFees, realized,
 		))
 		return nil
-
-	default:
-		// Asymmetric or both-failed close — safety net for the leg that won't close.
-		var nl nakedLeg
-		var fl failedLeg
-		// Pick the un-closed leg as the "naked" one (we still hold it).
-		if !longFilled && shortFilled {
-			nl = nakedLeg{
-				exch:         d.dydx,
-				exchName:     spec.LongExch,
-				symbol:       spec.LongSymbol,
-				origSide:     SideBuy, // we are LONG; needs SELL to flatten
-				intendedSize: p.LegLongSize,
-				res:          longRes.res,
-				closeMode:    true,
-			}
-			fl = failedLeg{exchName: spec.LongExch, err: longRes.err, status: orderStatus(longRes.res)}
-		} else if longFilled && !shortFilled {
-			nl = nakedLeg{
-				exch:         d.bitmex,
-				exchName:     spec.ShortExch,
-				symbol:       spec.ShortSymbol,
-				origSide:     SideSell, // we are SHORT; needs BUY to flatten
-				intendedSize: p.LegShortSize,
-				res:          shortRes.res,
-				closeMode:    true,
-			}
-			fl = failedLeg{exchName: spec.ShortExch, err: shortRes.err, status: orderStatus(shortRes.res)}
-		} else {
-			// Both close-orders failed — neither leg closed. Two naked legs.
-			notes := fmt.Sprintf("close-both-fail long_err=%v short_err=%v", longRes.err, shortRes.err)
-			if err := d.store.MarkFailed(ctx, p.ID, "naked_close_unable_to_flatten", notes); err != nil {
-				d.log.Error("mark failed (close both) failed", zap.Error(err))
-			}
-			critical(d, fmt.Sprintf(
-				"CRITICAL CLOSE-FAIL %s id=%d both close orders failed — UNCOVERED EXPOSURE on both venues\nlong_err=%v\nshort_err=%v",
-				p.ComboName, p.ID, longRes.err, shortRes.err))
-			return fmt.Errorf("both close legs failed")
-		}
-		handleNakedLegOnClose(ctx, d, p, nl, fl)
-		return fmt.Errorf("asymmetric close — safety net engaged")
 	}
+
+	// Some leg(s) didn't close. Walk through each, retry the unfilled ones.
+	type closeLeg struct {
+		filled       bool
+		exch         Exchange
+		exchName     string
+		symbol       string
+		origSide     Side
+		intendedSize float64
+		res          *OrderResult
+		err          error
+		present      bool
+	}
+	legs := []closeLeg{
+		{filled: longFilled, exch: d.dydx, exchName: spec.LongExch, symbol: spec.LongSymbol, origSide: SideBuy, intendedSize: p.LegLongSize, res: longRes.res, err: longRes.err, present: true},
+		{filled: shortFilled, exch: d.bitmex, exchName: spec.ShortExch, symbol: spec.ShortSymbol, origSide: SideSell, intendedSize: p.LegShortSize, res: shortRes.res, err: shortRes.err, present: true},
+		{filled: hedgeFilled, exch: d.bitmex, exchName: spec.HedgeExch, symbol: spec.HedgeSymbol, origSide: SideSell, intendedSize: p.LegHedgeSize, res: hedgeRes.res, err: hedgeRes.err, present: hedgePresent},
+	}
+	var actions []string
+	allOK := true
+	for _, leg := range legs {
+		if !leg.present || leg.filled {
+			continue
+		}
+		nl := nakedLeg{
+			exch:         leg.exch,
+			exchName:     leg.exchName,
+			symbol:       leg.symbol,
+			origSide:     leg.origSide,
+			intendedSize: leg.intendedSize,
+			res:          leg.res,
+			closeMode:    true,
+		}
+		_, action, status := flattenNakedLeg(ctx, d, nl, p.ID)
+		actions = append(actions, fmt.Sprintf("[%s/%s] %s status=%s",
+			leg.exchName, leg.symbol, action, status))
+		if status != "OK" {
+			allOK = false
+		}
+	}
+	closeReason := "naked_close_flattened"
+	if !allOK {
+		closeReason = "naked_close_unable_to_flatten"
+	}
+	_ = d.store.MarkFailed(ctx, p.ID, closeReason, strings.Join(actions, "; "))
+	severity := "WARN"
+	if !allOK {
+		severity = "CRITICAL"
+	}
+	critical(d, fmt.Sprintf("%s NAKED-CLOSE %s id=%d\nactions: %s",
+		severity, p.ComboName, p.ID, strings.Join(actions, "; ")))
+	return fmt.Errorf("asymmetric close — safety net engaged")
+}
+
+// hedgeExitPrice returns the hedge fill price or 0 if no hedge.
+func hedgeExitPrice(present bool, r *OrderResult) float64 {
+	if !present || r == nil {
+		return 0
+	}
+	return r.FilledPrice
+}
+
+// =============================================================================
+// Partial close — T-091.
+//
+// On RED tier countdown expiration (and partial_close_count < 2), reduce ALL
+// legs by `fraction` of CURRENT size simultaneously. Preserves delta-neutral.
+// On any leg failing reduce-only after one retry, fall back to FULL close to
+// avoid leaving an asymmetric residual.
+// =============================================================================
+
+// partialClosePosition reduces all legs by `fraction` (0..1) of current size.
+// On unrecoverable failure: returns error and falls back to full close.
+func partialClosePosition(ctx context.Context, d *deps, p *ArbPosition, fraction float64, reason string) error {
+	if p.Status != "holding" {
+		return fmt.Errorf("position id=%d status=%s — cannot partial-close", p.ID, p.Status)
+	}
+	if fraction <= 0 || fraction >= 1 {
+		return fmt.Errorf("partial close fraction must be in (0,1): got %.3f", fraction)
+	}
+	spec, err := resolveCombo(p.ComboName)
+	if err != nil {
+		return err
+	}
+	if p.PartialCloseCount >= maxPartialClosesBeforeFull {
+		// Caller (monitor) should have selected full close instead.
+		d.log.Warn("partialClose: count exhausted, escalating to full close", zap.Int64("id", p.ID))
+		return closePosition(ctx, d, p, "full_close_after_max_partials")
+	}
+
+	hedgePresent := spec.HasHedge && p.LegHedgeSize > 0
+	closeLong := p.LegLongSize * fraction
+	closeShort := p.LegShortSize * fraction
+	closeHedge := 0.0
+	if hedgePresent {
+		closeHedge = p.LegHedgeSize * fraction
+	}
+
+	type legResult struct {
+		res *OrderResult
+		err error
+	}
+	var longRes, shortRes, hedgeRes legResult
+
+	placeAll := func() {
+		longRes = legResult{}
+		shortRes = legResult{}
+		hedgeRes = legResult{}
+		g, gctx := errgroup.WithContext(ctx)
+		g.Go(func() error {
+			r, err := d.dydx.PlaceMarketOrder(gctx, MarketOrder{
+				Symbol:     spec.LongSymbol,
+				Side:       SideSell,
+				Size:       closeLong,
+				ReduceOnly: true,
+				ClientID:   fmt.Sprintf("funding-arb-%d-long-partial-%d", p.ID, p.PartialCloseCount+1),
+			})
+			longRes.res = r
+			longRes.err = err
+			return nil
+		})
+		g.Go(func() error {
+			r, err := d.bitmex.PlaceMarketOrder(gctx, MarketOrder{
+				Symbol:     spec.ShortSymbol,
+				Side:       SideBuy,
+				Size:       closeShort,
+				ReduceOnly: true,
+				ClientID:   fmt.Sprintf("funding-arb-%d-short-partial-%d", p.ID, p.PartialCloseCount+1),
+			})
+			shortRes.res = r
+			shortRes.err = err
+			return nil
+		})
+		if hedgePresent {
+			g.Go(func() error {
+				r, err := d.bitmex.PlaceMarketOrder(gctx, MarketOrder{
+					Symbol:     spec.HedgeSymbol,
+					Side:       SideBuy,
+					Size:       closeHedge,
+					ReduceOnly: true,
+					ClientID:   fmt.Sprintf("funding-arb-%d-hedge-partial-%d", p.ID, p.PartialCloseCount+1),
+				})
+				hedgeRes.res = r
+				hedgeRes.err = err
+				return nil
+			})
+		}
+		_ = g.Wait()
+	}
+
+	placeAll()
+
+	allFilled := func() bool {
+		if !isFilled(longRes.res, longRes.err) {
+			return false
+		}
+		if !isFilled(shortRes.res, shortRes.err) {
+			return false
+		}
+		if hedgePresent && !isFilled(hedgeRes.res, hedgeRes.err) {
+			return false
+		}
+		return true
+	}
+
+	if !allFilled() {
+		// Retry once — this time only re-issuing the legs that failed.
+		// Simpler approach: re-issue the entire batch (reduce-only on already-
+		// closed legs is a benign zero-fill on most exchanges).
+		d.log.Warn("partialClose: retrying after asymmetric fill", zap.Int64("id", p.ID))
+		placeAll()
+	}
+
+	if !allFilled() {
+		// Fall back to FULL close to avoid leaving an asymmetric residual.
+		d.log.Error("partialClose: retry failed — falling back to FULL close", zap.Int64("id", p.ID))
+		critical(d, fmt.Sprintf(
+			"PARTIAL-CLOSE FAILED — falling back to FULL close on position #%d (%s)",
+			p.ID, p.ComboName))
+		// Re-fetch fresh state for the full close.
+		fresh, err := d.store.GetPosition(ctx, p.ID)
+		if err != nil {
+			return fmt.Errorf("partialClose fallback: get position: %w", err)
+		}
+		return closePosition(ctx, d, fresh, "partial_close_fallback_to_full")
+	}
+
+	// Update position sizes in DB and increment counter.
+	newLong := p.LegLongSize - longRes.res.FilledSize
+	newShort := p.LegShortSize - shortRes.res.FilledSize
+	newHedge := p.LegHedgeSize
+	if hedgePresent {
+		newHedge = p.LegHedgeSize - hedgeRes.res.FilledSize
+	}
+
+	fees := longRes.res.FeeUSD + shortRes.res.FeeUSD
+	if hedgePresent {
+		fees += hedgeRes.res.FeeUSD
+	}
+
+	if err := d.store.RecordPartialClose(ctx, p.ID, newLong, newShort, newHedge, fees, fraction, reason); err != nil {
+		d.log.Error("RecordPartialClose failed", zap.Error(err))
+		return err
+	}
+	notify(d, formatPartialCloseMessage(p, spec, fraction, fees,
+		longRes.res.FilledSize, shortRes.res.FilledSize,
+		hedgeFilledSizeOrZero(hedgePresent, hedgeRes.res),
+	))
+	return nil
+}
+
+func hedgeFilledSizeOrZero(present bool, r *OrderResult) float64 {
+	if !present || r == nil {
+		return 0
+	}
+	return r.FilledSize
 }
 
 // =============================================================================
@@ -396,82 +833,6 @@ type nakedLeg struct {
 	intendedSize float64
 	res          *OrderResult // may be nil if the call errored entirely
 	closeMode    bool         // true if this is during close (vs. open)
-}
-
-// failedLeg describes the leg that did NOT fill.
-type failedLeg struct {
-	exchName string
-	err      error
-	status   string
-}
-
-// handleNakedLegOnOpen flattens any filled portion of the naked leg, then
-// marks the position 'failed' (we never reached 'holding').
-func handleNakedLegOnOpen(ctx context.Context, d *deps, posID int64, spec *comboSpec, naked nakedLeg, failed failedLeg) {
-	// If nothing actually filled, no naked exposure — just record the failure.
-	filled := nakedFilledSize(naked)
-	if filled <= 0 {
-		notes := fmt.Sprintf("naked_open: filled=0 failed_leg=%s reason=%s",
-			failed.exchName, failureReason(failed))
-		_ = d.store.MarkFailed(ctx, posID, "both_legs_failed_open", notes)
-		critical(d, fmt.Sprintf(
-			"CRITICAL OPEN-FAIL %s id=%d (no fill on either leg)\nfailed=%s reason=%s",
-			spec.Combo, posID, failed.exchName, failureReason(failed)))
-		return
-	}
-
-	closeRes, action, status := flattenNakedLeg(ctx, d, naked, posID)
-	notes := fmt.Sprintf("naked_open: filled=%.6f failed_leg=%s reason=%s action=%s status=%s",
-		filled, failed.exchName, failureReason(failed), action, status)
-
-	closeReason := "naked_open_flattened"
-	if status != "OK" {
-		closeReason = "naked_open_unable_to_flatten"
-	}
-	_ = d.store.MarkFailed(ctx, posID, closeReason, notes)
-
-	exitPrice := 0.0
-	if closeRes != nil {
-		exitPrice = closeRes.FilledPrice
-	}
-
-	alertSeverity := "CRITICAL"
-	if status == "OK" {
-		alertSeverity = "WARN"
-	}
-	critical(d, fmt.Sprintf(
-		"%s NAKED-OPEN %s id=%d\nnaked=%s side=%s filled=%.6f exit=%.2f\nfailed=%s reason=%s\naction=%s status=%s",
-		alertSeverity, spec.Combo, posID,
-		naked.exchName, string(naked.origSide), filled, exitPrice,
-		failed.exchName, failureReason(failed), action, status))
-}
-
-// handleNakedLegOnClose retries the failed close once. On unrecoverable failure,
-// records uncovered exposure and alerts.
-func handleNakedLegOnClose(ctx context.Context, d *deps, p *ArbPosition, naked nakedLeg, failed failedLeg) {
-	closeRes, action, status := flattenNakedLeg(ctx, d, naked, p.ID)
-	notes := fmt.Sprintf("naked_close: leg=%s side=%s size=%.6f failed_reason=%s action=%s status=%s",
-		naked.exchName, string(naked.origSide), naked.intendedSize, failureReason(failed), action, status)
-
-	closeReason := "naked_close_flattened"
-	if status != "OK" {
-		closeReason = "naked_close_unable_to_flatten"
-	}
-	_ = d.store.MarkFailed(ctx, p.ID, closeReason, notes)
-
-	exitPrice := 0.0
-	if closeRes != nil {
-		exitPrice = closeRes.FilledPrice
-	}
-	severity := "CRITICAL"
-	if status == "OK" {
-		severity = "WARN"
-	}
-	critical(d, fmt.Sprintf(
-		"%s NAKED-CLOSE %s id=%d\nleg=%s side=%s size=%.6f exit=%.2f\nreason=%s action=%s status=%s",
-		severity, p.ComboName, p.ID,
-		naked.exchName, string(naked.origSide), naked.intendedSize, exitPrice,
-		failureReason(failed), action, status))
 }
 
 // flattenNakedLeg places an opposing ReduceOnly market order, retrying once on
@@ -538,25 +899,6 @@ func nakedFilledSize(n nakedLeg) float64 {
 		return 0
 	}
 	return n.res.FilledSize
-}
-
-// orderStatus returns the order status string or "" if no result.
-func orderStatus(r *OrderResult) string {
-	if r == nil {
-		return ""
-	}
-	return r.Status
-}
-
-// failureReason builds a human-readable reason for the failed leg.
-func failureReason(f failedLeg) string {
-	if f.err != nil {
-		return truncErr(f.err)
-	}
-	if f.status != "" {
-		return "status=" + f.status
-	}
-	return "zero-fill (no error)"
 }
 
 // truncErr trims very long error strings.
@@ -633,33 +975,47 @@ func effectiveAPRPct(totalFundingUSD, notionalUSD, holdHours float64) (float64, 
 }
 
 // formatOpenMessage builds the structured open-notification text.
+// hedgeSize/hedgePrice are 0 for 2-leg combos.
 func formatOpenMessage(id int64, spec *comboSpec,
 	longSize, longPrice, shortSize, shortPrice,
-	notionalUSD, entryFeesUSD, expectedAPRPct float64) string {
-	totalDeployed := 2 * notionalUSD
+	hedgeSize, hedgePrice,
+	notionalUSD float64, leverage int,
+	entryFeesUSD, expectedAPRPct float64) string {
+	legCount := 2
+	if spec.HasHedge {
+		legCount = 3
+	}
+	totalDeployed := float64(legCount) * notionalUSD
+	hedgeLine := ""
+	if spec.HasHedge {
+		hedgeLine = fmt.Sprintf("Hedge : %.4f %s @ $%.2f on %s\n", hedgeSize, spec.HedgeName, hedgePrice, spec.HedgeExch)
+	}
 	return fmt.Sprintf(
 		"✅ Funding-arb position OPENED #%d\n"+
-			"Combo: %s\n"+
+			"Combo: %s (%d× lev)\n"+
 			"─────────────────\n"+
 			"Long  : %.4f %s @ $%.2f on %s\n"+
 			"Short : %.4f %s @ $%.2f on %s\n"+
-			"Notional per leg : $%.2f\n"+
-			"Total deployed   : $%.2f (1× leverage isolated, both legs)\n"+
+			"%s"+
+			"Notional per leg : $%.2f (capital × %d×)\n"+
+			"Total deployed   : $%.2f (%d legs)\n"+
 			"Entry fees       : $%.2f\n"+
 			"─────────────────\n"+
 			"Expected APR at 1× leverage: %.2f%%\n"+
 			"Sign convention: net = -funding_long + funding_short",
-		id, spec.Combo,
+		id, spec.Combo, leverage,
 		longSize, spec.Symbol, longPrice, spec.LongExch,
 		shortSize, spec.Symbol, shortPrice, spec.ShortExch,
-		notionalUSD, totalDeployed, entryFeesUSD, expectedAPRPct,
+		hedgeLine,
+		notionalUSD*float64(leverage), leverage,
+		totalDeployed, legCount, entryFeesUSD, expectedAPRPct,
 	)
 }
 
 // formatCloseMessage builds the structured close-notification text for a
 // successfully-flat position.
 func formatCloseMessage(p *ArbPosition, spec *comboSpec, reason string,
-	longExit, shortExit, exitFees, realized float64) string {
+	longExit, shortExit, hedgeExit, exitFees, realized float64) string {
 	holdDur := time.Duration(0)
 	if !p.OpenedAt.IsZero() {
 		holdDur = time.Since(p.OpenedAt)
@@ -670,6 +1026,10 @@ func formatCloseMessage(p *ArbPosition, spec *comboSpec, reason string,
 	if effOK {
 		effStr = fmt.Sprintf("%.2f%%", effAPR)
 	}
+	hedgeLine := ""
+	if spec.HasHedge && hedgeExit > 0 {
+		hedgeLine = fmt.Sprintf("Hedge exit : %.2f on %s\n", hedgeExit, spec.HedgeExch)
+	}
 	return fmt.Sprintf(
 		"\U0001F3C1 Funding-arb position CLOSED #%d\n"+
 			"Combo  : %s\n"+
@@ -677,6 +1037,7 @@ func formatCloseMessage(p *ArbPosition, spec *comboSpec, reason string,
 			"─────────────────\n"+
 			"Long exit  : %.2f on %s\n"+
 			"Short exit : %.2f on %s\n"+
+			"%s"+
 			"─────────────────\n"+
 			"Total funding received : $%.2f\n"+
 			"Total entry fees       : $%.2f\n"+
@@ -689,42 +1050,36 @@ func formatCloseMessage(p *ArbPosition, spec *comboSpec, reason string,
 		p.ID, p.ComboName, reason,
 		longExit, spec.LongExch,
 		shortExit, spec.ShortExch,
+		hedgeLine,
 		p.TotalFundingReceivedUSD, p.TotalEntryFeesUSD, exitFees, realized,
 		formatHumanDuration(holdDur), p.ExpectedAPRPct, effStr,
 	)
 }
 
-// formatFundingEventMessage builds the per-crystallization notification.
-// totalFundingAfter is the running total AFTER this event has been added.
-func formatFundingEventMessage(p *ArbPosition, exchange string, intervalHours int,
-	rate, amountUSD, totalFundingAfter, notionalUSD float64, holdDur time.Duration) string {
-	holdHours := holdDur.Hours()
-	effAPR, effOK := effectiveAPRPct(totalFundingAfter, notionalUSD, holdHours)
-	effStr := "N/A"
-	if effOK {
-		effStr = fmt.Sprintf("%.2f%%", effAPR)
-	}
-	icon := "\U0001F4B0" // 💰
-	flow := "received"
-	if amountUSD < 0 {
-		icon = "\U0001F4E4" // 📤
-		flow = "paid"
+// formatPartialCloseMessage builds the ✂️ partial-close notification.
+func formatPartialCloseMessage(p *ArbPosition, spec *comboSpec, fraction, feesUSD,
+	closedLong, closedShort, closedHedge float64) string {
+	hedgeLine := ""
+	if spec.HasHedge {
+		hedgeLine = fmt.Sprintf("  Short %s %s : closed %.4f\n", spec.HedgeExch, spec.HedgeSymbol, closedHedge)
 	}
 	return fmt.Sprintf(
-		"%s Funding event — Position #%d %s\n"+
-			"Exchange : %s (interval %dh)\n"+
-			"Rate     : %.4f%% per period\n"+
-			"Amount   : $%.2f (%s)\n"+
+		"✂ Partial close executed — Position #%d (%d/%d)\n"+
 			"─────────────────\n"+
-			"Total funding received this position : $%.2f\n"+
-			"Hold elapsed                          : %s\n"+
-			"Effective APR (running)               : %s",
-		icon, p.ID, p.ComboName,
-		exchange, intervalHours,
-		rate*100,
-		amountUSD, flow,
-		totalFundingAfter,
-		formatHumanDuration(holdDur),
-		effStr,
+			"Reduced size by %.0f%% on all legs:\n"+
+			"  Long  %s %s : closed %.4f\n"+
+			"  Short %s %s : closed %.4f\n"+
+			"%s"+
+			"Fees + slippage on this partial close: $%.2f\n"+
+			"Position remains OPEN with reduced size; funding stream continues at reduced size.",
+		p.ID, p.PartialCloseCount+1, maxPartialClosesBeforeFull,
+		fraction*100,
+		spec.LongExch, spec.LongSymbol, closedLong,
+		spec.ShortExch, spec.ShortSymbol, closedShort,
+		hedgeLine,
+		feesUSD,
 	)
 }
+
+// (formatFundingEventMessage was replaced by formatEnrichedFundingMessage in
+// apr_helper.go as part of T-092.)

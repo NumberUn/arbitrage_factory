@@ -65,22 +65,118 @@ func (s *Store) HasActiveCombo(ctx context.Context, combo string) (bool, error) 
 }
 
 // InsertOpeningPosition inserts a new row in status='opening'. Returns id.
+// T-091: persists leverage, combo_type, hedge exchange/symbol when set.
 func (s *Store) InsertOpeningPosition(ctx context.Context, p ArbPosition) (int64, error) {
+	leverage := p.Leverage
+	if leverage <= 0 {
+		leverage = 1
+	}
+	comboType := p.ComboType
+	if comboType == "" {
+		comboType = p.ComboName
+	}
 	const q = `
 		INSERT INTO funding_arb_positions (
 			combo_name, exch_long, exch_short, symbol, status,
-			notional_usd, expected_apr_pct
-		) VALUES ($1, $2, $3, $4, 'opening', $5, $6)
+			notional_usd, expected_apr_pct,
+			leverage, combo_type, leg_hedge_exchange, leg_hedge_symbol
+		) VALUES ($1, $2, $3, $4, 'opening', $5, $6, $7, $8, NULLIF($9,''), NULLIF($10,''))
 		RETURNING id`
 	var id int64
 	err := s.pool.QueryRow(ctx, q,
 		p.ComboName, p.ExchLong, p.ExchShort, p.Symbol,
 		p.NotionalUSD, p.ExpectedAPRPct,
+		leverage, comboType, p.LegHedgeExchange, p.LegHedgeSymbol,
 	).Scan(&id)
 	if err != nil {
 		return 0, fmt.Errorf("insert opening position: %w", err)
 	}
 	return id, nil
+}
+
+// MarkHoldingHedge persists the hedge leg's entry data after a successful 3-leg
+// open. Called immediately after MarkHolding for combos with HasHedge=true.
+func (s *Store) MarkHoldingHedge(ctx context.Context, id int64, hedgeSize, hedgeEntry float64) error {
+	const q = `
+		UPDATE funding_arb_positions
+		SET leg_hedge_size=$2, leg_hedge_entry_price=$3
+		WHERE id=$1`
+	_, err := s.pool.Exec(ctx, q, id, hedgeSize, hedgeEntry)
+	if err != nil {
+		return fmt.Errorf("mark holding hedge: %w", err)
+	}
+	return nil
+}
+
+// SetHedgeExit persists the hedge leg's exit price after full close.
+func (s *Store) SetHedgeExit(ctx context.Context, id int64, hedgeExit float64) error {
+	const q = `UPDATE funding_arb_positions SET leg_hedge_exit_price=$2 WHERE id=$1`
+	_, err := s.pool.Exec(ctx, q, id, hedgeExit)
+	if err != nil {
+		return fmt.Errorf("set hedge exit: %w", err)
+	}
+	return nil
+}
+
+// RecordPartialClose updates leg sizes after a successful partial close,
+// increments partial_close_count, and inserts an audit row.
+func (s *Store) RecordPartialClose(ctx context.Context, id int64,
+	newLong, newShort, newHedge, feesUSD, fraction float64, reason string) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("tx begin: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	const updateQ = `
+		UPDATE funding_arb_positions
+		SET leg_long_size=$2,
+		    leg_short_size=$3,
+		    leg_hedge_size = CASE WHEN leg_hedge_size IS NOT NULL THEN $4 ELSE NULL END,
+		    partial_close_count = partial_close_count + 1,
+		    total_exit_fees_usd = COALESCE(total_exit_fees_usd, 0) + $5
+		WHERE id=$1`
+	if _, err := tx.Exec(ctx, updateQ, id, newLong, newShort, newHedge, feesUSD); err != nil {
+		return fmt.Errorf("update partial close: %w", err)
+	}
+
+	const insertQ = `
+		INSERT INTO funding_arb_partial_closes (
+			position_id, trigger_reason, margin_pct_before, size_closed_pct, fees_usd
+		) VALUES ($1, $2, '{}'::jsonb, $3, $4)`
+	if _, err := tx.Exec(ctx, insertQ, id, reason, fraction, feesUSD); err != nil {
+		return fmt.Errorf("insert partial close audit: %w", err)
+	}
+
+	return tx.Commit(ctx)
+}
+
+// InsertMarginEvent records a margin tier transition. Returns the new row id
+// so callers can resolve it later when margin recovers.
+func (s *Store) InsertMarginEvent(ctx context.Context, e MarginEventRow) (int64, error) {
+	const q = `
+		INSERT INTO funding_arb_margin_events (
+			position_id, severity, affected_leg, margin_pct, recommended_action
+		) VALUES ($1, $2, $3, $4, NULLIF($5,''))
+		RETURNING id`
+	var id int64
+	err := s.pool.QueryRow(ctx, q,
+		e.PositionID, e.Severity, e.AffectedLeg, e.MarginPct, e.RecommendedAction,
+	).Scan(&id)
+	if err != nil {
+		return 0, fmt.Errorf("insert margin event: %w", err)
+	}
+	return id, nil
+}
+
+// ResolveMarginEvent sets resolved_at=NOW() on an active margin event.
+func (s *Store) ResolveMarginEvent(ctx context.Context, id int64) error {
+	const q = `UPDATE funding_arb_margin_events SET resolved_at=NOW() WHERE id=$1 AND resolved_at IS NULL`
+	_, err := s.pool.Exec(ctx, q, id)
+	if err != nil {
+		return fmt.Errorf("resolve margin event: %w", err)
+	}
+	return nil
 }
 
 // MarkHolding updates the row with entry data and sets status='holding'.
@@ -159,7 +255,15 @@ func (s *Store) GetPosition(ctx context.Context, id int64) (*ArbPosition, error)
 		       COALESCE(total_exit_fees_usd, 0),
 		       COALESCE(total_funding_received_usd, 0),
 		       COALESCE(close_reason, ''),
-		       COALESCE(notes, '')
+		       COALESCE(notes, ''),
+		       COALESCE(leverage, 1),
+		       COALESCE(partial_close_count, 0),
+		       COALESCE(combo_type, combo_name),
+		       COALESCE(leg_hedge_size, 0),
+		       COALESCE(leg_hedge_entry_price, 0),
+		       COALESCE(leg_hedge_exit_price, 0),
+		       COALESCE(leg_hedge_exchange, ''),
+		       COALESCE(leg_hedge_symbol, '')
 		FROM funding_arb_positions
 		WHERE id = $1`
 	row := s.pool.QueryRow(ctx, q, id)
@@ -176,6 +280,9 @@ func (s *Store) GetPosition(ctx context.Context, id int64) (*ArbPosition, error)
 		&p.TotalEntryFeesUSD, &p.TotalExitFeesUSD,
 		&p.TotalFundingReceivedUSD,
 		&p.CloseReason, &p.Notes,
+		&p.Leverage, &p.PartialCloseCount, &p.ComboType,
+		&p.LegHedgeSize, &p.LegHedgeEntryPrice, &p.LegHedgeExitPrice,
+		&p.LegHedgeExchange, &p.LegHedgeSymbol,
 	)
 	if err == pgx.ErrNoRows || err == sql.ErrNoRows {
 		return nil, fmt.Errorf("position id=%d not found", id)
@@ -232,7 +339,12 @@ func (s *Store) ListHoldingPositions(ctx context.Context) ([]ArbPosition, error)
 		       COALESCE(leg_long_entry_price, 0), COALESCE(leg_short_entry_price, 0),
 		       COALESCE(expected_apr_pct, 0),
 		       COALESCE(realized_pnl_usd, 0),
-		       COALESCE(total_funding_received_usd, 0)
+		       COALESCE(total_funding_received_usd, 0),
+		       COALESCE(leverage, 1),
+		       COALESCE(partial_close_count, 0),
+		       COALESCE(leg_hedge_size, 0),
+		       COALESCE(leg_hedge_exchange, ''),
+		       COALESCE(leg_hedge_symbol, '')
 		FROM funding_arb_positions
 		WHERE status='holding'
 		ORDER BY id`
@@ -250,6 +362,8 @@ func (s *Store) ListHoldingPositions(ctx context.Context) ([]ArbPosition, error)
 			&p.LegLongSize, &p.LegShortSize,
 			&p.LegLongEntryPrice, &p.LegShortEntryPrice,
 			&p.ExpectedAPRPct, &p.RealizedPnLUSD, &p.TotalFundingReceivedUSD,
+			&p.Leverage, &p.PartialCloseCount,
+			&p.LegHedgeSize, &p.LegHedgeExchange, &p.LegHedgeSymbol,
 		); err != nil {
 			return nil, fmt.Errorf("scan: %w", err)
 		}
@@ -356,6 +470,38 @@ func (s *Store) HistoricalFundingMean(ctx context.Context, exchange, symbol stri
 		return 0, fmt.Errorf("hist mean: %w", err)
 	}
 	return mean, nil
+}
+
+// LatestLiveFundingRow returns the most recent funding_rates_live row for the
+// given (exchange, symbol). symbol must be the CANONICAL symbol used by the
+// scout (e.g. "ETH", "BTC_USDT") — see analyzer/funding_research/universe.py.
+//
+// Returns ok=false when no row exists (scout hasn't polled this pair yet) or
+// when the query errors. Errors are logged but not returned: callers render
+// "no scout data yet" gracefully.
+//
+// Endpoint context: read against the TimescaleDB hypertable populated by
+// analyzer/funding_scout/main.py at 60s cadence.
+func (s *Store) LatestLiveFundingRow(ctx context.Context, exchange, canonicalSymbol string) (rate float64, intervalH int, polledAt time.Time, ok bool) {
+	const q = `
+		SELECT current_rate, interval_hours, polled_at
+		FROM funding_rates_live
+		WHERE exchange = $1 AND symbol = $2
+		ORDER BY polled_at DESC
+		LIMIT 1`
+	err := s.pool.QueryRow(ctx, q, exchange, canonicalSymbol).Scan(&rate, &intervalH, &polledAt)
+	if err == pgx.ErrNoRows || err == sql.ErrNoRows {
+		return 0, 0, time.Time{}, false
+	}
+	if err != nil {
+		s.log.Warn("LatestLiveFundingRow query failed",
+			zap.String("exchange", exchange),
+			zap.String("symbol", canonicalSymbol),
+			zap.Error(err),
+		)
+		return 0, 0, time.Time{}, false
+	}
+	return rate, intervalH, polledAt, true
 }
 
 // LatestLiveFundingRates fetches the most recent rate for each leg from the

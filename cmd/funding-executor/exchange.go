@@ -10,6 +10,25 @@ import "context"
 // and by mock structs in *_test.go for unit tests.
 // =============================================================================
 
+// AccountBalance summarises one exchange's wallet/subaccount in USD-equivalent.
+//
+// For BitMEX (T-092): TotalEquityUSD = sum(XBt wallet * mark + USDt wallet);
+// FreeUSD computed analogously from availableMargin. BitmexBalanceXBtUSD and
+// BitmexBalanceUSDtUSD expose the per-currency split for diagnostic clarity.
+// For dYdX: a single quote-balance (USDC) so the per-currency split is unused.
+type AccountBalance struct {
+	Exchange       string  // "dydx", "bitmex"
+	TotalEquityUSD float64 // total account equity in USD-equivalent
+	FreeUSD        float64 // free margin / available balance in USD-equivalent
+	Currency       string  // "USDC" / "USDT" / "XBt" — primary currency (or "MIXED" for bitmex 2-wallet)
+	Raw            string  // raw JSON snippet for audit (truncated to 500 chars)
+
+	// BitMEX-only: per-currency USD breakdown when both wallets are present.
+	// Zero for dYdX or single-currency BitMEX accounts.
+	BitmexBalanceXBtUSD  float64
+	BitmexBalanceUSDtUSD float64
+}
+
 // Exchange is the trading + read-only state interface used by open/close/monitor.
 type Exchange interface {
 	// Name returns the exchange identifier ("dydx", "bitmex").
@@ -31,4 +50,14 @@ type Exchange interface {
 	// GetLastFundingPayment returns the timestamp + rate of the most recent
 	// crystallized funding period for the given symbol.
 	GetLastFundingPayment(ctx context.Context, symbol string) (*FundingPayment, error)
+
+	// SetLeverage configures position leverage on the exchange. Best-effort:
+	// some venues (dYdX v4) don't expose per-symbol leverage and treat this
+	// as a no-op. Returns nil on no-op, error if the venue REJECTED the value.
+	SetLeverage(ctx context.Context, symbol string, leverage int) error
+
+	// GetAccountBalance returns the live wallet/subaccount equity + free
+	// collateral, expressed in USD-equivalent. T-092: surfaced in funding-event
+	// Telegram messages so each notification doubles as a portfolio snapshot.
+	GetAccountBalance(ctx context.Context) (*AccountBalance, error)
 }

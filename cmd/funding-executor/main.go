@@ -58,27 +58,36 @@ func printUsageAndExit() {
 	fmt.Fprintln(os.Stderr, `funding-executor — single-position funding-rate arbitrage executor
 
 Usage:
-  funding-executor open <combo> --notional-usd=<N>
+  funding-executor open <combo> --notional-usd=<N> [--leverage=N]
   funding-executor close <position_id> [--reason=<text>]
   funding-executor status
-  funding-executor monitor`)
+  funding-executor monitor
+
+Combos:
+  dydx-bitmex-eth     2-leg ETH funding-arb (Scenario C, smoke test)
+  dydx-bitmex-eth-b   3-leg with BTC hedge on BitMEX (Scenario B)`)
 	os.Exit(2)
 }
 
 // runOpen parses flags for `open` and dispatches to lifecycle.openPosition.
 func runOpen(log *zap.Logger, args []string) {
 	fs := flag.NewFlagSet("open", flag.ExitOnError)
-	notional := fs.Float64("notional-usd", 0, "notional size of each leg in USD (required)")
+	notional := fs.Float64("notional-usd", 0, "capital per leg in USD; the on-exchange notional per leg = notional-usd * leverage")
+	leverage := fs.Int("leverage", 1, "position leverage 1..6 (default 1; 6 max)")
 	if err := fs.Parse(args); err != nil {
 		os.Exit(2)
 	}
 	if fs.NArg() < 1 {
-		fmt.Fprintln(os.Stderr, "open: missing <combo> arg (e.g. dydx-bitmex-eth)")
+		fmt.Fprintln(os.Stderr, "open: missing <combo> arg (e.g. dydx-bitmex-eth, dydx-bitmex-eth-b)")
 		os.Exit(2)
 	}
 	combo := fs.Arg(0)
 	if *notional <= 0 {
 		fmt.Fprintln(os.Stderr, "open: --notional-usd must be > 0")
+		os.Exit(2)
+	}
+	if *leverage < 1 || *leverage > 6 {
+		fmt.Fprintf(os.Stderr, "open: --leverage out of range [1,6]: got %d\n", *leverage)
 		os.Exit(2)
 	}
 
@@ -88,12 +97,13 @@ func runOpen(log *zap.Logger, args []string) {
 	deps := mustBuildDeps(ctx, log)
 	defer deps.Close()
 
-	id, err := openPosition(ctx, deps, combo, *notional)
+	id, err := openPosition(ctx, deps, combo, *notional, *leverage)
 	if err != nil {
 		log.Error("open failed", zap.Error(err))
 		os.Exit(1)
 	}
-	fmt.Printf("opened position id=%d combo=%s notional=%.2f\n", id, combo, *notional)
+	fmt.Printf("opened position id=%d combo=%s notional=%.2f leverage=%d\n",
+		id, combo, *notional, *leverage)
 }
 
 // runClose parses flags for `close` and dispatches to lifecycle.closePosition.
@@ -184,17 +194,23 @@ func runMonitorCmd(log *zap.Logger, _ []string) {
 type storeIface interface {
 	InsertOpeningPosition(ctx context.Context, p ArbPosition) (int64, error)
 	MarkHolding(ctx context.Context, id int64, longSize, shortSize, longEntry, shortEntry, entryFees float64) error
+	MarkHoldingHedge(ctx context.Context, id int64, hedgeSize, hedgeEntry float64) error
 	MarkClosing(ctx context.Context, id int64) error
 	MarkClosed(ctx context.Context, id int64, longExit, shortExit, exitFees, realizedPnL float64, reason string) error
 	MarkFailed(ctx context.Context, id int64, reason, notes string) error
+	SetHedgeExit(ctx context.Context, id int64, hedgeExit float64) error
+	RecordPartialClose(ctx context.Context, id int64, newLong, newShort, newHedge, feesUSD, fraction float64, reason string) error
 	GetPosition(ctx context.Context, id int64) (*ArbPosition, error)
 	ListActivePositions(ctx context.Context) ([]ArbPosition, error)
 	ListHoldingPositions(ctx context.Context) ([]ArbPosition, error)
 	InsertHealthSnapshot(ctx context.Context, snap HealthSnapshot) error
 	InsertFundingPayment(ctx context.Context, p FundingPaymentRow) error
+	InsertMarginEvent(ctx context.Context, e MarginEventRow) (int64, error)
+	ResolveMarginEvent(ctx context.Context, id int64) error
 	LastFundingPaymentTs(ctx context.Context, positionID int64, exchange string) (time.Time, error)
 	RecentShortFundingRates(ctx context.Context, positionID int64, exchange string, n int) ([]float64, error)
 	HistoricalFundingMean(ctx context.Context, exchange, symbol string) (float64, error)
+	LatestLiveFundingRow(ctx context.Context, exchange, canonicalSymbol string) (rate float64, intervalH int, polledAt time.Time, ok bool)
 }
 
 // deps bundles the constructed clients + store + telegram for handlers.
