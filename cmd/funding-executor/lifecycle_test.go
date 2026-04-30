@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -468,6 +469,310 @@ func TestLeverageSizing(t *testing.T) {
 	}
 }
 
+// TestOpen_ScenarioE_LegSizes_E2E (T-098) is the regression guard for the
+// BitMEX-sizing audit. It opens a Scenario E (3-leg) position at notional=$300,
+// leverage=1 and asserts that each leg of the open is sized correctly in BASE
+// units before being handed to the exchange clients.
+//
+// The actual contract-count conversion (base → BitMEX orderQty) is tested at
+// the wire level in TestPlaceMarketOrder_WireFormat_ScenarioE; this test
+// guards the lifecycle layer's per-leg base-size math.
+//
+// Inputs:
+//   notionalUSD = $300, leverage = 1 → notional_per_leg = $300
+//   ETH mark = $2000, BTC mark = $80000.
+//
+// Expected base-unit sizes (per lifecycle.go: notionalPerLeg / mark):
+//   long  (dYdX ETH-USD)  : 300 / 2000  = 0.15 ETH
+//   short (BitMEX ETHUSD) : 300 / 2000  = 0.15 ETH (base units, before quanto conversion)
+//   hedge (BitMEX XBTUSD) : 300 / 80000 = 0.00375 BTC
+func TestOpen_ScenarioE_LegSizes_E2E(t *testing.T) {
+	d, ms, dy, bm := newTestDeps(t)
+	// Pre-flight: dydx ETH-USD long at $2000; BitMEX ETHUSD short at $2000;
+	// BitMEX XBTUSD hedge at $80000.
+	dy.position = &PositionInfo{Symbol: "ETH-USD", MarkPrice: 2000}
+	dy.funding = &FundingInfo{Rate: -0.0001, IntervalHours: 1}
+	bm.positions = map[string]*PositionInfo{
+		"ETHUSD": {Symbol: "ETHUSD", MarkPrice: 2000},
+		"XBTUSD": {Symbol: "XBTUSD", MarkPrice: 80000},
+	}
+	bm.funding = &FundingInfo{Rate: 0.0003, IntervalHours: 8}
+
+	// Mock fills — the exchange clients return what they're told. We assert on
+	// the captured MarketOrder.Size below.
+	dy.placeResps = []orderResp{
+		{res: &OrderResult{OrderID: "L", FilledSize: 0.15, FilledPrice: 2000, Status: "filled", FeeUSD: 0.3}},
+	}
+	bm.placeRespsBySymbol = map[string][]orderResp{
+		"ETHUSD": {{res: &OrderResult{OrderID: "S", FilledSize: 0.15, FilledPrice: 2000, Status: "filled", FeeUSD: 0.3}}},
+		"XBTUSD": {{res: &OrderResult{OrderID: "H", FilledSize: 0.00375, FilledPrice: 80000, Status: "filled", FeeUSD: 0.3}}},
+	}
+
+	id, err := openPosition(context.Background(), d, "dydx-bitmex-eth-e", 300, 1)
+	if err != nil {
+		t.Fatalf("open Scenario E: %v", err)
+	}
+
+	// Assert captured MarketOrder.Size on each leg.
+	var dyLong, bmShort, bmHedge MarketOrder
+	for _, c := range dy.calls() {
+		if c.Symbol == "ETH-USD" && c.Side == SideBuy {
+			dyLong = c
+		}
+	}
+	for _, c := range bm.calls() {
+		switch c.Symbol {
+		case "ETHUSD":
+			bmShort = c
+		case "XBTUSD":
+			bmHedge = c
+		}
+	}
+
+	const eps = 1e-9
+	want := func(name string, got, expected float64) {
+		t.Helper()
+		if got < expected-eps || got > expected+eps {
+			t.Errorf("%s size=%v want %v", name, got, expected)
+		}
+	}
+	want("long(dYdX ETH-USD)", dyLong.Size, 0.15)
+	want("short(BitMEX ETHUSD)", bmShort.Size, 0.15)
+	want("hedge(BitMEX XBTUSD)", bmHedge.Size, 0.00375)
+
+	// USD-equivalent notional check: each leg must be $300.
+	wantUSD := func(name string, sizeBase, mark, expected float64) {
+		t.Helper()
+		got := sizeBase * mark
+		if got < expected-0.01 || got > expected+0.01 {
+			t.Errorf("%s USD-equivalent=$%.2f want $%.2f", name, got, expected)
+		}
+	}
+	wantUSD("long", dyLong.Size, 2000, 300)
+	wantUSD("short", bmShort.Size, 2000, 300)
+	wantUSD("hedge", bmHedge.Size, 80000, 300)
+
+	// Sanity on the persisted position row.
+	cur := ms.positions[id]
+	if cur.Status != "holding" {
+		t.Errorf("status=%q want holding", cur.Status)
+	}
+	if cur.LegHedgeSize < 0.00374 || cur.LegHedgeSize > 0.00376 {
+		t.Errorf("LegHedgeSize=%v want ~0.00375", cur.LegHedgeSize)
+	}
+}
+
 // preserve the time package usage so go-fmt doesn't strip the import in any
 // future edit when only constants from the package would otherwise remain.
 var _ = time.Second
+
+// =============================================================================
+// T-097 / T-099: computeAutoNotional tests.
+//
+// T-099 added a snap step at the end of computeAutoNotional that rounds the
+// raw notional to the nearest integer multiple of 1 ETHUSD QUANTO contract's
+// USD value. Tests use overrideContractUSD (a t.Cleanup-registered helper) to
+// inject a deterministic per-contract USD value and stubETHUSDPosition to set
+// the bitmex GetPosition("ETHUSD") response (its MarkPrice supplies the eth
+// index price computeAutoNotional reads before calling the snap helper).
+// =============================================================================
+
+// overrideContractUSD swaps in a stub ethusdContractUSDValue that returns
+// `value` regardless of inputs and restores the original on test cleanup.
+func overrideContractUSD(t *testing.T, value float64) {
+	t.Helper()
+	prev := ethusdContractUSDValue
+	ethusdContractUSDValue = func(_ context.Context, _ *deps, _ float64) (float64, error) {
+		return value, nil
+	}
+	t.Cleanup(func() { ethusdContractUSDValue = prev })
+}
+
+// stubETHUSDPosition installs a non-zero ETHUSD mark on `bm` so the eth-index
+// price lookup inside computeAutoNotional succeeds.
+func stubETHUSDPosition(bm *mockExchange) {
+	if bm.positions == nil {
+		bm.positions = map[string]*PositionInfo{}
+	}
+	bm.positions["ETHUSD"] = &PositionInfo{Symbol: "ETHUSD", MarkPrice: 2000}
+}
+
+func TestComputeAutoNotional_HappyPath(t *testing.T) {
+	d, _, dy, bm := newTestDeps(t)
+	dy.balance = &AccountBalance{Exchange: "dydx", FreeUSD: 60, TotalEquityUSD: 60, Currency: "USDC"}
+	bm.balance = &AccountBalance{Exchange: "bitmex", FreeUSD: 100, TotalEquityUSD: 100, Currency: "MIXED"}
+	stubETHUSDPosition(bm)
+	// contract_usd = $1 → snap is identity, raw notional preserved.
+	overrideContractUSD(t, 1.0)
+
+	got, err := computeAutoNotional(context.Background(), d, 5, 0.7, 20, 10000)
+	if err != nil {
+		t.Fatalf("computeAutoNotional: %v", err)
+	}
+	want := 60.0 * 0.7 * 5.0 // 210
+	if got < want-0.001 || got > want+0.001 {
+		t.Errorf("notional=%f want %f", got, want)
+	}
+}
+
+func TestComputeAutoNotional_BitMEXBottleneck(t *testing.T) {
+	d, _, dy, bm := newTestDeps(t)
+	dy.balance = &AccountBalance{Exchange: "dydx", FreeUSD: 200, TotalEquityUSD: 200, Currency: "USDC"}
+	bm.balance = &AccountBalance{Exchange: "bitmex", FreeUSD: 30, TotalEquityUSD: 30, Currency: "MIXED"}
+	stubETHUSDPosition(bm)
+	overrideContractUSD(t, 1.0)
+
+	got, err := computeAutoNotional(context.Background(), d, 5, 0.7, 20, 10000)
+	if err != nil {
+		t.Fatalf("computeAutoNotional: %v", err)
+	}
+	want := 30.0 * 0.7 * 5.0 // 105
+	if got < want-0.001 || got > want+0.001 {
+		t.Errorf("notional=%f want %f", got, want)
+	}
+}
+
+func TestComputeAutoNotional_InsufficientCapital(t *testing.T) {
+	d, _, dy, bm := newTestDeps(t)
+	dy.balance = &AccountBalance{Exchange: "dydx", FreeUSD: 5, TotalEquityUSD: 5, Currency: "USDC"}
+	bm.balance = &AccountBalance{Exchange: "bitmex", FreeUSD: 100, TotalEquityUSD: 100, Currency: "MIXED"}
+	// Errors before snap path; no need to stub helper or position.
+
+	_, err := computeAutoNotional(context.Background(), d, 5, 0.7, 20, 10000)
+	if err == nil {
+		t.Fatalf("expected error for insufficient capital")
+	}
+	if !strings.Contains(err.Error(), "insufficient") {
+		t.Errorf("error %q should contain 'insufficient'", err)
+	}
+}
+
+func TestComputeAutoNotional_MaxNotionalCap(t *testing.T) {
+	d, _, dy, bm := newTestDeps(t)
+	dy.balance = &AccountBalance{Exchange: "dydx", FreeUSD: 1_000_000, TotalEquityUSD: 1_000_000, Currency: "USDC"}
+	bm.balance = &AccountBalance{Exchange: "bitmex", FreeUSD: 1_000_000, TotalEquityUSD: 1_000_000, Currency: "MIXED"}
+	stubETHUSDPosition(bm)
+	overrideContractUSD(t, 1.0)
+
+	got, err := computeAutoNotional(context.Background(), d, 5, 0.7, 20, 10000)
+	if err != nil {
+		t.Fatalf("computeAutoNotional: %v", err)
+	}
+	if got != 10000 {
+		t.Errorf("notional=%f want capped at 10000", got)
+	}
+}
+
+func TestComputeAutoNotional_BalanceFetchError(t *testing.T) {
+	d, _, dy, bm := newTestDeps(t)
+	dy.balanceErr = errors.New("dydx 503")
+	bm.balance = &AccountBalance{Exchange: "bitmex", FreeUSD: 100, TotalEquityUSD: 100, Currency: "MIXED"}
+
+	_, err := computeAutoNotional(context.Background(), d, 5, 0.7, 20, 10000)
+	if err == nil {
+		t.Fatalf("expected error when dydx balance fetch fails")
+	}
+}
+
+// -----------------------------------------------------------------------------
+// T-099 — snap to ETHUSD QUANTO contract increment.
+// -----------------------------------------------------------------------------
+
+// TestComputeAutoNotional_SnapsToContractIncrement — raw notional $210 with
+// contract_usd $160 rounds DOWN to 1 contract = $160 (210/160 = 1.31 → round 1).
+func TestComputeAutoNotional_SnapsToContractIncrement(t *testing.T) {
+	d, _, dy, bm := newTestDeps(t)
+	dy.balance = &AccountBalance{Exchange: "dydx", FreeUSD: 60, TotalEquityUSD: 60, Currency: "USDC"}
+	bm.balance = &AccountBalance{Exchange: "bitmex", FreeUSD: 100, TotalEquityUSD: 100, Currency: "MIXED"}
+	stubETHUSDPosition(bm)
+	overrideContractUSD(t, 160.0)
+
+	// raw = min(60,100)*0.7*5 = 210; round(210/160)=1 → snapped 160.
+	got, err := computeAutoNotional(context.Background(), d, 5, 0.7, 20, 10000)
+	if err != nil {
+		t.Fatalf("computeAutoNotional: %v", err)
+	}
+	if got < 159.99 || got > 160.01 {
+		t.Errorf("snapped notional=%f want 160 (1 ETHUSD contract)", got)
+	}
+}
+
+// TestComputeAutoNotional_SnapsToHigherIncrement — raw $260 rounds UP to
+// 2 contracts ($320) since round(260/160)=round(1.625)=2.
+func TestComputeAutoNotional_SnapsToHigherIncrement(t *testing.T) {
+	d, _, dy, bm := newTestDeps(t)
+	// Pick balances that produce raw $260: min(74.286, 200)*0.7*5 = 260.
+	dy.balance = &AccountBalance{Exchange: "dydx", FreeUSD: 74.286, TotalEquityUSD: 74.286, Currency: "USDC"}
+	bm.balance = &AccountBalance{Exchange: "bitmex", FreeUSD: 200, TotalEquityUSD: 200, Currency: "MIXED"}
+	stubETHUSDPosition(bm)
+	overrideContractUSD(t, 160.0)
+
+	got, err := computeAutoNotional(context.Background(), d, 5, 0.7, 20, 10000)
+	if err != nil {
+		t.Fatalf("computeAutoNotional: %v", err)
+	}
+	if got < 319.99 || got > 320.01 {
+		t.Errorf("snapped notional=%f want 320 (2 ETHUSD contracts)", got)
+	}
+}
+
+// TestComputeAutoNotional_BelowMinAfterSnap — capital tiny, raw rounds to 0
+// contracts → snapped $0 < minNotional → error.
+func TestComputeAutoNotional_BelowMinAfterSnap(t *testing.T) {
+	d, _, dy, bm := newTestDeps(t)
+	// raw = min(20,100)*0.7*5 = 70; round(70/160)=0 → snapped 0.
+	// minNotional=20 must still be passable from raw to reach the snap step.
+	dy.balance = &AccountBalance{Exchange: "dydx", FreeUSD: 20, TotalEquityUSD: 20, Currency: "USDC"}
+	bm.balance = &AccountBalance{Exchange: "bitmex", FreeUSD: 100, TotalEquityUSD: 100, Currency: "MIXED"}
+	stubETHUSDPosition(bm)
+	overrideContractUSD(t, 160.0)
+
+	_, err := computeAutoNotional(context.Background(), d, 5, 0.7, 20, 10000)
+	if err == nil {
+		t.Fatalf("expected error when snapped notional rounds to 0 contracts")
+	}
+	if !strings.Contains(err.Error(), "below min") {
+		t.Errorf("error %q should mention 'below min'", err)
+	}
+}
+
+// TestComputeAutoNotional_CapsAndSnaps — raw is huge, hits maxNotional cap,
+// then re-floors to fit: floor(10000/160)*160 = 62*160 = 9920.
+func TestComputeAutoNotional_CapsAndSnaps(t *testing.T) {
+	d, _, dy, bm := newTestDeps(t)
+	dy.balance = &AccountBalance{Exchange: "dydx", FreeUSD: 1_000_000, TotalEquityUSD: 1_000_000, Currency: "USDC"}
+	bm.balance = &AccountBalance{Exchange: "bitmex", FreeUSD: 1_000_000, TotalEquityUSD: 1_000_000, Currency: "MIXED"}
+	stubETHUSDPosition(bm)
+	overrideContractUSD(t, 160.0)
+
+	got, err := computeAutoNotional(context.Background(), d, 5, 0.7, 20, 10000)
+	if err != nil {
+		t.Fatalf("computeAutoNotional: %v", err)
+	}
+	if got < 9919.99 || got > 9920.01 {
+		t.Errorf("snapped+capped notional=%f want 9920 (62 ETHUSD contracts)", got)
+	}
+}
+
+// TestComputeAutoNotional_ContractValueFetchError — helper returns error →
+// computeAutoNotional propagates it.
+func TestComputeAutoNotional_ContractValueFetchError(t *testing.T) {
+	d, _, dy, bm := newTestDeps(t)
+	dy.balance = &AccountBalance{Exchange: "dydx", FreeUSD: 60, TotalEquityUSD: 60, Currency: "USDC"}
+	bm.balance = &AccountBalance{Exchange: "bitmex", FreeUSD: 100, TotalEquityUSD: 100, Currency: "MIXED"}
+	stubETHUSDPosition(bm)
+
+	prev := ethusdContractUSDValue
+	ethusdContractUSDValue = func(_ context.Context, _ *deps, _ float64) (float64, error) {
+		return 0, errors.New("bitmex 503: instrument fetch failed")
+	}
+	t.Cleanup(func() { ethusdContractUSDValue = prev })
+
+	_, err := computeAutoNotional(context.Background(), d, 5, 0.7, 20, 10000)
+	if err == nil {
+		t.Fatalf("expected propagated error from helper")
+	}
+	if !strings.Contains(err.Error(), "ethusd contract value") {
+		t.Errorf("error %q should mention 'ethusd contract value'", err)
+	}
+}

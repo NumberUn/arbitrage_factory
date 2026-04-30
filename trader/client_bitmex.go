@@ -32,9 +32,11 @@ import (
 // Rate limit: 60 req/min
 // =============================================================================
 
+// bitmexRESTBase is a var (not const) so tests can point it at httptest.Server.
+var bitmexRESTBase = "https://www.bitmex.com"
+
 const (
-	bitmexRESTBase = "https://www.bitmex.com"
-	bitmexWSURL    = "wss://ws.bitmex.com/realtime"
+	bitmexWSURL = "wss://ws.bitmex.com/realtime"
 )
 
 // BitMEXClient implements Exchange and PriceFeed for BitMEX
@@ -208,17 +210,68 @@ func (b *BitMEXClient) doRequest(ctx context.Context, verb, path, body string) (
 
 // --- Exchange interface ---
 
+// isBitmexQuanto reports whether the given BitMEX symbol is a QUANTO perp
+// (currently ETHUSD and SOLUSD on BitMEX). Hardcoded against the trader's
+// supported-symbol set; sizing math differs from inverse contracts.
+func isBitmexQuanto(symbol string) bool {
+	switch symbol {
+	case "ETHUSD", "SOLUSD":
+		return true
+	}
+	return false
+}
+
+// bitmexQuantoMultiplier returns the per-contract quanto multiplier (verified
+// live against /api/v1/instrument 2026-04-30): both ETHUSD and SOLUSD = 100.
+func bitmexQuantoMultiplier(symbol string) float64 {
+	switch symbol {
+	case "ETHUSD", "SOLUSD":
+		return 100
+	}
+	return 0
+}
+
 // bitmexContractQty converts a base-unit size into an integer BitMEX contract count.
-// BitMEX inverse/quanto contracts denominate orderQty in USD:
-//   - XBTUSD:  1 contract = $1 USD   → qty = round(size_btc * price)
-//   - ETHUSD:  1 contract = $1 USD   → qty = round(size_eth * price)
-//   - SOLUSD:  1 contract = $1 USD   → qty = round(size_sol * price)
 //
-// For limit orders req.Price is available. For market orders we use the last
-// cached mid price from the WS feed. If no price is known we pass size as-is
-// (preserves backward-compat with integration tests that supply contracts directly).
+// BitMEX has two relevant contract families for the trader:
+//   - INVERSE (XBTUSD, multiplier=-1e8, settl=XBt): 1 contract = $1 USD.
+//     orderQty = round(sizeBase * indexPrice).
+//   - QUANTO  (ETHUSD/SOLUSD, multiplier=100, settl=XBt): per-contract
+//     base-asset exposure is `multiplier × 1e-8 × XBT_price`. The index
+//     price (ETH or SOL) does NOT enter sizing; the quanto contract pays in
+//     BTC, so the BTC mark price determines how many SOL/ETH each contract
+//     represents.
+//     orderQty = round( sizeBase / (multiplier × 1e-8 × XBT_price) ).
+//
+// For QUANTO contracts we read the cached XBTUSD mid (populated by the WS
+// feed); without it we cannot compute orderQty and return 0 (caller treats as
+// error). For inverse, we fall back to the limit price or the symbol's own mid.
+//
+// Verified empirically against live BitMEX volume24h / homeNotional24h ratios
+// for ETHUSD, SOLUSD, DOGEUSD, LINKUSD, BNBUSD on 2026-04-30: each gave
+// home/volume ≈ multiplier × 1e-8 × xbtVwap (within rounding). T-088c-d.
 func (b *BitMEXClient) bitmexContractQty(symbol string, size, limitPrice float64) float64 {
-	// Determine reference price
+	if isBitmexQuanto(symbol) {
+		// Quanto sizing requires the XBTUSD mark, NOT the symbol's own price.
+		var xbtPrice float64
+		if v, ok := b.lastMid.Load("XBTUSD"); ok {
+			if mid, ok2 := v.(float64); ok2 {
+				xbtPrice = mid
+			}
+		}
+		mult := bitmexQuantoMultiplier(symbol)
+		if xbtPrice <= 0 || mult <= 0 {
+			// No XBTUSD reference available — return 0 to surface as an error
+			// upstream; this path is only safe to omit for legacy integration
+			// tests that supply orderQty directly, which the inverse branch
+			// preserves.
+			return 0
+		}
+		btcPerContract := mult * 1e-8 * xbtPrice
+		return math.Round(size / btcPerContract)
+	}
+
+	// Inverse (XBTUSD) — 1 contract = $1 USD.
 	refPrice := limitPrice
 	if refPrice <= 0 {
 		if v, ok := b.lastMid.Load(symbol); ok {
@@ -226,10 +279,10 @@ func (b *BitMEXClient) bitmexContractQty(symbol string, size, limitPrice float64
 		}
 	}
 	if refPrice <= 0 {
-		// No price available — return size unchanged (caller may already be in contracts)
+		// No price available — return size unchanged (caller may already be in
+		// contracts). Preserves backward-compat with integration tests.
 		return size
 	}
-	// USD notional, rounded to nearest integer contract (lot size = 1 for all three symbols)
 	return math.Round(size * refPrice)
 }
 
@@ -282,10 +335,22 @@ func (b *BitMEXClient) PlaceOrder(ctx context.Context, req OrderRequest) (*Order
 
 	ts, _ := time.Parse(time.RFC3339Nano, resp.Timestamp)
 
-	// Convert CumQty from contracts to base units: base = contracts / avgPrice
-	// BitMEX contracts are $1 each, so 10 contracts at $85 = 10/85 = 0.1176 SOL
+	// Convert CumQty from contracts to base units. Per-type formulas:
+	//   INVERSE (XBTUSD): 1 contract = $1 USD → base = contracts / avgPx
+	//   QUANTO  (ETHUSD, SOLUSD): base = contracts × multiplier × 1e-8 × xbtMid
 	filledBase := resp.CumQty
-	if resp.AvgPx > 0 {
+	if isBitmexQuanto(resp.Symbol) {
+		mult := bitmexQuantoMultiplier(resp.Symbol)
+		var xbtMid float64
+		if v, ok := b.lastMid.Load("XBTUSD"); ok {
+			if mid, ok2 := v.(float64); ok2 {
+				xbtMid = mid
+			}
+		}
+		if xbtMid > 0 && mult > 0 {
+			filledBase = resp.CumQty * mult * 1e-8 * xbtMid
+		}
+	} else if resp.AvgPx > 0 {
 		filledBase = resp.CumQty / resp.AvgPx
 	}
 
@@ -339,6 +404,7 @@ func (b *BitMEXClient) GetPositions(ctx context.Context) ([]Position, error) {
 	var items []struct {
 		Symbol        string  `json:"symbol"`
 		CurrentQty    float64 `json:"currentQty"` // Positive = long, negative = short
+		HomeNotional  float64 `json:"homeNotional"` // Position size in base currency (signed)
 		AvgEntryPrice float64 `json:"avgEntryPrice"`
 		UnrealPnl     float64 `json:"unrealisedPnl"` // In satoshi for XBT
 		LiqPrice      float64 `json:"liquidationPrice"`
@@ -360,11 +426,18 @@ func (b *BitMEXClient) GetPositions(ctx context.Context) ([]Position, error) {
 			contracts = -contracts
 		}
 
-		// Convert contract count back to base units.
-		// BitMEX contracts are denominated in USD: 1 contract = $1.
-		// base_size = contracts / price (e.g., 25 contracts / $85 = 0.294 SOL)
-		size := contracts
-		if item.AvgEntryPrice > 0 {
+		// Convert contract count to base-currency units.
+		// BitMEX `homeNotional` is the canonical "size in base currency" (signed):
+		//   - Inverse  (XBTUSD/ETHUSD): homeNotional = currentQty / markPrice (in BTC/ETH).
+		//   - Quanto   (SOLUSD):        homeNotional = currentQty * multiplier * 1e-8 * BTCUSD
+		//                               (server-side cross-rate, denominated in SOL).
+		// Using `homeNotional` directly avoids the inverse-vs-quanto branch:
+		// SOLUSD is QUANTO (multiplier=100, settlCurrency=XBt, isInverse=false), so the
+		// inverse formula `contracts/price` produces a wrong-by-factor-of-BTCUSD/100 value.
+		// See https://www.bitmex.com/api/explorer/#!/Position/Position_get
+		size := math.Abs(item.HomeNotional)
+		if size == 0 && item.AvgEntryPrice > 0 {
+			// Fallback for legacy inverse-only assumption when homeNotional is absent.
 			size = contracts / item.AvgEntryPrice
 		}
 

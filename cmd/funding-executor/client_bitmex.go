@@ -43,15 +43,18 @@ import (
 //   GET    /api/v1/user/margin?currency=USDt
 //                               — account-level margin balance
 //
-// BitMEX inverse contracts (XBTUSD/ETHUSD/SOLUSD): 1 contract = $1 USD. Order
-// orderQty must be in CONTRACTS, not base units. We convert at call time using
-// the current mark price. Maintenance margin is reported in satoshi (XBt) for
-// XBT-margined contracts and in micro-USDt (1e-6 USDt) for USDT-margined ones.
+// BitMEX has three contract types relevant to us — see contractQtyForOrder
+// for the verified per-type sizing formulas:
+//   - INVERSE (XBTUSD)         : 1 contract = $1 USD; settled in XBt
+//   - QUANTO  (ETHUSD, SOLUSD) : 1 contract = (multiplier × 1e-8 × XBT) BTC; settled in XBt
+//   - LINEAR  (XBTUSDT, ETHUSDT, …): orderQty in base × underlyingToPositionMultiplier; settled in USDt
+// orderQty must always be in CONTRACTS (native units), not base units. We convert
+// at call time. Maintenance margin is reported in satoshi (XBt) for XBT-margined
+// contracts and in micro-USDt (1e-6 USDt) for USDT-margined ones.
 // =============================================================================
 
-const (
-	bitmexRESTBase = "https://www.bitmex.com"
-)
+// bitmexRESTBase is a var (not const) so tests can point it at httptest.Server.
+var bitmexRESTBase = "https://www.bitmex.com"
 
 // bitmexInstrument holds the cached metadata fields we care about for
 // contract-type-specific order sizing.
@@ -140,15 +143,7 @@ func (b *BitMEXClient) doRequest(ctx context.Context, verb, path, body string) (
 
 // PlaceMarketOrder places a market order. Size is in BASE units; the contract
 // type (inverse / quanto / linear) determines how we convert to native order
-// quantity.
-//
-//   - INVERSE (e.g. XBTUSD)         : 1 contract = $1 USD       → qty = round(size * price)
-//   - QUANTO  (e.g. ETHUSD, SOLUSD) : 1 contract = $1 USD value → qty = round(size * price)
-//     We support ETHUSD specifically (Scenario B: BTC-collateral hedge of dYdX long).
-//     Other quanto (SOLUSD) are rejected.
-//   - LINEAR  (e.g. XBTUSDT, ETHUSDT): qty = round(size * underlyingToPositionMultiplier
-//     / lotSize) * lotSize. underlyingToPositionMultiplier is 1e6 for XBTUSDT,
-//     1e5 for ETHUSDT.
+// quantity. See contractQtyForOrder for per-type formulas.
 func (b *BitMEXClient) PlaceMarketOrder(ctx context.Context, o MarketOrder) (*OrderResult, error) {
 	inst, err := b.getInstrument(ctx, o.Symbol)
 	if err != nil {
@@ -164,7 +159,21 @@ func (b *BitMEXClient) PlaceMarketOrder(ctx context.Context, o MarketOrder) (*Or
 		return nil, fmt.Errorf("bitmex: zero mark price for %s", o.Symbol)
 	}
 
-	orderQty, err := b.contractQtyForOrder(inst, o.Size, refPrice)
+	// QUANTO contracts (ETHUSD, SOLUSD, …) settle in XBt: the per-contract
+	// base-asset exposure depends on the XBT/USD mark price, NOT the index
+	// price. We fetch XBTUSD mark in addition to the symbol's own mark.
+	xbtPrice := 0.0
+	if inst.IsQuanto {
+		xbtPrice, err = b.fetchMarkPrice(ctx, "XBTUSD")
+		if err != nil {
+			return nil, fmt.Errorf("bitmex quanto sizing: XBTUSD mark fetch: %w", err)
+		}
+		if xbtPrice <= 0 {
+			return nil, fmt.Errorf("bitmex quanto sizing: zero XBTUSD mark")
+		}
+	}
+
+	orderQty, err := b.contractQtyForOrder(inst, o.Size, refPrice, xbtPrice)
 	if err != nil {
 		return nil, err
 	}
@@ -219,10 +228,16 @@ func (b *BitMEXClient) PlaceMarketOrder(ctx context.Context, o MarketOrder) (*Or
 	// Convert filled native qty back to base units depending on contract type.
 	filledBase := resp.CumQty
 	switch {
-	case inst.IsInverse || inst.IsQuanto:
-		// 1 contract = $1 USD value → base = contracts / price.
+	case inst.IsInverse:
+		// Inverse: 1 contract = $1 USD → base = contracts / price.
 		if resp.AvgPx > 0 {
 			filledBase = resp.CumQty / resp.AvgPx
+		}
+	case inst.IsQuanto:
+		// Quanto: base = contracts × multiplier × 1e-8 × xbtPrice.
+		// (See contractQtyForOrder for derivation.)
+		if xbtPrice > 0 && inst.Multiplier > 0 {
+			filledBase = resp.CumQty * inst.Multiplier * 1e-8 * xbtPrice
 		}
 	default:
 		// Linear: native qty is already in base × underlyingToPositionMultiplier.
@@ -331,22 +346,68 @@ func (b *BitMEXClient) setInstrumentForTest(inst *bitmexInstrument) {
 // contractQtyForOrder computes the native order quantity for a base-unit size
 // according to the instrument's contract type.
 //
-// QUANTO support: ETHUSD (settl=XBt) is the only supported quanto here — it is
-// the BTC-collateralised short ETH perp used by Scenario B. Other quanto perps
-// (e.g. SOLUSD) are rejected — risk modelling for them is out of scope.
-func (b *BitMEXClient) contractQtyForOrder(inst *bitmexInstrument, sizeBase, refPrice float64) (float64, error) {
+// Per-type formulas (verified live against /api/v1/instrument 2026-04-30):
+//
+//   INVERSE (e.g. XBTUSD: multiplier=-1e8, isInverse=true, settl=XBt)
+//     1 contract = $1 USD notional. Settled in XBt.
+//     orderQty = round(sizeBase * indexPrice)   ← "indexPrice" = XBTUSD mark
+//     Example: 0.01 BTC @ $80000  →  0.01 * 80000 = 800 contracts.
+//
+//   QUANTO (e.g. ETHUSD/SOLUSD: multiplier=100, isQuanto=true, settl=XBt)
+//     1 contract pays `multiplier × 1e-8` BTC per $1 of index movement.
+//     The "homeNotional" (size in base asset) per contract is therefore
+//         multiplier × 1e-8 × xbtPrice
+//     and the formula to size by base-asset exposure is
+//         orderQty = round( sizeBase / (multiplier × 1e-8 × xbtPrice) )
+//                  = round( sizeBase × 1e8 / (multiplier × xbtPrice) )
+//     Notable: this does NOT depend on the index (e.g. ETHUSD) price — the
+//     contract's base-asset exposure is anchored to BTC, not to the asset
+//     itself. This is the "quanto" property.
+//
+//     Example: 0.5 ETH, BTC=$80000, multiplier=100
+//       orderQty = 0.5 × 1e8 / (100 × 80000) = 0.5 / 0.08 = 6.25 → round = 6.
+//
+//     Verified against live BitMEX volume24h / homeNotional24h ratios for
+//     ETHUSD, SOLUSD, DOGEUSD, LINKUSD, BNBUSD on 2026-04-30: each gave
+//     home/volume ≈ multiplier × 1e-8 × xbtVwap (within rounding).
+//
+//   LINEAR (e.g. XBTUSDT: lotSize=100, underlyingToPositionMultiplier=1e6, settl=USDt)
+//     orderQty = round(sizeBase × underlyingToPositionMultiplier / lotSize) × lotSize.
+//     Example: 0.01 BTC, mult=1e6, lot=100 → 0.01*1e6 = 10000 → 10000.
+//
+// xbtPrice is required and must be > 0 for QUANTO contracts; it is ignored
+// for inverse and linear.
+func (b *BitMEXClient) contractQtyForOrder(inst *bitmexInstrument, sizeBase, refPrice, xbtPrice float64) (float64, error) {
 	switch {
 	case inst.IsInverse && !inst.IsQuanto:
 		// Inverse: 1 contract = $1 USD → orderQty = round(size * price).
 		return math.Round(sizeBase * refPrice), nil
 
 	case inst.IsQuanto:
-		// Quanto. Only ETHUSD is whitelisted.
-		if inst.Symbol != "ETHUSD" {
-			return 0, fmt.Errorf("bitmex: quanto contract %s not supported in funding-executor (only ETHUSD whitelisted; use linear or inverse for other coins)", inst.Symbol)
+		// Quanto: orderQty = sizeBase / (multiplier × 1e-8 × xbtPrice).
+		// Whitelist of audited symbols — formula generalises to any BitMEX
+		// QUANTO perp settled in XBt (multiplier semantics are uniform), but
+		// we restrict to symbols we explicitly intend to trade.
+		if inst.Symbol != "ETHUSD" && inst.Symbol != "SOLUSD" {
+			return 0, fmt.Errorf("bitmex: quanto contract %s not supported (only ETHUSD/SOLUSD whitelisted)", inst.Symbol)
 		}
-		// ETHUSD quanto: native orderQty is in USD contracts (1 contract = $1 USD value).
-		return math.Round(sizeBase * refPrice), nil
+		if inst.Multiplier <= 0 {
+			return 0, fmt.Errorf("bitmex: quanto %s has non-positive multiplier %f", inst.Symbol, inst.Multiplier)
+		}
+		if xbtPrice <= 0 {
+			return 0, fmt.Errorf("bitmex: quanto %s sizing requires positive xbtPrice (got %f)", inst.Symbol, xbtPrice)
+		}
+		btcPerContract := inst.Multiplier * 1e-8 * xbtPrice
+		qty := math.Round(sizeBase / btcPerContract)
+		// LotSize for quanto on BitMEX is always 1; clamp to >= 1 lot.
+		lot := inst.LotSize
+		if lot <= 0 {
+			lot = 1
+		}
+		if qty < lot {
+			qty = lot
+		}
+		return qty, nil
 
 	default:
 		// Linear: orderQty is in units of base × underlyingToPositionMultiplier,

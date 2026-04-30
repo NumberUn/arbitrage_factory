@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -916,6 +917,155 @@ func truncErr(err error) string {
 // isFilled returns true iff the order was placed without error AND filled > 0.
 func isFilled(r *OrderResult, err error) bool {
 	return err == nil && r != nil && r.FilledSize > 0
+}
+
+// =============================================================================
+// T-097 — auto-sizing helper.
+// T-099 — snap notional to nearest ETHUSD QUANTO contract increment.
+// =============================================================================
+
+// ethusdContractUSDValue returns the current USD-equivalent value of 1 ETHUSD
+// QUANTO contract on BitMEX.
+//
+// Formula (verified against BitMEX live instrument metadata in T-098 —
+// ETHUSD is QUANTO with multiplier=100, isQuanto=true, settl=XBt):
+//
+//   1 ETHUSD contract pays multiplier × 1e-8 BTC per $1 of ETH index movement.
+//   Base-asset exposure per contract (ETH) = multiplier × 1e-8 × xbt_mark.
+//   USD-equivalent value      per contract = base_eth × eth_index_price
+//                                          = multiplier × 1e-8 × xbt_mark × eth_index_price.
+//
+// Worked example (BTC=$80000, ETH=$2000): contract_usd = 100·1e-8·80000·2000 = $160.
+//
+// Implemented as a package var so tests can override it without needing a real
+// BitMEX client. Production impl uses the cached *BitMEXClient instrument map
+// and the existing fetchMarkPrice("XBTUSD") helper — no new API call sites.
+var ethusdContractUSDValue = func(ctx context.Context, d *deps, ethIndexPrice float64) (float64, error) {
+	if ethIndexPrice <= 0 {
+		return 0, fmt.Errorf("ethusdContractUSDValue: ethIndexPrice must be positive, got %f", ethIndexPrice)
+	}
+	bm, ok := d.bitmex.(*BitMEXClient)
+	if !ok {
+		return 0, fmt.Errorf("ethusdContractUSDValue: bitmex client is not *BitMEXClient")
+	}
+	inst, err := bm.getInstrument(ctx, bitmexETHSymbol)
+	if err != nil {
+		return 0, fmt.Errorf("ethusd instrument fetch: %w", err)
+	}
+	if !inst.IsQuanto || inst.Multiplier <= 0 {
+		return 0, fmt.Errorf("ethusd instrument not a valid QUANTO (isQuanto=%v multiplier=%f)",
+			inst.IsQuanto, inst.Multiplier)
+	}
+	xbtMark, err := bm.fetchMarkPrice(ctx, "XBTUSD")
+	if err != nil {
+		return 0, fmt.Errorf("xbt mark fetch: %w", err)
+	}
+	if xbtMark <= 0 {
+		return 0, fmt.Errorf("ethusdContractUSDValue: non-positive xbt mark %f", xbtMark)
+	}
+	return inst.Multiplier * 1e-8 * xbtMark * ethIndexPrice, nil
+}
+
+// computeAutoNotional reads balances on both venues and returns the recommended
+// per-leg notional in USD, snapped to the nearest ETHUSD QUANTO contract value.
+//
+// Formula:
+//   capital  = min(dydx_freeUSD, bitmex_freeUSD)
+//   notional = capital * buffer * leverage
+//   notional = clamp(notional, [minNotional, maxNotional])
+//   notional = round(notional / contract_usd) * contract_usd   // T-099 snap
+//
+// The snap ensures the dYdX leg's ETH amount maps cleanly to an integer number
+// of ETHUSD contracts on BitMEX, eliminating the leg-mismatch that otherwise
+// occurs because BitMEX rounds to whole contracts (~$160 each at current marks).
+//
+// Returns (0, error) if either balance fetch fails or capital is too small to
+// hit minNotional. Caps at maxNotional with a warning log.
+func computeAutoNotional(ctx context.Context, d *deps, leverage int, buffer float64,
+	minNotional, maxNotional float64) (float64, error) {
+	if leverage < 1 {
+		return 0, fmt.Errorf("computeAutoNotional: leverage must be >= 1, got %d", leverage)
+	}
+	if buffer <= 0 || buffer >= 1 {
+		return 0, fmt.Errorf("computeAutoNotional: buffer must be in (0,1), got %.4f", buffer)
+	}
+
+	dyBal, err := d.dydx.GetAccountBalance(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("dydx balance fetch: %w", err)
+	}
+	bmBal, err := d.bitmex.GetAccountBalance(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("bitmex balance fetch: %w", err)
+	}
+	if dyBal == nil || bmBal == nil {
+		return 0, fmt.Errorf("computeAutoNotional: nil balance returned without error")
+	}
+
+	capital := dyBal.FreeUSD
+	if bmBal.FreeUSD < capital {
+		capital = bmBal.FreeUSD
+	}
+	if capital <= 0 {
+		return 0, fmt.Errorf("insufficient capital: dYdX free=$%.2f bitmex free=$%.2f",
+			dyBal.FreeUSD, bmBal.FreeUSD)
+	}
+
+	notional := capital * buffer * float64(leverage)
+	if notional < minNotional {
+		// Required free capital on each side to reach minNotional.
+		needed := minNotional / (buffer * float64(leverage))
+		return 0, fmt.Errorf("insufficient capital: need at least $%.2f free on both venues (got dYdX=$%.2f bitmex=$%.2f)",
+			needed, dyBal.FreeUSD, bmBal.FreeUSD)
+	}
+	if notional > maxNotional {
+		d.log.Warn("auto-notional capped at max",
+			zap.Float64("computed", notional),
+			zap.Float64("max", maxNotional),
+		)
+		notional = maxNotional
+	}
+
+	// T-099: snap notional to integer multiple of ETHUSD QUANTO contract value.
+	// This ensures dYdX leg sizing produces an ETH amount that maps cleanly to
+	// an integer number of ETHUSD contracts on BitMEX, avoiding leg mismatch.
+	// Round to NEAREST (not down) so we stay close to target capital deployment;
+	// then guard against falling below min (too few contracts) or over max
+	// (rounding up past the cap) — for the latter we re-floor to fit.
+	ethPos, err := d.bitmex.GetPosition(ctx, bitmexETHSymbol)
+	if err != nil {
+		return 0, fmt.Errorf("auto-sizing: ethusd mark fetch: %w", err)
+	}
+	if ethPos == nil || ethPos.MarkPrice <= 0 {
+		return 0, fmt.Errorf("auto-sizing: ethusd mark non-positive")
+	}
+	contractUSD, err := ethusdContractUSDValue(ctx, d, ethPos.MarkPrice)
+	if err != nil {
+		return 0, fmt.Errorf("auto-sizing: ethusd contract value: %w", err)
+	}
+	if contractUSD <= 0 {
+		return 0, fmt.Errorf("auto-sizing: ethusd contract value non-positive")
+	}
+
+	contracts := math.Round(notional / contractUSD)
+	snapped := contracts * contractUSD
+
+	if snapped < minNotional {
+		return 0, fmt.Errorf("auto-sizing: snapped notional $%.2f (1 contract = $%.2f) below min $%.2f — capital too small for ETHUSD",
+			snapped, contractUSD, minNotional)
+	}
+	if snapped > maxNotional {
+		snapped = math.Floor(maxNotional/contractUSD) * contractUSD
+	}
+
+	d.log.Debug("auto-sizing: snapped to ETHUSD contract increments",
+		zap.Float64("raw_notional", notional),
+		zap.Float64("contract_usd", contractUSD),
+		zap.Float64("contracts", contracts),
+		zap.Float64("snapped_notional", snapped),
+	)
+
+	return snapped, nil
 }
 
 // =============================================================================
