@@ -201,7 +201,16 @@ func (h *Hedger) RunOnce(ctx context.Context, dryRun bool) TickResult {
 		orderUSD = h.cfg.MaxSingleTradeUSD
 		capped = true
 	}
+	// XBTUSD requires order sizes to be multiples of 100 contracts ($100 min lot).
+	const xbtusdLotSize = 100.0
+	orderUSD = math.Floor(orderUSD/xbtusdLotSize) * xbtusdLotSize
 	r.OrderUSD = orderUSD
+	if orderUSD == 0 {
+		h.log.Info("hedger: delta below XBTUSD min lot ($100); waiting for wallet to grow",
+			zap.Float64("raw_delta_usd", abs))
+		r.Action = "skip_lot_size"
+		return r
+	}
 
 	side := SideSell
 	reduceOnly := false

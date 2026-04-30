@@ -59,10 +59,11 @@ func mkHedger(t *testing.T, cfg Config, fb *fakeBitmex) *Hedger {
 	return h
 }
 
-// 1. Wallet exceeds current short → opens additional short.
+// 1. Wallet exceeds current short → opens additional short (lot-aligned).
 func TestHedger_OpensAdditionalShort_WhenWalletExceedsCurrentHedge(t *testing.T) {
+	// delta = $250 - $50 = $200 → exactly one lot ($200 rounded to $200)
 	fb := &fakeBitmex{
-		wallet:   &WalletBalance{XBT: 0.001638, MarkPrice: 76400, USD: 125},
+		wallet:   &WalletBalance{XBT: 0.003272, MarkPrice: 76400, USD: 250},
 		position: &PositionInfo{Symbol: "XBTUSD", CurrentQty: -50, NotionalUSD: -50, MarkPrice: 76400},
 	}
 	h := mkHedger(t, DefaultConfig(), fb)
@@ -82,16 +83,17 @@ func TestHedger_OpensAdditionalShort_WhenWalletExceedsCurrentHedge(t *testing.T)
 	if o.ReduceOnly {
 		t.Errorf("reduceOnly=true; want false for new short")
 	}
-	if o.ContractsUSD != 75 {
-		t.Errorf("contracts=%.2f want 75", o.ContractsUSD)
+	if o.ContractsUSD != 200 {
+		t.Errorf("contracts=%.2f want 200", o.ContractsUSD)
 	}
 }
 
-// 2. Wallet shrinks below current short → reduce-only buy.
+// 2. Wallet shrinks below current short → reduce-only buy (lot-aligned).
 func TestHedger_ReducesShort_WhenWalletShrinksBelowHedge(t *testing.T) {
+	// delta = $80 - $200 = -$120 → rounded down to $100
 	fb := &fakeBitmex{
 		wallet:   &WalletBalance{XBT: 0.001047, MarkPrice: 76400, USD: 80},
-		position: &PositionInfo{Symbol: "XBTUSD", CurrentQty: -125, NotionalUSD: -125, MarkPrice: 76400},
+		position: &PositionInfo{Symbol: "XBTUSD", CurrentQty: -200, NotionalUSD: -200, MarkPrice: 76400},
 	}
 	h := mkHedger(t, DefaultConfig(), fb)
 
@@ -110,8 +112,8 @@ func TestHedger_ReducesShort_WhenWalletShrinksBelowHedge(t *testing.T) {
 	if !o.ReduceOnly {
 		t.Errorf("reduceOnly=false; want true for shrink")
 	}
-	if o.ContractsUSD != 45 {
-		t.Errorf("contracts=%.2f want 45", o.ContractsUSD)
+	if o.ContractsUSD != 100 {
+		t.Errorf("contracts=%.2f want 100", o.ContractsUSD)
 	}
 }
 
@@ -135,8 +137,9 @@ func TestHedger_NoActionWithinThreshold(t *testing.T) {
 
 // 4. Cooldown blocks rapid re-trade.
 func TestHedger_CooldownBlocksRapidTrades(t *testing.T) {
+	// delta = $250 - $50 = $200 → exactly one lot
 	fb := &fakeBitmex{
-		wallet:   &WalletBalance{XBT: 0.001638, MarkPrice: 76400, USD: 125},
+		wallet:   &WalletBalance{XBT: 0.003272, MarkPrice: 76400, USD: 250},
 		position: &PositionInfo{Symbol: "XBTUSD", CurrentQty: -50, NotionalUSD: -50, MarkPrice: 76400},
 	}
 	h := mkHedger(t, DefaultConfig(), fb)
@@ -264,8 +267,9 @@ func TestHedger_RefusesOnRunawayDelta(t *testing.T) {
 
 // 10. Dry-run computes action but never places an order.
 func TestHedger_DryRunPlacesNoOrder(t *testing.T) {
+	// delta = $200 - $50 = $150 → rounded to $100
 	fb := &fakeBitmex{
-		wallet:   &WalletBalance{XBT: 0.001638, MarkPrice: 76400, USD: 125},
+		wallet:   &WalletBalance{XBT: 0.002618, MarkPrice: 76400, USD: 200},
 		position: &PositionInfo{Symbol: "XBTUSD", CurrentQty: -50, NotionalUSD: -50, MarkPrice: 76400},
 	}
 	h := mkHedger(t, DefaultConfig(), fb)
@@ -278,7 +282,28 @@ func TestHedger_DryRunPlacesNoOrder(t *testing.T) {
 	if len(fb.placed) != 0 {
 		t.Fatalf("dry-run must not place orders; placed=%d", len(fb.placed))
 	}
-	if r.OrderUSD != 75 {
-		t.Errorf("dry-run order_usd=%.2f want 75", r.OrderUSD)
+	if r.OrderUSD != 100 {
+		t.Errorf("dry-run order_usd=%.2f want 100", r.OrderUSD)
+	}
+}
+
+// 11. Delta below one XBTUSD lot ($100) → skip_lot_size, no order.
+func TestHedger_SkipsBelowLotSize(t *testing.T) {
+	// wallet=$91.42, no existing short → delta=$91.42, rounds to $0
+	fb := &fakeBitmex{
+		wallet:   &WalletBalance{XBT: 0.000951, MarkPrice: 96100, USD: 91.42},
+		position: &PositionInfo{Symbol: "XBTUSD", CurrentQty: 0, NotionalUSD: 0, MarkPrice: 96100},
+	}
+	cfg := DefaultConfig()
+	cfg.RunawayMultiplier = 0 // disable; current=0 means ratio undefined
+	h := mkHedger(t, cfg, fb)
+
+	r := h.RunOnce(context.Background(), false)
+
+	if r.Action != "skip_lot_size" {
+		t.Fatalf("action=%q want skip_lot_size", r.Action)
+	}
+	if len(fb.placed) != 0 {
+		t.Fatalf("expected 0 orders, got %d", len(fb.placed))
 	}
 }
