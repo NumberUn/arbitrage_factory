@@ -53,6 +53,13 @@ SYMBOL_UNIVERSE: dict[str, dict[str, str]] = {
         "toobit":      "BTC-SWAP-USDT",
         "bingx":       "BTC-USDT",
     },
+    # T-086: BitMEX-only canonical entry to fetch the LINEAR (USDT-margined)
+    # variant of BTC for inverse-vs-linear funding equivalence comparison.
+    # Only contains the BitMEX entry on purpose — analyze.py can still group
+    # by canonical symbol; cross-exchange comparison stays anchored on "BTC".
+    "BTC_USDT": {
+        "bitmex":      "XBTUSDT",
+    },
     "ETH": {
         "binance":     "ETHUSDT",
         "bitmex":      "ETHUSD",          # legacy USD-settled inverse perp
@@ -62,6 +69,13 @@ SYMBOL_UNIVERSE: dict[str, dict[str, str]] = {
         "hyperliquid": "ETH",
         "toobit":      "ETH-SWAP-USDT",
         "bingx":       "ETH-USDT",
+    },
+    # T-086: BitMEX-only canonical entry to fetch the LINEAR (USDT-margined)
+    # variant of ETH for inverse-vs-linear funding equivalence comparison.
+    # Only contains the BitMEX entry on purpose — analyze.py can still group
+    # by canonical symbol; cross-exchange comparison stays anchored on "ETH".
+    "ETH_USDT": {
+        "bitmex":      "ETHUSDT",
     },
     "SOL": {
         "binance":     "SOLUSDT",
@@ -108,9 +122,16 @@ SYMBOL_UNIVERSE: dict[str, dict[str, str]] = {
 }
 
 
+# T-086: BitMEX-only single-exchange entries used solely for inverse-vs-linear
+# comparison; they're not meant to participate in pairwise cross-exchange stats.
+T086_SINGLE_EXCHANGE_SYMBOLS = ("BTC_USDT", "ETH_USDT")
+
 # Sanity check at import time: every entry must have >= 2 exchanges (otherwise
-# there's nothing to compare against in pairwise_stats).
+# there's nothing to compare against in pairwise_stats). T-086 single-exchange
+# entries are exempt.
 for _canonical, _ex_map in SYMBOL_UNIVERSE.items():
+    if _canonical in T086_SINGLE_EXCHANGE_SYMBOLS:
+        continue
     if len(_ex_map) < 2:
         raise AssertionError(
             f"{_canonical}: only {len(_ex_map)} exchange entries; need >= 2"
@@ -119,4 +140,7 @@ for _canonical, _ex_map in SYMBOL_UNIVERSE.items():
 # Symbols added by T-076 (everything that isn't BTC/ETH/SOL). analyze.py uses
 # this to label the "Small/Mid-Cap Top Combos" section.
 T073_SYMBOLS = ("BTC", "ETH", "SOL")
-T076_NEW_SYMBOLS = tuple(s for s in SYMBOL_UNIVERSE if s not in T073_SYMBOLS)
+T076_NEW_SYMBOLS = tuple(
+    s for s in SYMBOL_UNIVERSE
+    if s not in T073_SYMBOLS and s not in T086_SINGLE_EXCHANGE_SYMBOLS
+)
