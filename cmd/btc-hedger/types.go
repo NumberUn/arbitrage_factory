@@ -66,3 +66,22 @@ type PositionInfo struct {
 	MarkPrice   float64
 	AvgEntry    float64
 }
+
+// FundingPayment is one observed crystallization on a BitMEX perp.
+//
+// Mirrors cmd/funding-executor/types.go FundingPayment so the two structs can
+// later be lifted into a shared package. For XBTUSD inverse the rate is the
+// raw decimal rate (e.g. 0.0001 == 1 bp), Symbol is "XBTUSD", and
+// IntervalHours is parsed from the BitMEX `fundingInterval` ISO offset (8h
+// for XBTUSD as of writing).
+//
+// Amount is NOT returned by BitMEX directly — the funding endpoint only
+// yields ts + rate. Callers compute the USD amount from the position size at
+// crystallization time using `amount_usd = -currentQty * rate` for inverse
+// contracts (1 ct = $1, sign convention: short→positive amount when rate>0).
+type FundingPayment struct {
+	Ts            time.Time
+	Rate          float64
+	Symbol        string
+	IntervalHours int
+}

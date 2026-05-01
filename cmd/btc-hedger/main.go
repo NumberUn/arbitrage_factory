@@ -24,9 +24,14 @@ import (
 // Env vars:
 //   BITMEX_API_KEY, BITMEX_API_SECRET                     (required for trading)
 //   TELEGRAM_BOT_TOKEN, TELEGRAM_FUNDING_CHAT_ID          (with fallback chain)
-//   BTC_HEDGER_THRESHOLD_USD              default 10
-//   BTC_HEDGER_COOLDOWN_SECONDS           default 30
-//   BTC_HEDGER_POLL_INTERVAL_SECONDS      default 60
+//   BTC_HEDGER_THRESHOLD_USD                  default 10
+//   BTC_HEDGER_COOLDOWN_SECONDS               default 30
+//   BTC_HEDGER_POLL_INTERVAL_SECONDS          default 60
+//   BTC_HEDGER_FUNDING_POLL_INTERVAL_SECONDS  default 60
+//   POSTGRES_HOST/PORT/USER/PASSWORD/DB                   (optional: persist
+//     XBTUSD funding crystallizations to btc_hedger_funding_payments. If any
+//     of the five vars is missing, persistence is disabled and the tracker
+//     still posts to Telegram.)
 // =============================================================================
 
 func main() {
@@ -65,7 +70,18 @@ Usage:
 	os.Exit(2)
 }
 
-func buildHedger(log *zap.Logger) *Hedger {
+// buildContext bundles all the wired-up components the daemon and CLI helpers
+// need. Constructed once per command so everything shares the same BitMEX
+// client, telegram sender, and config-derived intervals.
+type buildContext struct {
+	hedger              *Hedger
+	client              *BitMEXClient
+	telegram            *Telegram
+	store               *Store // nil when POSTGRES_* env vars unset
+	fundingPollInterval time.Duration
+}
+
+func buildAll(log *zap.Logger) *buildContext {
 	cfg := DefaultConfig()
 	if v := os.Getenv("BTC_HEDGER_THRESHOLD_USD"); v != "" {
 		if f, err := strconv.ParseFloat(v, 64); err == nil {
@@ -86,6 +102,15 @@ func buildHedger(log *zap.Logger) *Hedger {
 	// the order leaves the position uncovered for an extra polling interval.
 	// RunawayMultiplier handles bad-API-data protection upstream.
 
+	// Funding tracker has its own interval — a different rhythm than the
+	// position poll is fine because BitMEX crystallizes funding only every 8h.
+	fundingPoll := 60 * time.Second
+	if v := os.Getenv("BTC_HEDGER_FUNDING_POLL_INTERVAL_SECONDS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			fundingPoll = time.Duration(n) * time.Second
+		}
+	}
+
 	bmKey := os.Getenv("BITMEX_API_KEY")
 	bmSecret := os.Getenv("BITMEX_API_SECRET")
 	bmFeeBps := 7.5 // BitMEX taker default
@@ -99,15 +124,65 @@ func buildHedger(log *zap.Logger) *Hedger {
 	)
 	tg := NewTelegram(tgToken, tgChat, log)
 
-	return NewHedger(cfg, client, tg, log)
+	// Optional Postgres persistence for XBTUSD funding crystallizations.
+	// Mirrors the env-var contract used by funding-executor (POSTGRES_HOST,
+	// POSTGRES_PORT, POSTGRES_USER, POSTGRES_PASSWORD, POSTGRES_DB). If ANY
+	// var is empty we disable persistence — the tracker keeps posting to
+	// Telegram and updates its in-memory cumulative.
+	store := buildStore(log)
+
+	return &buildContext{
+		hedger:              NewHedger(cfg, client, tg, log),
+		client:              client,
+		telegram:            tg,
+		store:               store,
+		fundingPollInterval: fundingPoll,
+	}
 }
 
-// runDaemon starts the polling loop. Runs until SIGINT/SIGTERM.
+// buildStore returns a connected *Store or nil if Postgres env vars are
+// missing or the connection fails. Failures are logged as warnings; the
+// daemon continues without persistence.
+func buildStore(log *zap.Logger) *Store {
+	host := os.Getenv("POSTGRES_HOST")
+	port := os.Getenv("POSTGRES_PORT")
+	user := os.Getenv("POSTGRES_USER")
+	pass := os.Getenv("POSTGRES_PASSWORD")
+	db := os.Getenv("POSTGRES_DB")
+	if host == "" || port == "" || user == "" || pass == "" || db == "" {
+		log.Warn("btc-hedger: POSTGRES_* env vars incomplete; DB persistence disabled (Telegram still active)")
+		return nil
+	}
+	dsn := fmt.Sprintf("postgres://%s:%s@%s:%s/%s?sslmode=disable",
+		user, pass, host, port, db)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	s, err := NewStore(ctx, dsn)
+	if err != nil {
+		log.Warn("btc-hedger: postgres connect failed; DB persistence disabled",
+			zap.Error(err))
+		return nil
+	}
+	return s
+}
+
+// buildHedger is a thin wrapper retained for the status/hedge subcommands.
+func buildHedger(log *zap.Logger) *Hedger {
+	return buildAll(log).hedger
+}
+
+// runDaemon starts the polling loop. Runs until SIGINT/SIGTERM. Spawns the
+// XBTUSD funding-payment tracker as a sibling goroutine so funding events get
+// posted to Telegram independently of the hedge-action stream.
 func runDaemon(log *zap.Logger) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	h := buildHedger(log)
+	bc := buildAll(log)
+	h := bc.hedger
+	if bc.store != nil {
+		defer bc.store.Close()
+	}
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
@@ -121,8 +196,26 @@ func runDaemon(log *zap.Logger) {
 		zap.Float64("threshold_usd", h.cfg.ThresholdUSD),
 		zap.Duration("cooldown", h.cfg.Cooldown),
 		zap.Duration("poll_interval", h.cfg.PollInterval),
+		zap.Duration("funding_poll_interval", bc.fundingPollInterval),
 	)
+
+	// Nil *Store must become a nil interface, NOT a non-nil interface wrapping
+	// a nil pointer — the tracker checks `f.store != nil` to gate DB writes.
+	var trackerStore fundingStore
+	if bc.store != nil {
+		trackerStore = bc.store
+	}
+	tracker := NewFundingTracker(bc.client, bc.telegram, trackerStore, bc.fundingPollInterval, log)
+	done := make(chan struct{})
+	go func() {
+		tracker.RunFundingLoop(ctx)
+		close(done)
+	}()
+
 	h.Run(ctx)
+	// Hedger.Run returns after ctx is cancelled. Wait for the tracker too so
+	// no in-flight Telegram send is interrupted on shutdown.
+	<-done
 	log.Info("btc-hedger stopped")
 }
 

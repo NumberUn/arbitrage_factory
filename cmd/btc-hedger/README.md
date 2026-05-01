@@ -38,15 +38,21 @@ Every `BTC_HEDGER_POLL_INTERVAL_SECONDS` (default 60s):
 
 ## Environment variables
 
-| Var                                | Default | Notes                                         |
-| ---------------------------------- | ------- | --------------------------------------------- |
-| `BITMEX_API_KEY`                   |         | Required for trading.                         |
-| `BITMEX_API_SECRET`                |         | Required for trading.                         |
-| `BTC_HEDGER_THRESHOLD_USD`         | `10`    | Skip ticks with `|delta| < threshold`.        |
-| `BTC_HEDGER_COOLDOWN_SECONDS`      | `30`    | Min wall-clock between hedge orders.          |
-| `BTC_HEDGER_POLL_INTERVAL_SECONDS` | `60`    | Daemon loop interval.                         |
-| `TELEGRAM_BOT_TOKEN`               |         | If empty, telegram is disabled.               |
-| `TELEGRAM_FUNDING_CHAT_ID`         |         | Falls back to `TELEGRAM_TRADE_CHAT_ID` then `TELEGRAM_CHAT_ID`. |
+| Var                                        | Default | Notes                                         |
+| ------------------------------------------ | ------- | --------------------------------------------- |
+| `BITMEX_API_KEY`                           |         | Required for trading.                         |
+| `BITMEX_API_SECRET`                        |         | Required for trading.                         |
+| `BTC_HEDGER_THRESHOLD_USD`                 | `10`    | Skip ticks with `|delta| < threshold`.        |
+| `BTC_HEDGER_COOLDOWN_SECONDS`              | `30`    | Min wall-clock between hedge orders.          |
+| `BTC_HEDGER_POLL_INTERVAL_SECONDS`         | `60`    | Daemon loop interval.                         |
+| `BTC_HEDGER_FUNDING_POLL_INTERVAL_SECONDS` | `60`    | XBTUSD funding-payment poll interval.         |
+| `TELEGRAM_BOT_TOKEN`                       |         | If empty, telegram is disabled.               |
+| `TELEGRAM_FUNDING_CHAT_ID`                 |         | Falls back to `TELEGRAM_TRADE_CHAT_ID` then `TELEGRAM_CHAT_ID`. |
+
+The service emits a Telegram funding-event message on every XBTUSD funding
+crystallization (BitMEX every 8h). On a fresh deploy the tracker seeds from
+the latest payment without notifying, so historical funding does not flood
+the chat.
 
 ## Safety guards (built in)
 

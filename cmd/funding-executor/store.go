@@ -511,19 +511,40 @@ func (s *Store) InsertHealthSnapshot(ctx context.Context, snap HealthSnapshot) e
 
 // InsertFundingPayment records one observed crystallization. Updates the
 // running total_funding_received_usd on the position row.
-func (s *Store) InsertFundingPayment(ctx context.Context, p FundingPaymentRow) error {
+//
+// T-100: idempotent on (position_id, exchange, ts) via the UNIQUE constraint
+// added in 009_funding_arb_crashsafe.sql. Returns (rowID, inserted, error):
+//   - inserted=true  → new row written and total updated
+//   - inserted=false → duplicate skipped; total NOT updated
+// Callers use `inserted` to decide whether to send a Telegram notification.
+func (s *Store) InsertFundingPayment(ctx context.Context, p FundingPaymentRow) (int64, bool, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return fmt.Errorf("tx begin: %w", err)
+		return 0, false, fmt.Errorf("tx begin: %w", err)
 	}
 	defer tx.Rollback(ctx)
 
 	const insert = `
 		INSERT INTO funding_arb_funding_payments (
-			position_id, exchange, ts, rate, position_size, amount_usd
-		) VALUES ($1, $2, $3, $4, $5, $6)`
-	if _, err := tx.Exec(ctx, insert, p.PositionID, p.Exchange, p.Ts, p.Rate, p.PositionSize, p.AmountUSD); err != nil {
-		return fmt.Errorf("insert payment: %w", err)
+			position_id, exchange, ts, rate, position_size, amount_usd,
+			dydx_balance_usd, bitmex_balance_usd, bitmex_xbt_balance, mark_price_xbtusd
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+		ON CONFLICT (position_id, exchange, ts) DO NOTHING
+		RETURNING id`
+	var rowID int64
+	err = tx.QueryRow(ctx, insert,
+		p.PositionID, p.Exchange, p.Ts, p.Rate, p.PositionSize, p.AmountUSD,
+		p.DydxBalanceUSD, p.BitmexBalanceUSD, p.BitmexXBTBalance, p.MarkPriceXBTUSD,
+	).Scan(&rowID)
+	if err == pgx.ErrNoRows || err == sql.ErrNoRows {
+		// Conflict → duplicate. Commit the empty tx and report inserted=false.
+		if cerr := tx.Commit(ctx); cerr != nil {
+			return 0, false, fmt.Errorf("commit (no-op): %w", cerr)
+		}
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, fmt.Errorf("insert payment: %w", err)
 	}
 
 	const update = `
@@ -531,9 +552,12 @@ func (s *Store) InsertFundingPayment(ctx context.Context, p FundingPaymentRow) e
 		SET total_funding_received_usd = COALESCE(total_funding_received_usd, 0) + $2
 		WHERE id = $1`
 	if _, err := tx.Exec(ctx, update, p.PositionID, p.AmountUSD); err != nil {
-		return fmt.Errorf("update funding total: %w", err)
+		return 0, false, fmt.Errorf("update funding total: %w", err)
 	}
-	return tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return 0, false, fmt.Errorf("commit: %w", err)
+	}
+	return rowID, true, nil
 }
 
 // LastFundingPaymentTs returns the most recent observed funding ts for one leg
@@ -643,6 +667,158 @@ func (s *Store) LatestLiveFundingRates(ctx context.Context, exchLong, exchShort,
 	return l.Float64, sht.Float64, true
 }
 
+// =============================================================================
+// T-100: persisted tier state + reconciliation support.
+// =============================================================================
+
+// TierStateRow mirrors one funding_arb_tier_state row. countdownDeadline /
+// lastAlertSent are zero time.Time when the corresponding column is NULL.
+type TierStateRow struct {
+	PositionID        int64
+	Tier              MarginTier
+	EnteredAt         time.Time
+	CountdownDeadline time.Time
+	LastAlertSent     time.Time
+	ActiveEventID     int64 // 0 when NULL
+}
+
+// LoadActiveTierStates returns every funding_arb_tier_state row joined to the
+// matching position. Used at monitor startup to hydrate tierStates.
+func (s *Store) LoadActiveTierStates(ctx context.Context) ([]TierStateRow, error) {
+	const q = `
+		SELECT t.position_id,
+		       t.tier,
+		       t.entered_at,
+		       COALESCE(t.countdown_deadline, '0001-01-01'::timestamptz),
+		       COALESCE(t.last_alert_sent, '0001-01-01'::timestamptz),
+		       COALESCE(t.active_event_id, 0)
+		FROM funding_arb_tier_state t
+		JOIN funding_arb_positions p ON p.id = t.position_id
+		WHERE p.status = 'holding'`
+	rows, err := s.pool.Query(ctx, q)
+	if err != nil {
+		return nil, fmt.Errorf("load tier states: %w", err)
+	}
+	defer rows.Close()
+	var out []TierStateRow
+	for rows.Next() {
+		var r TierStateRow
+		var tier string
+		if err := rows.Scan(&r.PositionID, &tier, &r.EnteredAt,
+			&r.CountdownDeadline, &r.LastAlertSent, &r.ActiveEventID); err != nil {
+			return nil, fmt.Errorf("scan tier state: %w", err)
+		}
+		r.Tier = MarginTier(tier)
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// UpsertTierState writes (or updates) one row in funding_arb_tier_state. Zero
+// times are persisted as NULL; zero ActiveEventID becomes NULL.
+func (s *Store) UpsertTierState(ctx context.Context, r TierStateRow) error {
+	var deadline, alert interface{}
+	if !r.CountdownDeadline.IsZero() {
+		deadline = r.CountdownDeadline
+	}
+	if !r.LastAlertSent.IsZero() {
+		alert = r.LastAlertSent
+	}
+	var eventID interface{}
+	if r.ActiveEventID != 0 {
+		eventID = r.ActiveEventID
+	}
+	const q = `
+		INSERT INTO funding_arb_tier_state (
+			position_id, tier, entered_at, countdown_deadline,
+			last_alert_sent, active_event_id, updated_at
+		) VALUES ($1, $2, $3, $4, $5, $6, NOW())
+		ON CONFLICT (position_id) DO UPDATE SET
+			tier = EXCLUDED.tier,
+			entered_at = EXCLUDED.entered_at,
+			countdown_deadline = EXCLUDED.countdown_deadline,
+			last_alert_sent = EXCLUDED.last_alert_sent,
+			active_event_id = EXCLUDED.active_event_id,
+			updated_at = NOW()`
+	_, err := s.pool.Exec(ctx, q,
+		r.PositionID, string(r.Tier), r.EnteredAt, deadline, alert, eventID)
+	if err != nil {
+		return fmt.Errorf("upsert tier state: %w", err)
+	}
+	return nil
+}
+
+// DeleteTierState removes the row for a position (called when tier returns to
+// GREEN). No-op if the row doesn't exist.
+func (s *Store) DeleteTierState(ctx context.Context, positionID int64) error {
+	_, err := s.pool.Exec(ctx,
+		`DELETE FROM funding_arb_tier_state WHERE position_id = $1`, positionID)
+	if err != nil {
+		return fmt.Errorf("delete tier state: %w", err)
+	}
+	return nil
+}
+
+// ListNonTerminalPositions returns rows in status IN ('opening','closing').
+// Used by reconcileOnStartup to detect rows stuck mid-flight.
+func (s *Store) ListNonTerminalPositions(ctx context.Context) ([]ArbPosition, error) {
+	const q = `
+		SELECT id, combo_name, exch_long, exch_short, symbol, status,
+		       COALESCE(opened_at, '0001-01-01'::timestamptz),
+		       COALESCE(closed_at, '0001-01-01'::timestamptz),
+		       notional_usd,
+		       COALESCE(leg_long_size, 0), COALESCE(leg_short_size, 0),
+		       COALESCE(leg_long_entry_price, 0), COALESCE(leg_short_entry_price, 0),
+		       COALESCE(leg_long_exit_price, 0), COALESCE(leg_short_exit_price, 0),
+		       COALESCE(expected_apr_pct, 0),
+		       COALESCE(realized_pnl_usd, 0),
+		       COALESCE(total_entry_fees_usd, 0),
+		       COALESCE(total_exit_fees_usd, 0),
+		       COALESCE(total_funding_received_usd, 0),
+		       COALESCE(close_reason, ''),
+		       COALESCE(notes, ''),
+		       COALESCE(leverage, 1),
+		       COALESCE(partial_close_count, 0),
+		       COALESCE(combo_type, combo_name),
+		       COALESCE(leg_hedge_size, 0),
+		       COALESCE(leg_hedge_entry_price, 0),
+		       COALESCE(leg_hedge_exit_price, 0),
+		       COALESCE(leg_hedge_exchange, ''),
+		       COALESCE(leg_hedge_symbol, '')
+		FROM funding_arb_positions
+		WHERE status IN ('opening','closing')
+		ORDER BY id`
+	rows, err := s.pool.Query(ctx, q)
+	if err != nil {
+		return nil, fmt.Errorf("list non-terminal: %w", err)
+	}
+	defer rows.Close()
+	var out []ArbPosition
+	for rows.Next() {
+		var p ArbPosition
+		if err := rows.Scan(
+			&p.ID, &p.ComboName, &p.ExchLong, &p.ExchShort, &p.Symbol, &p.Status,
+			&p.OpenedAt, &p.ClosedAt,
+			&p.NotionalUSD,
+			&p.LegLongSize, &p.LegShortSize,
+			&p.LegLongEntryPrice, &p.LegShortEntryPrice,
+			&p.LegLongExitPrice, &p.LegShortExitPrice,
+			&p.ExpectedAPRPct,
+			&p.RealizedPnLUSD,
+			&p.TotalEntryFeesUSD, &p.TotalExitFeesUSD,
+			&p.TotalFundingReceivedUSD,
+			&p.CloseReason, &p.Notes,
+			&p.Leverage, &p.PartialCloseCount, &p.ComboType,
+			&p.LegHedgeSize, &p.LegHedgeEntryPrice, &p.LegHedgeExitPrice,
+			&p.LegHedgeExchange, &p.LegHedgeSymbol,
+		); err != nil {
+			return nil, fmt.Errorf("scan: %w", err)
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
 // HealthSnapshot is the in-memory representation of one snapshot row.
 type HealthSnapshot struct {
 	PositionID     int64
@@ -656,6 +832,10 @@ type HealthSnapshot struct {
 }
 
 // FundingPaymentRow is the in-memory representation of one payment row.
+//
+// T-101: balance-snapshot pointers persisted alongside the payment so net
+// realized profit can be reconstructed from balance deltas + sum(AmountUSD).
+// Pointer fields distinguish "no data" (fetch errored) from a true zero.
 type FundingPaymentRow struct {
 	PositionID   int64
 	Exchange     string
@@ -663,4 +843,10 @@ type FundingPaymentRow struct {
 	Rate         float64
 	PositionSize float64
 	AmountUSD    float64
+
+	// T-101 balance snapshot. Nil when the underlying balance fetch failed.
+	DydxBalanceUSD   *float64
+	BitmexBalanceUSD *float64
+	BitmexXBTBalance *float64
+	MarkPriceXBTUSD  *float64
 }

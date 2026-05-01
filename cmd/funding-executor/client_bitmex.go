@@ -618,6 +618,9 @@ func (b *BitMEXClient) GetAccountBalance(ctx context.Context) (*AccountBalance, 
 	}
 
 	var xbtUSD, xbtFreeUSD, usdtUSD, usdtFreeUSD float64
+	// T-101: surface the raw XBt equity (BTC) and the XBTUSD mark price used
+	// for the USD conversion so callers can persist the exact snapshot.
+	var xbtBalanceBTC, xbtMarkPrice float64
 
 	if xbtErr == nil {
 		var m marginResp
@@ -625,6 +628,7 @@ func (b *BitMEXClient) GetAccountBalance(ctx context.Context) (*AccountBalance, 
 			// Convert satoshi → BTC, then BTC → USD via current XBT mark price.
 			btcEquity := m.MarginBalance / 1e8
 			btcFree := m.AvailableMargin / 1e8
+			xbtBalanceBTC = btcEquity
 			if btcEquity != 0 || btcFree != 0 {
 				xbtMark, err := b.fetchMarkPrice(ctx, "XBTUSD")
 				if err != nil {
@@ -633,6 +637,7 @@ func (b *BitMEXClient) GetAccountBalance(ctx context.Context) (*AccountBalance, 
 				} else {
 					xbtUSD = btcEquity * xbtMark
 					xbtFreeUSD = btcFree * xbtMark
+					xbtMarkPrice = xbtMark
 				}
 			}
 		}
@@ -661,6 +666,8 @@ func (b *BitMEXClient) GetAccountBalance(ctx context.Context) (*AccountBalance, 
 		Raw:                  truncateRaw(rawCombined),
 		BitmexBalanceXBtUSD:  xbtUSD,
 		BitmexBalanceUSDtUSD: usdtUSD,
+		BitmexXBTBalance:     xbtBalanceBTC,
+		MarkPriceXBTUSD:      xbtMarkPrice,
 	}, nil
 }
 

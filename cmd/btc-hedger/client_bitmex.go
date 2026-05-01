@@ -285,6 +285,62 @@ func (b *BitMEXClient) PlaceMarketOrder(ctx context.Context, o MarketOrder) (*Or
 	}, nil
 }
 
+// GetLastFundingPayment fetches the most recent funding crystallization for
+// the given symbol on BitMEX. Returns (nil, nil) if there is no payment yet.
+//
+// Endpoint (verified against analyzer/funding_research/fetch.py and
+// cmd/funding-executor/client_bitmex.go):
+//   GET /api/v1/funding?symbol=XBTUSD&count=1&reverse=true
+// Response shape (one element when reverse+count=1):
+//   { "timestamp":"<iso8601>", "symbol":"XBTUSD",
+//     "fundingInterval":"2000-01-01T08:00:00.000Z",
+//     "fundingRate":<num>, "fundingRateDaily":<num> }
+//
+// The returned FundingPayment has Ts, Rate (decimal — 0.0001 == 1 bp), Symbol,
+// and IntervalHours parsed from the ISO offset. The endpoint does NOT return a
+// per-row USD amount — callers compute it from the position size at the time
+// of detection.
+func (b *BitMEXClient) GetLastFundingPayment(ctx context.Context, symbol string) (*FundingPayment, error) {
+	path := fmt.Sprintf("/api/v1/funding?symbol=%s&count=1&reverse=true", symbol)
+	raw, err := b.doRequest(ctx, "GET", path, "")
+	if err != nil {
+		return nil, fmt.Errorf("bitmex funding: %w", err)
+	}
+	var arr []struct {
+		Timestamp       string  `json:"timestamp"`
+		Symbol          string  `json:"symbol"`
+		FundingInterval string  `json:"fundingInterval"`
+		FundingRate     float64 `json:"fundingRate"`
+	}
+	if err := json.Unmarshal(raw, &arr); err != nil {
+		return nil, fmt.Errorf("bitmex parse funding: %w", err)
+	}
+	if len(arr) == 0 {
+		return nil, nil
+	}
+	row := arr[0]
+	ts, _ := time.Parse(time.RFC3339Nano, row.Timestamp)
+	intervalH := 8 // default for XBTUSD inverse
+	if row.FundingInterval != "" {
+		if t, err := time.Parse(time.RFC3339Nano, row.FundingInterval); err == nil {
+			h := t.UTC().Hour()
+			if h > 0 {
+				intervalH = h
+			}
+		}
+	}
+	out := &FundingPayment{
+		Ts:            ts,
+		Rate:          row.FundingRate,
+		Symbol:        row.Symbol,
+		IntervalHours: intervalH,
+	}
+	if out.Symbol == "" {
+		out.Symbol = symbol
+	}
+	return out, nil
+}
+
 func mapBitmexStatus(s string) string {
 	switch s {
 	case "Filled":

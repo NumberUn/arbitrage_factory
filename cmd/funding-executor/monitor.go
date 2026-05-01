@@ -124,9 +124,28 @@ func runMonitor(ctx context.Context, d *deps) {
 	var mu sync.Mutex
 	lastPayTs := map[string]time.Time{}
 
-	// Per-position tier state, keyed by position ID. In-memory only.
+	// Per-position tier state, keyed by position ID. T-100: hydrated from
+	// funding_arb_tier_state on startup so RED countdowns and active alerts
+	// survive monitor restart.
 	tierStates := map[int64]*marginState{}
 	thresholds := loadMarginThresholds()
+	if rows, err := d.store.LoadActiveTierStates(ctx); err != nil {
+		d.log.Error("monitor: tier-state hydrate failed (continuing with empty state)",
+			zap.Error(err))
+	} else {
+		for _, r := range rows {
+			tierStates[r.PositionID] = &marginState{
+				tier:              r.Tier,
+				enteredAt:         r.EnteredAt,
+				countdownDeadline: r.CountdownDeadline,
+				lastAlertSent:     r.LastAlertSent,
+				activeEventID:     r.ActiveEventID,
+			}
+		}
+		if len(rows) > 0 {
+			d.log.Info("monitor: tier-state hydrated", zap.Int("rows", len(rows)))
+		}
+	}
 
 	tick := time.NewTicker(monitorTickInterval)
 	defer tick.Stop()
@@ -351,6 +370,10 @@ func monitorOne(ctx context.Context, d *deps, p ArbPosition,
 		st.tier = TierGreen
 		st.countdownDeadline = time.Time{}
 		st.activeEventID = 0
+		if err := d.store.DeleteTierState(ctx, p.ID); err != nil {
+			d.log.Warn("monitor: DeleteTierState (post-partial) failed",
+				zap.Int64("position_id", p.ID), zap.Error(err))
+		}
 		return
 	}
 
@@ -371,6 +394,24 @@ func monitorOne(ctx context.Context, d *deps, p ArbPosition,
 		if err := closePosition(ctx, d, fresh, closeReason); err != nil {
 			d.log.Error("monitor: close failed", zap.Int64("id", p.ID), zap.Error(err))
 		}
+	}
+}
+
+// persistTierState upserts the in-memory marginState into the
+// funding_arb_tier_state table. Errors are logged, never returned, so a
+// transient DB blip can't break the tier transition itself.
+func persistTierState(ctx context.Context, d *deps, posID int64, st *marginState) {
+	row := TierStateRow{
+		PositionID:        posID,
+		Tier:              st.tier,
+		EnteredAt:         st.enteredAt,
+		CountdownDeadline: st.countdownDeadline,
+		LastAlertSent:     st.lastAlertSent,
+		ActiveEventID:     st.activeEventID,
+	}
+	if err := d.store.UpsertTierState(ctx, row); err != nil {
+		d.log.Warn("monitor: UpsertTierState failed",
+			zap.Int64("position_id", posID), zap.Error(err))
 	}
 }
 
@@ -478,6 +519,7 @@ func evolveTierState(ctx context.Context, d *deps, p *ArbPosition, st *marginSta
 				RecommendedAction: "immediate full close (no countdown)",
 			})
 			st.activeEventID = id
+			persistTierState(ctx, d, p.ID, st)
 			critical(d, formatHardStopMessage(p, spec, worstLeg, maxPct, longPct, shortPct, hedgePct))
 		}
 		return tierActionFullClose
@@ -511,6 +553,13 @@ func evolveTierState(ctx context.Context, d *deps, p *ArbPosition, st *marginSta
 			st.activeEventID = id
 			notifyTierTransition(d, p, spec, cur, worstLeg, maxPct, longPct, shortPct, hedgePct, st.countdownDeadline)
 			st.lastAlertSent = now
+			persistTierState(ctx, d, p.ID, st)
+		} else {
+			// Returned to GREEN: clear the persisted row.
+			if err := d.store.DeleteTierState(ctx, p.ID); err != nil {
+				d.log.Warn("monitor: DeleteTierState failed",
+					zap.Int64("position_id", p.ID), zap.Error(err))
+			}
 		}
 	} else if cur != TierGreen {
 		// Same tier as before — re-alert on cooldown.
@@ -518,6 +567,7 @@ func evolveTierState(ctx context.Context, d *deps, p *ArbPosition, st *marginSta
 		if cd > 0 && now.Sub(st.lastAlertSent) >= cd {
 			notifyTierTransition(d, p, spec, cur, worstLeg, maxPct, longPct, shortPct, hedgePct, st.countdownDeadline)
 			st.lastAlertSent = now
+			persistTierState(ctx, d, p.ID, st)
 		}
 	}
 
@@ -674,6 +724,12 @@ func recordCrystallizationIfNew(ctx context.Context, d *deps, p ArbPosition, spe
 	}
 	amount := sign * pay.Rate * notional
 
+	// T-101: capture both legs' balance snapshots BEFORE persisting so the
+	// Postgres row reflects the exact state at observation time. The same
+	// values feed the enriched Telegram message below — no duplicate REST.
+	dydxBal, dydxBalErr := d.dydx.GetAccountBalance(ctx)
+	bmBal, bmBalErr := d.bitmex.GetAccountBalance(ctx)
+
 	row := FundingPaymentRow{
 		PositionID:   p.ID,
 		Exchange:     exch,
@@ -682,16 +738,49 @@ func recordCrystallizationIfNew(ctx context.Context, d *deps, p ArbPosition, spe
 		PositionSize: legSize,
 		AmountUSD:    amount,
 	}
-	if err := d.store.InsertFundingPayment(ctx, row); err != nil {
+	// Net-profit math: balance deltas at funding events. TotalEquityUSD captures
+	// realized + unrealized P&L on the account at the snapshot — FreeUSD would
+	// miss locked margin and skew running attribution.
+	// Persist a true zero when the fetch SUCCEEDED but the wallet is empty;
+	// nil-pointer is reserved for genuine fetch errors.
+	if dydxBalErr == nil && dydxBal != nil {
+		v := dydxBal.TotalEquityUSD
+		row.DydxBalanceUSD = &v
+	}
+	if bmBalErr == nil && bmBal != nil {
+		usd := bmBal.TotalEquityUSD
+		row.BitmexBalanceUSD = &usd
+		xbt := bmBal.BitmexXBTBalance
+		row.BitmexXBTBalance = &xbt
+		if bmBal.MarkPriceXBTUSD != 0 {
+			mp := bmBal.MarkPriceXBTUSD
+			row.MarkPriceXBTUSD = &mp
+		}
+	}
+
+	_, inserted, err := d.store.InsertFundingPayment(ctx, row)
+	if err != nil {
 		d.log.Error("monitor: insert funding payment failed",
 			zap.Int64("position_id", p.ID),
 			zap.String("exchange", exch),
 			zap.Error(err))
 		return
 	}
+	// Always advance the in-memory cache past this ts so we don't re-attempt
+	// the same row on every tick — duplicates are caught by ON CONFLICT.
 	mu.Lock()
 	cache[key] = pay.Ts
 	mu.Unlock()
+	if !inserted {
+		// Defense-in-depth: UNIQUE caught a duplicate the in-memory cache
+		// missed (e.g. after a restart, ts microsecond-truncation). Do NOT
+		// update the running total or notify Telegram.
+		d.log.Warn("monitor: duplicate funding payment skipped",
+			zap.Int64("position_id", p.ID),
+			zap.String("exchange", exch),
+			zap.Time("ts", pay.Ts))
+		return
+	}
 	d.log.Info("funding crystallization recorded",
 		zap.Int64("position_id", p.ID),
 		zap.String("exchange", exch),
@@ -708,10 +797,9 @@ func recordCrystallizationIfNew(ctx context.Context, d *deps, p ArbPosition, spe
 		holdDur = time.Since(p.OpenedAt)
 	}
 
-	// T-092: enrich with current balances + projected APR. Failures here MUST
-	// NOT block the notification — render an inline error and continue.
-	dydxBal, dydxBalErr := d.dydx.GetAccountBalance(ctx)
-	bmBal, bmBalErr := d.bitmex.GetAccountBalance(ctx)
+	// T-092: enrich with current balances + projected APR. Failures from the
+	// pre-insert balance fetches above (dydxBalErr / bmBalErr) MUST NOT block
+	// the notification — render an inline error and continue.
 	gross, net, _, info, noData, _ := projectedAPR(ctx, d.store, &p, spec)
 	notify(d, formatEnrichedFundingMessage(
 		&p, spec, exch, legSymbol, intervalHours,

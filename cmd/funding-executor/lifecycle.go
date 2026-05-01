@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"sync"
 	"time"
 
 	"go.uber.org/zap"
@@ -694,91 +695,146 @@ func partialClosePosition(ctx context.Context, d *deps, p *ArbPosition, fraction
 	}
 
 	hedgePresent := spec.HasHedge && p.LegHedgeSize > 0
-	closeLong := p.LegLongSize * fraction
-	closeShort := p.LegShortSize * fraction
-	closeHedge := 0.0
-	if hedgePresent {
-		closeHedge = p.LegHedgeSize * fraction
+
+	// T-102: Per-leg target tracking. Each attempt only re-issues legs that
+	// have NOT yet hit their target; cumulative fills across attempts feed the
+	// DB update so on-exchange and local state stay in sync.
+	const (
+		partialCloseMaxAttempts = 2
+		partialCloseTolerance   = 0.95 // accept ≥95% of target as "done"
+	)
+	const (
+		legLong  = "long"
+		legShort = "short"
+		legHedge = "hedge"
+	)
+
+	target := map[string]float64{
+		legLong:  p.LegLongSize * fraction,
+		legShort: p.LegShortSize * fraction,
 	}
+	minSize := map[string]float64{
+		legLong:  spec.MinSizeLong,
+		legShort: spec.MinSizeShort,
+	}
+	if hedgePresent {
+		target[legHedge] = p.LegHedgeSize * fraction
+		minSize[legHedge] = spec.HedgeMinSize
+	}
+
+	actualClosed := map[string]float64{legLong: 0, legShort: 0, legHedge: 0}
+	totalFees := 0.0
 
 	type legResult struct {
 		res *OrderResult
 		err error
 	}
-	var longRes, shortRes, hedgeRes legResult
 
-	placeAll := func() {
-		longRes = legResult{}
-		shortRes = legResult{}
-		hedgeRes = legResult{}
+	for attempt := 1; attempt <= partialCloseMaxAttempts; attempt++ {
+		// Compute remaining size to close for each leg whose target is not yet met.
+		remaining := map[string]float64{}
+		for leg, t := range target {
+			r := t - actualClosed[leg]
+			// Skip if already at/over tolerance OR remaining is below the
+			// exchange's per-leg minimum (would be rejected anyway).
+			if actualClosed[leg] >= t*partialCloseTolerance {
+				continue
+			}
+			if r < minSize[leg] {
+				continue
+			}
+			remaining[leg] = r
+		}
+		if len(remaining) == 0 {
+			break
+		}
+		if attempt > 1 {
+			d.log.Warn("partialClose: retrying unfilled legs",
+				zap.Int64("id", p.ID), zap.Int("attempt", attempt),
+				zap.Int("legs_remaining", len(remaining)))
+		}
+
+		results := map[string]legResult{}
+		var resMu sync.Mutex
 		g, gctx := errgroup.WithContext(ctx)
-		g.Go(func() error {
-			r, err := d.dydx.PlaceMarketOrder(gctx, MarketOrder{
-				Symbol:     spec.LongSymbol,
-				Side:       SideSell,
-				Size:       closeLong,
-				ReduceOnly: true,
-				ClientID:   fmt.Sprintf("funding-arb-%d-long-partial-%d", p.ID, p.PartialCloseCount+1),
+		if size, ok := remaining[legLong]; ok {
+			g.Go(func() error {
+				r, err := d.dydx.PlaceMarketOrder(gctx, MarketOrder{
+					Symbol:     spec.LongSymbol,
+					Side:       SideSell,
+					Size:       size,
+					ReduceOnly: true,
+					ClientID:   fmt.Sprintf("funding-arb-%d-long-partial-%d-a%d", p.ID, p.PartialCloseCount+1, attempt),
+				})
+				resMu.Lock()
+				results[legLong] = legResult{res: r, err: err}
+				resMu.Unlock()
+				return nil
 			})
-			longRes.res = r
-			longRes.err = err
-			return nil
-		})
-		g.Go(func() error {
-			r, err := d.bitmex.PlaceMarketOrder(gctx, MarketOrder{
-				Symbol:     spec.ShortSymbol,
-				Side:       SideBuy,
-				Size:       closeShort,
-				ReduceOnly: true,
-				ClientID:   fmt.Sprintf("funding-arb-%d-short-partial-%d", p.ID, p.PartialCloseCount+1),
+		}
+		if size, ok := remaining[legShort]; ok {
+			g.Go(func() error {
+				r, err := d.bitmex.PlaceMarketOrder(gctx, MarketOrder{
+					Symbol:     spec.ShortSymbol,
+					Side:       SideBuy,
+					Size:       size,
+					ReduceOnly: true,
+					ClientID:   fmt.Sprintf("funding-arb-%d-short-partial-%d-a%d", p.ID, p.PartialCloseCount+1, attempt),
+				})
+				resMu.Lock()
+				results[legShort] = legResult{res: r, err: err}
+				resMu.Unlock()
+				return nil
 			})
-			shortRes.res = r
-			shortRes.err = err
-			return nil
-		})
-		if hedgePresent {
+		}
+		if size, ok := remaining[legHedge]; ok {
 			g.Go(func() error {
 				r, err := d.bitmex.PlaceMarketOrder(gctx, MarketOrder{
 					Symbol:     spec.HedgeSymbol,
 					Side:       SideBuy,
-					Size:       closeHedge,
+					Size:       size,
 					ReduceOnly: true,
-					ClientID:   fmt.Sprintf("funding-arb-%d-hedge-partial-%d", p.ID, p.PartialCloseCount+1),
+					ClientID:   fmt.Sprintf("funding-arb-%d-hedge-partial-%d-a%d", p.ID, p.PartialCloseCount+1, attempt),
 				})
-				hedgeRes.res = r
-				hedgeRes.err = err
+				resMu.Lock()
+				results[legHedge] = legResult{res: r, err: err}
+				resMu.Unlock()
 				return nil
 			})
 		}
 		_ = g.Wait()
+
+		// Accumulate fills + fees across the attempt.
+		for _, leg := range []string{legLong, legShort, legHedge} {
+			lr, ok := results[leg]
+			if !ok || lr.err != nil || lr.res == nil {
+				continue
+			}
+			actualClosed[leg] += lr.res.FilledSize
+			totalFees += lr.res.FeeUSD
+		}
 	}
 
-	placeAll()
-
-	allFilled := func() bool {
-		if !isFilled(longRes.res, longRes.err) {
-			return false
+	// Tolerance check: every present leg must be within `tolerance` of target.
+	belowTolerance := func() bool {
+		for leg, t := range target {
+			if actualClosed[leg] < t*partialCloseTolerance {
+				return true
+			}
 		}
-		if !isFilled(shortRes.res, shortRes.err) {
-			return false
-		}
-		if hedgePresent && !isFilled(hedgeRes.res, hedgeRes.err) {
-			return false
-		}
-		return true
+		return false
 	}
 
-	if !allFilled() {
-		// Retry once — this time only re-issuing the legs that failed.
-		// Simpler approach: re-issue the entire batch (reduce-only on already-
-		// closed legs is a benign zero-fill on most exchanges).
-		d.log.Warn("partialClose: retrying after asymmetric fill", zap.Int64("id", p.ID))
-		placeAll()
-	}
-
-	if !allFilled() {
-		// Fall back to FULL close to avoid leaving an asymmetric residual.
-		d.log.Error("partialClose: retry failed — falling back to FULL close", zap.Int64("id", p.ID))
+	if belowTolerance() {
+		d.log.Error("partialClose: leg(s) below tolerance — falling back to FULL close",
+			zap.Int64("id", p.ID),
+			zap.Float64("target_long", target[legLong]),
+			zap.Float64("closed_long", actualClosed[legLong]),
+			zap.Float64("target_short", target[legShort]),
+			zap.Float64("closed_short", actualClosed[legShort]),
+			zap.Float64("target_hedge", target[legHedge]),
+			zap.Float64("closed_hedge", actualClosed[legHedge]),
+		)
 		critical(d, fmt.Sprintf(
 			"PARTIAL-CLOSE FAILED — falling back to FULL close on position #%d (%s)",
 			p.ID, p.ComboName))
@@ -790,35 +846,22 @@ func partialClosePosition(ctx context.Context, d *deps, p *ArbPosition, fraction
 		return closePosition(ctx, d, fresh, "partial_close_fallback_to_full")
 	}
 
-	// Update position sizes in DB and increment counter.
-	newLong := p.LegLongSize - longRes.res.FilledSize
-	newShort := p.LegShortSize - shortRes.res.FilledSize
+	// Update position sizes in DB using CUMULATIVE fills across all attempts.
+	newLong := p.LegLongSize - actualClosed[legLong]
+	newShort := p.LegShortSize - actualClosed[legShort]
 	newHedge := p.LegHedgeSize
 	if hedgePresent {
-		newHedge = p.LegHedgeSize - hedgeRes.res.FilledSize
+		newHedge = p.LegHedgeSize - actualClosed[legHedge]
 	}
 
-	fees := longRes.res.FeeUSD + shortRes.res.FeeUSD
-	if hedgePresent {
-		fees += hedgeRes.res.FeeUSD
-	}
-
-	if err := d.store.RecordPartialClose(ctx, p.ID, newLong, newShort, newHedge, fees, fraction, reason); err != nil {
+	if err := d.store.RecordPartialClose(ctx, p.ID, newLong, newShort, newHedge, totalFees, fraction, reason); err != nil {
 		d.log.Error("RecordPartialClose failed", zap.Error(err))
 		return err
 	}
-	notify(d, formatPartialCloseMessage(p, spec, fraction, fees,
-		longRes.res.FilledSize, shortRes.res.FilledSize,
-		hedgeFilledSizeOrZero(hedgePresent, hedgeRes.res),
+	notify(d, formatPartialCloseMessage(p, spec, fraction, totalFees,
+		actualClosed[legLong], actualClosed[legShort], actualClosed[legHedge],
 	))
 	return nil
-}
-
-func hedgeFilledSizeOrZero(present bool, r *OrderResult) float64 {
-	if !present || r == nil {
-		return 0
-	}
-	return r.FilledSize
 }
 
 // =============================================================================
@@ -1032,14 +1075,24 @@ func computeAutoNotional(ctx context.Context, d *deps, leverage int, buffer floa
 	// Round to NEAREST (not down) so we stay close to target capital deployment;
 	// then guard against falling below min (too few contracts) or over max
 	// (rounding up past the cap) — for the latter we re-floor to fit.
-	ethPos, err := d.bitmex.GetPosition(ctx, bitmexETHSymbol)
+	//
+	// T-092 fix: previously used GetPosition(ETHUSD).MarkPrice to read the index
+	// price. That field is populated only when a position is OPEN — for fresh
+	// auto-open the position is empty and MarkPrice = 0, which tripped
+	// "ethusd mark non-positive" on every cycle. Use the instrument-endpoint
+	// mark price directly, same source ethusdContractUSDValue uses for XBTUSD.
+	bm, ok := d.bitmex.(*BitMEXClient)
+	if !ok {
+		return 0, fmt.Errorf("auto-sizing: bitmex client is not *BitMEXClient")
+	}
+	ethMark, err := bm.fetchMarkPrice(ctx, bitmexETHSymbol)
 	if err != nil {
 		return 0, fmt.Errorf("auto-sizing: ethusd mark fetch: %w", err)
 	}
-	if ethPos == nil || ethPos.MarkPrice <= 0 {
-		return 0, fmt.Errorf("auto-sizing: ethusd mark non-positive")
+	if ethMark <= 0 {
+		return 0, fmt.Errorf("auto-sizing: ethusd mark non-positive (%.4f)", ethMark)
 	}
-	contractUSD, err := ethusdContractUSDValue(ctx, d, ethPos.MarkPrice)
+	contractUSD, err := ethusdContractUSDValue(ctx, d, ethMark)
 	if err != nil {
 		return 0, fmt.Errorf("auto-sizing: ethusd contract value: %w", err)
 	}

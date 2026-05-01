@@ -27,6 +27,13 @@ type AccountBalance struct {
 	// Zero for dYdX or single-currency BitMEX accounts.
 	BitmexBalanceXBtUSD  float64
 	BitmexBalanceUSDtUSD float64
+
+	// T-101: raw BTC equity in the XBt sub-wallet and the XBTUSD mark price
+	// used for the USD conversion. Surfaced so funding-payment rows can record
+	// the exact snapshot used at observation time. Zero when not applicable
+	// (dYdX, or BitMEX call returned no XBt balance).
+	BitmexXBTBalance float64
+	MarkPriceXBTUSD  float64
 }
 
 // Exchange is the trading + read-only state interface used by open/close/monitor.
