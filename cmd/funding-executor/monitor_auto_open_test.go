@@ -166,6 +166,15 @@ func TestAutoOpen_OpensWhenAllConditionsMet(t *testing.T) {
 	// and the legacy 210 expectation still holds. Snap math itself is covered
 	// by TestComputeAutoNotional_SnapsTo* in lifecycle_test.go.
 	overrideContractUSD(t, 1.0)
+	// T-092: stub the BitMEX mark-price fetch (mock isn't *BitMEXClient so the
+	// hookable var must be replaced for the test path).
+	{
+		prev := fetchBitmexMarkPrice
+		fetchBitmexMarkPrice = func(_ context.Context, _ *deps, _ string) (float64, error) {
+			return 2000, nil
+		}
+		t.Cleanup(func() { fetchBitmexMarkPrice = prev })
+	}
 	dy.placeResps = []orderResp{{res: &OrderResult{OrderID: "L", FilledSize: 0.105, FilledPrice: 2000, Status: "filled", FeeUSD: 0.5}}}
 	bm.placeResps = []orderResp{{res: &OrderResult{OrderID: "S", FilledSize: 0.105, FilledPrice: 2000, Status: "filled", FeeUSD: 0.5}}}
 

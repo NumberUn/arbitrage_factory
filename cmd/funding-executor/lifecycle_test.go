@@ -778,20 +778,29 @@ func overrideContractUSD(t *testing.T, value float64) {
 	t.Cleanup(func() { ethusdContractUSDValue = prev })
 }
 
-// stubETHUSDPosition installs a non-zero ETHUSD mark on `bm` so the eth-index
-// price lookup inside computeAutoNotional succeeds.
-func stubETHUSDPosition(bm *mockExchange) {
+// stubETHUSDPosition installs a non-zero ETHUSD mark on `bm` AND overrides the
+// fetchBitmexMarkPrice hook so the mock-driven test path returns 2000 instead
+// of attempting a real *BitMEXClient type assertion (T-092 hookable mark fetch).
+// Restoration of the original fetchBitmexMarkPrice is registered via t.Cleanup.
+func stubETHUSDPosition(t *testing.T, bm *mockExchange) {
+	t.Helper()
 	if bm.positions == nil {
 		bm.positions = map[string]*PositionInfo{}
 	}
 	bm.positions["ETHUSD"] = &PositionInfo{Symbol: "ETHUSD", MarkPrice: 2000}
+
+	prev := fetchBitmexMarkPrice
+	fetchBitmexMarkPrice = func(_ context.Context, _ *deps, _ string) (float64, error) {
+		return 2000, nil
+	}
+	t.Cleanup(func() { fetchBitmexMarkPrice = prev })
 }
 
 func TestComputeAutoNotional_HappyPath(t *testing.T) {
 	d, _, dy, bm := newTestDeps(t)
 	dy.balance = &AccountBalance{Exchange: "dydx", FreeUSD: 60, TotalEquityUSD: 60, Currency: "USDC"}
 	bm.balance = &AccountBalance{Exchange: "bitmex", FreeUSD: 100, TotalEquityUSD: 100, Currency: "MIXED"}
-	stubETHUSDPosition(bm)
+	stubETHUSDPosition(t, bm)
 	// contract_usd = $1 → snap is identity, raw notional preserved.
 	overrideContractUSD(t, 1.0)
 
@@ -809,7 +818,7 @@ func TestComputeAutoNotional_BitMEXBottleneck(t *testing.T) {
 	d, _, dy, bm := newTestDeps(t)
 	dy.balance = &AccountBalance{Exchange: "dydx", FreeUSD: 200, TotalEquityUSD: 200, Currency: "USDC"}
 	bm.balance = &AccountBalance{Exchange: "bitmex", FreeUSD: 30, TotalEquityUSD: 30, Currency: "MIXED"}
-	stubETHUSDPosition(bm)
+	stubETHUSDPosition(t, bm)
 	overrideContractUSD(t, 1.0)
 
 	got, err := computeAutoNotional(context.Background(), d, 5, 0.7, 20, 10000)
@@ -841,7 +850,7 @@ func TestComputeAutoNotional_MaxNotionalCap(t *testing.T) {
 	d, _, dy, bm := newTestDeps(t)
 	dy.balance = &AccountBalance{Exchange: "dydx", FreeUSD: 1_000_000, TotalEquityUSD: 1_000_000, Currency: "USDC"}
 	bm.balance = &AccountBalance{Exchange: "bitmex", FreeUSD: 1_000_000, TotalEquityUSD: 1_000_000, Currency: "MIXED"}
-	stubETHUSDPosition(bm)
+	stubETHUSDPosition(t, bm)
 	overrideContractUSD(t, 1.0)
 
 	got, err := computeAutoNotional(context.Background(), d, 5, 0.7, 20, 10000)
@@ -874,7 +883,7 @@ func TestComputeAutoNotional_SnapsToContractIncrement(t *testing.T) {
 	d, _, dy, bm := newTestDeps(t)
 	dy.balance = &AccountBalance{Exchange: "dydx", FreeUSD: 60, TotalEquityUSD: 60, Currency: "USDC"}
 	bm.balance = &AccountBalance{Exchange: "bitmex", FreeUSD: 100, TotalEquityUSD: 100, Currency: "MIXED"}
-	stubETHUSDPosition(bm)
+	stubETHUSDPosition(t, bm)
 	overrideContractUSD(t, 160.0)
 
 	// raw = min(60,100)*0.7*5 = 210; round(210/160)=1 → snapped 160.
@@ -894,7 +903,7 @@ func TestComputeAutoNotional_SnapsToHigherIncrement(t *testing.T) {
 	// Pick balances that produce raw $260: min(74.286, 200)*0.7*5 = 260.
 	dy.balance = &AccountBalance{Exchange: "dydx", FreeUSD: 74.286, TotalEquityUSD: 74.286, Currency: "USDC"}
 	bm.balance = &AccountBalance{Exchange: "bitmex", FreeUSD: 200, TotalEquityUSD: 200, Currency: "MIXED"}
-	stubETHUSDPosition(bm)
+	stubETHUSDPosition(t, bm)
 	overrideContractUSD(t, 160.0)
 
 	got, err := computeAutoNotional(context.Background(), d, 5, 0.7, 20, 10000)
@@ -914,7 +923,7 @@ func TestComputeAutoNotional_BelowMinAfterSnap(t *testing.T) {
 	// minNotional=20 must still be passable from raw to reach the snap step.
 	dy.balance = &AccountBalance{Exchange: "dydx", FreeUSD: 20, TotalEquityUSD: 20, Currency: "USDC"}
 	bm.balance = &AccountBalance{Exchange: "bitmex", FreeUSD: 100, TotalEquityUSD: 100, Currency: "MIXED"}
-	stubETHUSDPosition(bm)
+	stubETHUSDPosition(t, bm)
 	overrideContractUSD(t, 160.0)
 
 	_, err := computeAutoNotional(context.Background(), d, 5, 0.7, 20, 10000)
@@ -932,7 +941,7 @@ func TestComputeAutoNotional_CapsAndSnaps(t *testing.T) {
 	d, _, dy, bm := newTestDeps(t)
 	dy.balance = &AccountBalance{Exchange: "dydx", FreeUSD: 1_000_000, TotalEquityUSD: 1_000_000, Currency: "USDC"}
 	bm.balance = &AccountBalance{Exchange: "bitmex", FreeUSD: 1_000_000, TotalEquityUSD: 1_000_000, Currency: "MIXED"}
-	stubETHUSDPosition(bm)
+	stubETHUSDPosition(t, bm)
 	overrideContractUSD(t, 160.0)
 
 	got, err := computeAutoNotional(context.Background(), d, 5, 0.7, 20, 10000)
@@ -950,7 +959,7 @@ func TestComputeAutoNotional_ContractValueFetchError(t *testing.T) {
 	d, _, dy, bm := newTestDeps(t)
 	dy.balance = &AccountBalance{Exchange: "dydx", FreeUSD: 60, TotalEquityUSD: 60, Currency: "USDC"}
 	bm.balance = &AccountBalance{Exchange: "bitmex", FreeUSD: 100, TotalEquityUSD: 100, Currency: "MIXED"}
-	stubETHUSDPosition(bm)
+	stubETHUSDPosition(t, bm)
 
 	prev := ethusdContractUSDValue
 	ethusdContractUSDValue = func(_ context.Context, _ *deps, _ float64) (float64, error) {

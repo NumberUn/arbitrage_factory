@@ -980,6 +980,20 @@ func isFilled(r *OrderResult, err error) bool {
 //
 // Worked example (BTC=$80000, ETH=$2000): contract_usd = 100·1e-8·80000·2000 = $160.
 //
+// fetchBitmexMarkPrice retrieves the live BitMEX mark price for a symbol via
+// the instrument endpoint. Implemented as a package var (mirrors
+// ethusdContractUSDValue) so tests can stub without a real *BitMEXClient.
+//
+// Production impl type-asserts the bitmex client to *BitMEXClient and calls
+// the existing fetchMarkPrice helper — no new API call sites.
+var fetchBitmexMarkPrice = func(ctx context.Context, d *deps, symbol string) (float64, error) {
+	bm, ok := d.bitmex.(*BitMEXClient)
+	if !ok {
+		return 0, fmt.Errorf("fetchBitmexMarkPrice: bitmex client is not *BitMEXClient")
+	}
+	return bm.fetchMarkPrice(ctx, symbol)
+}
+
 // Implemented as a package var so tests can override it without needing a real
 // BitMEX client. Production impl uses the cached *BitMEXClient instrument map
 // and the existing fetchMarkPrice("XBTUSD") helper — no new API call sites.
@@ -1080,12 +1094,9 @@ func computeAutoNotional(ctx context.Context, d *deps, leverage int, buffer floa
 	// price. That field is populated only when a position is OPEN — for fresh
 	// auto-open the position is empty and MarkPrice = 0, which tripped
 	// "ethusd mark non-positive" on every cycle. Use the instrument-endpoint
-	// mark price directly, same source ethusdContractUSDValue uses for XBTUSD.
-	bm, ok := d.bitmex.(*BitMEXClient)
-	if !ok {
-		return 0, fmt.Errorf("auto-sizing: bitmex client is not *BitMEXClient")
-	}
-	ethMark, err := bm.fetchMarkPrice(ctx, bitmexETHSymbol)
+	// mark price directly via fetchBitmexMarkPrice (hookable var, mirrors
+	// ethusdContractUSDValue's pattern so tests can stub without a real client).
+	ethMark, err := fetchBitmexMarkPrice(ctx, d, bitmexETHSymbol)
 	if err != nil {
 		return 0, fmt.Errorf("auto-sizing: ethusd mark fetch: %w", err)
 	}
