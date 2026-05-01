@@ -315,7 +315,11 @@ func openPosition(ctx context.Context, d *deps, combo string, notionalUSD float6
 		ExchLong:       spec.LongExch,
 		ExchShort:      spec.ShortExch,
 		Symbol:         spec.Symbol,
-		NotionalUSD:    notionalUSD,
+		// Store the LEVERAGED position notional (not the capital input). Downstream
+		// consumers — effective-APR computation, funding-event Telegram messages,
+		// daily P&L attribution — divide funding-received by NotionalUSD; using
+		// capital here would inflate effective APR by a factor of `leverage`.
+		NotionalUSD:    notionalPerLeg,
 		ExpectedAPRPct: spreadAPR * 100,
 		Leverage:       leverage,
 		ComboType:      spec.Combo,
