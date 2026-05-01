@@ -363,6 +363,8 @@ func TestPartialClose_3Leg_HappyPath(t *testing.T) {
 	}
 }
 
+// T-102: On asymmetric fill, ONLY the failed leg is re-issued. Already-filled
+// legs MUST NOT be re-ordered (would over-close the position).
 func TestPartialClose_RetryOnAsymmetricFill(t *testing.T) {
 	d, ms, dy, bm := newTestDeps(t)
 	id, _ := ms.InsertOpeningPosition(context.Background(), ArbPosition{
@@ -374,7 +376,8 @@ func TestPartialClose_RetryOnAsymmetricFill(t *testing.T) {
 	_ = ms.MarkHoldingHedge(context.Background(), id, 0.0033, 75000)
 	pos, _ := ms.GetPosition(context.Background(), id)
 
-	// First batch: long fails, short OK, hedge OK. Retry: all OK.
+	// First batch: long fails, short OK (hits target), hedge OK (hits target).
+	// Retry: ONLY long is re-issued — short + hedge MUST NOT be re-ordered.
 	dy.placeResps = []orderResp{
 		{err: errors.New("dydx 503")},
 		{res: &OrderResult{OrderID: "PL2", FilledSize: 0.0625, FilledPrice: 2000, Status: "filled", FeeUSD: 0.2}},
@@ -382,11 +385,9 @@ func TestPartialClose_RetryOnAsymmetricFill(t *testing.T) {
 	bm.placeRespsBySymbol = map[string][]orderResp{
 		"ETHUSD": {
 			{res: &OrderResult{OrderID: "PS", FilledSize: 0.0625, FilledPrice: 2000, Status: "filled", FeeUSD: 0.2}},
-			{res: &OrderResult{OrderID: "PS2", FilledSize: 0.0001, FilledPrice: 2000, Status: "filled", FeeUSD: 0.0}},
 		},
 		"XBTUSDT": {
 			{res: &OrderResult{OrderID: "PH", FilledSize: 0.00165, FilledPrice: 75000, Status: "filled", FeeUSD: 0.1}},
-			{res: &OrderResult{OrderID: "PH2", FilledSize: 0.0001, FilledPrice: 75000, Status: "filled", FeeUSD: 0.0}},
 		},
 	}
 
@@ -396,6 +397,196 @@ func TestPartialClose_RetryOnAsymmetricFill(t *testing.T) {
 	cur := ms.positions[id]
 	if cur.PartialCloseCount != 1 {
 		t.Errorf("partial_close_count=%d want 1 (retry should have succeeded)", cur.PartialCloseCount)
+	}
+
+	// Long: 2 PlaceMarketOrder calls (initial fail + 1 retry).
+	if got := len(dy.calls()); got != 2 {
+		t.Errorf("dydx (long) PlaceMarketOrder calls=%d want 2 (1 fail + 1 retry)", got)
+	}
+	// BitMEX: short and hedge each called exactly once (not retried).
+	bmCalls := bm.calls()
+	var shortCalls, hedgeCalls int
+	for _, c := range bmCalls {
+		switch c.Symbol {
+		case "ETHUSD":
+			shortCalls++
+		case "XBTUSDT":
+			hedgeCalls++
+		}
+	}
+	if shortCalls != 1 {
+		t.Errorf("bitmex (short ETHUSD) calls=%d want 1 (no retry — already filled)", shortCalls)
+	}
+	if hedgeCalls != 1 {
+		t.Errorf("bitmex (hedge XBTUSDT) calls=%d want 1 (no retry — already filled)", hedgeCalls)
+	}
+}
+
+// T-102: First attempt long+short both fail, hedge succeeds. Retry covers
+// long+short only — hedge must not be re-ordered.
+func TestPartialClose_AsymmetricThenSymmetric_NoOverClose(t *testing.T) {
+	d, ms, dy, bm := newTestDeps(t)
+	id, _ := ms.InsertOpeningPosition(context.Background(), ArbPosition{
+		ComboName: "dydx-bitmex-eth-b", ExchLong: "dydx", ExchShort: "bitmex",
+		Symbol: "ETH", NotionalUSD: 50, Leverage: 5,
+		LegHedgeExchange: "bitmex", LegHedgeSymbol: "XBTUSDT",
+	})
+	_ = ms.MarkHolding(context.Background(), id, 0.125, 0.125, 2000, 2000, 1.0)
+	_ = ms.MarkHoldingHedge(context.Background(), id, 0.0033, 75000)
+	pos, _ := ms.GetPosition(context.Background(), id)
+
+	// Attempt 1: long=fail, short=fail, hedge=success (hits target).
+	// Attempt 2: long=success, short=success. Hedge MUST NOT be re-issued.
+	dy.placeResps = []orderResp{
+		{err: errors.New("dydx 503")},
+		{res: &OrderResult{OrderID: "PL2", FilledSize: 0.0625, FilledPrice: 2000, Status: "filled", FeeUSD: 0.2}},
+	}
+	bm.placeRespsBySymbol = map[string][]orderResp{
+		"ETHUSD": {
+			{err: errors.New("bitmex 503")},
+			{res: &OrderResult{OrderID: "PS2", FilledSize: 0.0625, FilledPrice: 2000, Status: "filled", FeeUSD: 0.2}},
+		},
+		"XBTUSDT": {
+			{res: &OrderResult{OrderID: "PH", FilledSize: 0.00165, FilledPrice: 75000, Status: "filled", FeeUSD: 0.1}},
+		},
+	}
+
+	if err := partialClosePosition(context.Background(), d, pos, 0.50, "test"); err != nil {
+		t.Fatalf("partialClose: %v", err)
+	}
+	cur := ms.positions[id]
+	if cur.PartialCloseCount != 1 {
+		t.Errorf("partial_close_count=%d want 1", cur.PartialCloseCount)
+	}
+
+	// Long: 2 calls. Short: 2 calls. Hedge: 1 call only.
+	if got := len(dy.calls()); got != 2 {
+		t.Errorf("dydx (long) calls=%d want 2", got)
+	}
+	bmCalls := bm.calls()
+	var shortCalls, hedgeCalls int
+	for _, c := range bmCalls {
+		switch c.Symbol {
+		case "ETHUSD":
+			shortCalls++
+		case "XBTUSDT":
+			hedgeCalls++
+		}
+	}
+	if shortCalls != 2 {
+		t.Errorf("bitmex (short) calls=%d want 2 (1 fail + 1 retry)", shortCalls)
+	}
+	if hedgeCalls != 1 {
+		t.Errorf("bitmex (hedge) calls=%d want 1 (no retry — already filled)", hedgeCalls)
+	}
+
+	// DB sizes reflect cumulative fills: 0.125 - 0.0625 = 0.0625 etc.
+	if cur.LegLongSize > 0.0626 || cur.LegLongSize < 0.0624 {
+		t.Errorf("long size=%f want ~0.0625", cur.LegLongSize)
+	}
+	if cur.LegShortSize > 0.0626 || cur.LegShortSize < 0.0624 {
+		t.Errorf("short size=%f want ~0.0625", cur.LegShortSize)
+	}
+	if cur.LegHedgeSize > 0.00166 || cur.LegHedgeSize < 0.00164 {
+		t.Errorf("hedge size=%f want ~0.00165", cur.LegHedgeSize)
+	}
+}
+
+// T-102: First attempt fills 60% of target (partial fill below target). Retry
+// fills another 35% → cumulative 95% closed (= tolerance threshold). No third
+// attempt; no fallback-to-full-close.
+func TestPartialClose_AccumulatesFillsAcrossAttempts(t *testing.T) {
+	d, ms, dy, bm := newTestDeps(t)
+	id, _ := ms.InsertOpeningPosition(context.Background(), ArbPosition{
+		ComboName: "dydx-bitmex-eth", ExchLong: "dydx", ExchShort: "bitmex",
+		Symbol: "ETH", NotionalUSD: 50, Leverage: 5,
+	})
+	_ = ms.MarkHolding(context.Background(), id, 0.100, 0.100, 2000, 2000, 1.0)
+	pos, _ := ms.GetPosition(context.Background(), id)
+
+	// Target per leg = 0.100 * 0.50 = 0.050.
+	// Attempt 1: long fills 0.030 (60% of target), short fills full 0.050.
+	// Attempt 2 (long only): fills another 0.0175 → cumulative 0.0475 (=95%).
+	dy.placeResps = []orderResp{
+		{res: &OrderResult{OrderID: "PL1", FilledSize: 0.030, FilledPrice: 2000, Status: "partial", FeeUSD: 0.1}},
+		{res: &OrderResult{OrderID: "PL2", FilledSize: 0.0175, FilledPrice: 2000, Status: "partial", FeeUSD: 0.05}},
+	}
+	bm.placeRespsBySymbol = map[string][]orderResp{
+		"ETHUSD": {
+			{res: &OrderResult{OrderID: "PS1", FilledSize: 0.050, FilledPrice: 2000, Status: "filled", FeeUSD: 0.2}},
+		},
+	}
+
+	if err := partialClosePosition(context.Background(), d, pos, 0.50, "test"); err != nil {
+		t.Fatalf("partialClose: %v", err)
+	}
+	cur := ms.positions[id]
+	if cur.Status == "closed" {
+		t.Errorf("status=closed — should NOT have fallen back to full close (within tolerance)")
+	}
+	if cur.PartialCloseCount != 1 {
+		t.Errorf("partial_close_count=%d want 1", cur.PartialCloseCount)
+	}
+	// No third attempt: long called exactly twice.
+	if got := len(dy.calls()); got != 2 {
+		t.Errorf("dydx (long) calls=%d want 2 (no third attempt)", got)
+	}
+	// Short called only once (filled on attempt 1).
+	bmCalls := bm.calls()
+	var shortCalls int
+	for _, c := range bmCalls {
+		if c.Symbol == "ETHUSD" {
+			shortCalls++
+		}
+	}
+	if shortCalls != 1 {
+		t.Errorf("bitmex (short) calls=%d want 1", shortCalls)
+	}
+	// Cumulative fills: long=0.0475, short=0.050.
+	// New long size = 0.100 - 0.0475 = 0.0525.
+	if cur.LegLongSize > 0.0526 || cur.LegLongSize < 0.0524 {
+		t.Errorf("long size=%f want ~0.0525 (cumulative fills)", cur.LegLongSize)
+	}
+	if cur.LegShortSize > 0.0501 || cur.LegShortSize < 0.0499 {
+		t.Errorf("short size=%f want ~0.050", cur.LegShortSize)
+	}
+}
+
+// T-102: Cumulative fills across both attempts < 95% of target → fallback to
+// full close with reason `partial_close_fallback_to_full`.
+func TestPartialClose_BelowToleranceFallsBackToFullClose(t *testing.T) {
+	d, ms, dy, bm := newTestDeps(t)
+	id, _ := ms.InsertOpeningPosition(context.Background(), ArbPosition{
+		ComboName: "dydx-bitmex-eth", ExchLong: "dydx", ExchShort: "bitmex",
+		Symbol: "ETH", NotionalUSD: 50, Leverage: 5,
+	})
+	_ = ms.MarkHolding(context.Background(), id, 0.100, 0.100, 2000, 2000, 1.0)
+	pos, _ := ms.GetPosition(context.Background(), id)
+
+	// Target per leg = 0.050. Long: 50% + 30% = 80% cumulative (< 95% tolerance).
+	dy.placeResps = []orderResp{
+		{res: &OrderResult{OrderID: "PL1", FilledSize: 0.025, FilledPrice: 2000, Status: "partial", FeeUSD: 0.1}},
+		{res: &OrderResult{OrderID: "PL2", FilledSize: 0.015, FilledPrice: 2000, Status: "partial", FeeUSD: 0.05}},
+		// Fallback full-close on dydx for the remaining position.
+		{res: &OrderResult{OrderID: "FC1", FilledSize: 0.060, FilledPrice: 2000, Status: "filled", FeeUSD: 0.3}},
+	}
+	bm.placeRespsBySymbol = map[string][]orderResp{
+		"ETHUSD": {
+			{res: &OrderResult{OrderID: "PS1", FilledSize: 0.050, FilledPrice: 2000, Status: "filled", FeeUSD: 0.2}},
+			// Fallback full-close on bitmex.
+			{res: &OrderResult{OrderID: "FC2", FilledSize: 0.050, FilledPrice: 2000, Status: "filled", FeeUSD: 0.2}},
+		},
+	}
+
+	if err := partialClosePosition(context.Background(), d, pos, 0.50, "test"); err != nil {
+		t.Fatalf("expected fallback to succeed, got %v", err)
+	}
+	cur := ms.positions[id]
+	if cur.Status != "closed" {
+		t.Errorf("status=%q want closed (fallback to full close)", cur.Status)
+	}
+	if cur.CloseReason != "partial_close_fallback_to_full" {
+		t.Errorf("close_reason=%q want partial_close_fallback_to_full", cur.CloseReason)
 	}
 }
 
@@ -410,7 +601,8 @@ func TestPartialClose_FallbackToFullClose(t *testing.T) {
 	_ = ms.MarkHoldingHedge(context.Background(), id, 0.0033, 75000)
 	pos, _ := ms.GetPosition(context.Background(), id)
 
-	// Both batch attempts fail on dydx. Then fallback full close is triggered.
+	// Both batch attempts fail on dydx. Short + hedge fill on attempt 1 (not
+	// retried under T-102). Then fallback full close is triggered.
 	dy.placeResps = []orderResp{
 		{err: errors.New("dydx 503")},
 		{err: errors.New("dydx 503")},
@@ -420,12 +612,10 @@ func TestPartialClose_FallbackToFullClose(t *testing.T) {
 	bm.placeRespsBySymbol = map[string][]orderResp{
 		"ETHUSD": {
 			{res: &OrderResult{OrderID: "PS", FilledSize: 0.0625, FilledPrice: 2000, Status: "filled"}},
-			{res: &OrderResult{OrderID: "PS2", FilledSize: 0.0625, FilledPrice: 2000, Status: "filled"}},
 			{res: &OrderResult{OrderID: "FC2", FilledSize: 0.125, FilledPrice: 2000, Status: "filled"}},
 		},
 		"XBTUSDT": {
 			{res: &OrderResult{OrderID: "PH", FilledSize: 0.00165, FilledPrice: 75000, Status: "filled"}},
-			{res: &OrderResult{OrderID: "PH2", FilledSize: 0.00165, FilledPrice: 75000, Status: "filled"}},
 			{res: &OrderResult{OrderID: "FC3", FilledSize: 0.0033, FilledPrice: 75000, Status: "filled"}},
 		},
 	}

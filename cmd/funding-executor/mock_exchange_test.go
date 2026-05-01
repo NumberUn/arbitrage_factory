@@ -182,6 +182,10 @@ type mockStore struct {
 		Fraction   float64
 		Fees       float64
 	}
+
+	// T-100: persisted tier-state rows + payment id sequence.
+	nextPaymentID int64
+	tierStates    map[int64]TierStateRow
 }
 
 // liveFundingRow is a mock funding_rates_live row.
@@ -197,6 +201,7 @@ func newMockStore() *mockStore {
 		shortRates:  map[string][]float64{},
 		histMean:    map[string]float64{},
 		liveFunding: map[string]liveFundingRow{},
+		tierStates:  map[int64]TierStateRow{},
 	}
 }
 
@@ -368,14 +373,22 @@ func (m *mockStore) InsertHealthSnapshot(_ context.Context, snap HealthSnapshot)
 	return nil
 }
 
-func (m *mockStore) InsertFundingPayment(_ context.Context, p FundingPaymentRow) error {
+func (m *mockStore) InsertFundingPayment(_ context.Context, p FundingPaymentRow) (int64, bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	// T-100: defense-in-depth dedup — mirror the prod UNIQUE behaviour so
+	// monitor_test cases that re-tick with the same ts don't double-count.
+	for _, ex := range m.payments {
+		if ex.PositionID == p.PositionID && ex.Exchange == p.Exchange && ex.Ts.Equal(p.Ts) {
+			return 0, false, nil
+		}
+	}
 	m.payments = append(m.payments, p)
+	m.nextPaymentID++
 	if pos := m.positions[p.PositionID]; pos != nil {
 		pos.TotalFundingReceivedUSD += p.AmountUSD
 	}
-	return nil
+	return m.nextPaymentID, true, nil
 }
 
 func (m *mockStore) LastFundingPaymentTs(_ context.Context, positionID int64, exchange string) (time.Time, error) {
@@ -474,5 +487,49 @@ func (m *mockStore) ResolveMarginEvent(_ context.Context, id int64) error {
 			return nil
 		}
 	}
+	return nil
+}
+
+// =============================================================================
+// T-100: persisted tier state + non-terminal listing on the mock store.
+// =============================================================================
+
+func (m *mockStore) ListNonTerminalPositions(_ context.Context) ([]ArbPosition, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []ArbPosition
+	for _, p := range m.positions {
+		if p.Status == "opening" || p.Status == "closing" {
+			out = append(out, *p)
+		}
+	}
+	return out, nil
+}
+
+func (m *mockStore) LoadActiveTierStates(_ context.Context) ([]TierStateRow, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []TierStateRow
+	for posID, r := range m.tierStates {
+		p := m.positions[posID]
+		if p == nil || p.Status != "holding" {
+			continue
+		}
+		out = append(out, r)
+	}
+	return out, nil
+}
+
+func (m *mockStore) UpsertTierState(_ context.Context, r TierStateRow) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.tierStates[r.PositionID] = r
+	return nil
+}
+
+func (m *mockStore) DeleteTierState(_ context.Context, positionID int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.tierStates, positionID)
 	return nil
 }

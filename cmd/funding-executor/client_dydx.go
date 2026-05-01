@@ -39,9 +39,8 @@ import (
 //   DELETE {relay}/order { order_id, address, subaccount, market }
 // =============================================================================
 
-const (
-	dydxIndexerREST = "https://indexer.dydx.trade/v4"
-)
+// dydxIndexerREST is a var (not const) so tests can point it at httptest.Server.
+var dydxIndexerREST = "https://indexer.dydx.trade/v4"
 
 // DYDXClient is the funding-executor's minimal dYdX client.
 type DYDXClient struct {
@@ -134,6 +133,8 @@ func (d *DYDXClient) PlaceMarketOrder(ctx context.Context, o MarketOrder) (*Orde
 
 	var parsed struct {
 		OrderID     string  `json:"order_id"`
+		ClientID    string  `json:"client_id"`     // T-101: relay-generated on-chain clientId
+		ClobPairID  *int    `json:"clob_pair_id"`  // T-101: numeric market id, nullable
 		FilledSize  float64 `json:"filled_size"`
 		FilledPrice float64 `json:"filled_price"`
 		Status      string  `json:"status"`
@@ -146,12 +147,22 @@ func (d *DYDXClient) PlaceMarketOrder(ctx context.Context, o MarketOrder) (*Orde
 		return nil, fmt.Errorf("dydx relay: empty response: %s", string(respBody))
 	}
 
-	// Relay reports "submitted" for short-term orders; poll fills endpoint for fill.
+	// Relay reports "submitted" for short-term orders; poll fills endpoint and
+	// filter strictly by relay-issued clientId (T-101). Recency-only matching
+	// is unsafe — any concurrent open/close on the same address+market would
+	// be mis-attributed and corrupt leg sizes / entry prices.
 	if parsed.FilledSize == 0 && parsed.Status == "submitted" {
+		expectedCID := parsed.ClientID
+		if expectedCID == "" {
+			// Fallback: pre-T-101 relay returned the on-chain id as order_id.
+			expectedCID = parsed.OrderID
+		}
+		var lastErr error
 		for i := 0; i < 6; i++ {
 			time.Sleep(500 * time.Millisecond)
-			size, price, fee, err := d.pollFill(ctx, o.Symbol)
+			size, price, fee, err := d.pollFill(ctx, o.Symbol, expectedCID, parsed.ClobPairID)
 			if err != nil {
+				lastErr = err
 				continue
 			}
 			if size > 0 {
@@ -159,8 +170,16 @@ func (d *DYDXClient) PlaceMarketOrder(ctx context.Context, o MarketOrder) (*Orde
 				parsed.FilledPrice = price
 				parsed.Fee = fee
 				parsed.Status = "filled"
+				lastErr = nil
 				break
 			}
+		}
+		if parsed.FilledSize == 0 && lastErr != nil {
+			d.log.Warn("dydx pollFill: no matching fill within budget",
+				zap.String("client_id", expectedCID),
+				zap.String("market", o.Symbol),
+				zap.Error(lastErr),
+			)
 		}
 	}
 
@@ -179,19 +198,37 @@ func (d *DYDXClient) PlaceMarketOrder(ctx context.Context, o MarketOrder) (*Orde
 	}, nil
 }
 
-// pollFill checks the fills endpoint for a recent fill on the given market.
-func (d *DYDXClient) pollFill(ctx context.Context, market string) (float64, float64, float64, error) {
-	path := fmt.Sprintf("/fills?address=%s&subaccountNumber=%d&market=%s&marketType=PERPETUAL&limit=1", d.address, d.subaccount, market)
+// pollFill checks the fills endpoint for the fill matching the given clientID
+// on the given market. Returns (size, price, fee, error).
+//
+// T-101: filtering by clientId (and optionally clobPairId) is mandatory.
+// Recency-only matching mis-attributes concurrent open/close pairs and any
+// other recent activity on the same address+market, corrupting leg sizes and
+// entry prices. expectedClientID is the relay-issued on-chain clientId.
+// expectedClobPairID is an optional belt-and-suspenders sanity check; pass nil
+// to skip.
+//
+// Aggregates size across multiple matching fills (a single market order can
+// produce several partial fills against different makers). Average price is
+// size-weighted; fee is summed.
+func (d *DYDXClient) pollFill(ctx context.Context, market string, expectedClientID string, expectedClobPairID *int) (float64, float64, float64, error) {
+	if expectedClientID == "" {
+		return 0, 0, 0, fmt.Errorf("dydx pollFill: expectedClientID is required (T-101)")
+	}
+	path := fmt.Sprintf("/fills?address=%s&subaccountNumber=%d&market=%s&marketType=PERPETUAL&limit=20", d.address, d.subaccount, market)
 	raw, err := d.indexerGet(ctx, path)
 	if err != nil {
 		return 0, 0, 0, err
 	}
 	var resp struct {
 		Fills []struct {
-			Size      string `json:"size"`
-			Price     string `json:"price"`
-			Fee       string `json:"fee"`
-			CreatedAt string `json:"createdAt"`
+			Size       string      `json:"size"`
+			Price      string      `json:"price"`
+			Fee        string      `json:"fee"`
+			CreatedAt  string      `json:"createdAt"`
+			ClientID   string      `json:"clientId"`
+			OrderID    string      `json:"orderId"`
+			ClobPairID json.Number `json:"clobPairId"`
 		} `json:"fills"`
 	}
 	if err := json.Unmarshal(raw, &resp); err != nil {
@@ -200,12 +237,31 @@ func (d *DYDXClient) pollFill(ctx context.Context, market string) (float64, floa
 	if len(resp.Fills) == 0 {
 		return 0, 0, 0, nil
 	}
-	f := resp.Fills[0]
-	createdAt, err := time.Parse(time.RFC3339Nano, f.CreatedAt)
-	if err == nil && time.Since(createdAt) > 10*time.Second {
-		return 0, 0, 0, nil // stale
+	var totalSize, weightedPx, totalFee float64
+	for _, f := range resp.Fills {
+		// Match by clientId; fall back to orderId since for short-term orders
+		// dYdX uses the clientId as the on-chain order id (and the relay
+		// returns it in order_id).
+		if f.ClientID != expectedClientID && f.OrderID != expectedClientID {
+			continue
+		}
+		if expectedClobPairID != nil && f.ClobPairID.String() != "" {
+			cp, err := f.ClobPairID.Int64()
+			if err == nil && int(cp) != *expectedClobPairID {
+				continue // belt-and-suspenders: clobPairId mismatch
+			}
+		}
+		size := parseFloat(f.Size)
+		price := parseFloat(f.Price)
+		totalSize += size
+		weightedPx += size * price
+		totalFee += parseFloat(f.Fee)
 	}
-	return parseFloat(f.Size), parseFloat(f.Price), parseFloat(f.Fee), nil
+	if totalSize == 0 {
+		return 0, 0, 0, nil // no matching fill yet (indexer may lag)
+	}
+	avgPx := weightedPx / totalSize
+	return totalSize, avgPx, totalFee, nil
 }
 
 // CancelOrder cancels via the order-relay sidecar.

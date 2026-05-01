@@ -194,6 +194,13 @@ func runMonitorCmd(log *zap.Logger, _ []string) {
 
 	log.Info("funding-executor monitor starting")
 
+	// T-100: reconcile any positions stuck in 'opening' / 'closing' BEFORE
+	// the monitor and auto-open loops start. Failures are logged + Telegrammed
+	// per-row; a top-level error here only happens for catastrophic DB issues.
+	if err := reconcileOnStartup(ctx, deps); err != nil {
+		log.Error("startup reconcile failed (continuing)", zap.Error(err))
+	}
+
 	// T-097: spawn the auto-open loop alongside the existing monitor.
 	// It returns immediately if AutoOpenEnabled=false (no goroutine leak).
 	autoDone := make(chan struct{})
@@ -226,13 +233,19 @@ type storeIface interface {
 	ActivePositionForCombo(ctx context.Context, combo string) (*ArbPosition, error)
 	MostRecentClosedPositionForCombo(ctx context.Context, combo string) (*ArbPosition, error)
 	InsertHealthSnapshot(ctx context.Context, snap HealthSnapshot) error
-	InsertFundingPayment(ctx context.Context, p FundingPaymentRow) error
+	InsertFundingPayment(ctx context.Context, p FundingPaymentRow) (int64, bool, error)
 	InsertMarginEvent(ctx context.Context, e MarginEventRow) (int64, error)
 	ResolveMarginEvent(ctx context.Context, id int64) error
 	LastFundingPaymentTs(ctx context.Context, positionID int64, exchange string) (time.Time, error)
 	RecentShortFundingRates(ctx context.Context, positionID int64, exchange string, n int) ([]float64, error)
 	HistoricalFundingMean(ctx context.Context, exchange, symbol string) (float64, error)
 	LatestLiveFundingRow(ctx context.Context, exchange, canonicalSymbol string) (rate float64, intervalH int, polledAt time.Time, ok bool)
+
+	// T-100 — crash-safe extensions.
+	ListNonTerminalPositions(ctx context.Context) ([]ArbPosition, error)
+	LoadActiveTierStates(ctx context.Context) ([]TierStateRow, error)
+	UpsertTierState(ctx context.Context, r TierStateRow) error
+	DeleteTierState(ctx context.Context, positionID int64) error
 }
 
 // deps bundles the constructed clients + store + telegram for handlers.
