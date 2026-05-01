@@ -283,15 +283,22 @@ app.post('/order', async (req, res) => {
     const sub = subIdx === 0 ? subaccountClient : new SubaccountClient(wallet, wallet.address, subIdx);
     const clientId = Math.floor(Math.random() * 2147483647); // Random uint32
 
-    // For short-term orders (IOC/FOK), use short-term placement
-    // which avoids on-chain gas fees and is faster
-    const isShortTerm = (time_in_force === 'ioc' || time_in_force === 'fok' || type === 'market');
+    // T-105 follow-up: case-insensitive route detection. The Go funding-executor
+    // client sends `type: "MARKET"` and `time_in_force: "IOC"` (uppercase), but
+    // the previous comparison was strict-lowercase, so isShortTerm was always
+    // false → the request fell through to the broken SDK long-term path. Lower
+    // before comparing.
+    const tifLower = String(time_in_force || '').toLowerCase();
+    const typeLower = String(type || '').toLowerCase();
+    // For short-term orders (IOC/FOK), use short-term placement which avoids
+    // on-chain gas fees and is faster.
+    const isShortTerm = (tifLower === 'ioc' || tifLower === 'fok' || typeLower === 'market');
 
     // dYdX has no true market orders — all orders are limit.
     // For IOC "market" orders, set an aggressive price (5% slippage from mid).
     // If caller provides a price, use it directly.
     let orderPrice = Number(price || 0);
-    if (orderPrice <= 0 || type === 'market') {
+    if (orderPrice <= 0 || typeLower === 'market') {
       // Fetch current oracle/market price from indexer to set aggressive limit
       try {
         const mkts = await client.indexerClient.markets.getPerpetualMarkets();
@@ -344,7 +351,7 @@ app.post('/order', async (req, res) => {
 
       const goodTilBlock = await client.validatorClient.get.latestBlockHeight() + 10;
       const sideEnum = side === 'buy' ? PROTO_ORDER_SIDE.SIDE_BUY : PROTO_ORDER_SIDE.SIDE_SELL;
-      const tifEnum = (time_in_force === 'fok')
+      const tifEnum = (tifLower === 'fok')
         ? PROTO_TIME_IN_FORCE.TIME_IN_FORCE_FILL_OR_KILL
         : PROTO_TIME_IN_FORCE.TIME_IN_FORCE_IOC;
 
@@ -385,7 +392,7 @@ app.post('/order', async (req, res) => {
       tx = await client.placeOrder(
         sub,
         market,
-        type === 'limit' ? OrderType.LIMIT : OrderType.MARKET,
+        typeLower === 'limit' ? OrderType.LIMIT : OrderType.MARKET,
         mapSide(side),
         orderPrice,
         Number(size),
