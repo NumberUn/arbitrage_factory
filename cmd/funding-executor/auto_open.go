@@ -115,7 +115,16 @@ func tryAutoOpen(ctx context.Context, d *deps, cfg AutoConfig) {
 	notify(d, formatAutoOpenAlert(cfg, dyBal, bmBal, notional, spreadAPR))
 
 	// 6. Open the position.
-	id, err := openPosition(ctx, d, cfg.AutoOpenCombo, notional, cfg.DefaultLeverage)
+	//
+	// Semantics mismatch: computeAutoNotional returns the LEVERAGED position
+	// notional (capital × buffer × leverage = $175 say). openPosition's
+	// `notionalUSD` parameter is "capital deployed per leg" — it multiplies
+	// internally by `leverage` to get the on-exchange size. So we must divide
+	// our auto-computed notional by leverage before handing it off, otherwise
+	// openPosition computes notionalPerLeg = $175 × 5 = $875 and the dYdX
+	// leg gets rejected for exceeding margin (T-099 root cause).
+	capitalPerLeg := notional / float64(cfg.DefaultLeverage)
+	id, err := openPosition(ctx, d, cfg.AutoOpenCombo, capitalPerLeg, cfg.DefaultLeverage)
 	if err != nil {
 		d.log.Error("auto-open: openPosition failed",
 			zap.String("combo", cfg.AutoOpenCombo),
