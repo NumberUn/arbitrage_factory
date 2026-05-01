@@ -180,6 +180,25 @@ app.post('/order', async (req, res) => {
     }
 
     let tx;
+    // T-103 diagnostic: dump the market params the SDK will use to convert
+    // size → quantums. SDK 3.4.0 has produced quantums=0 for ALL sizes here,
+    // which suggests stepBaseQuantums or atomicResolution is wrong. Logging
+    // them lets us decide whether to override or work around.
+    try {
+      const validatorMkt = await client.validatorClient.get.getPerpetualMarket(market);
+      const sizeNum = Number(size);
+      const ar = Number(validatorMkt?.params?.atomicResolution ?? validatorMkt?.atomicResolution ?? NaN);
+      const step = Number(validatorMkt?.stepBaseQuantums ?? validatorMkt?.params?.stepBaseQuantums ?? NaN);
+      const minQ = Number(validatorMkt?.minOrderBaseQuantums ?? validatorMkt?.params?.minOrderBaseQuantums ?? NaN);
+      const expectedQ = Number.isFinite(ar) && Number.isFinite(step) && step > 0
+        ? Math.round(sizeNum * Math.pow(10, -ar) / step) * step
+        : null;
+      console.log(`  marketParams: atomicResolution=${ar} stepBaseQuantums=${step} minOrderBaseQuantums=${minQ} expectedQuantums=${expectedQ}`);
+      console.log(`  raw market keys: ${Object.keys(validatorMkt || {}).join(',')}`);
+    } catch (mErr) {
+      console.warn(`  marketParams fetch failed: ${mErr?.message || mErr}`);
+    }
+
     if (isShortTerm) {
       // Short-term order: placed via MsgPlaceOrder with SHORT_TERM flag
       // These are matched in-memory by validators, no gas required
@@ -222,9 +241,17 @@ app.post('/order', async (req, res) => {
     // Store market for later cancellation
     orderMarkets.set(clientId.toString(), market);
 
+    // T-101: return the relay-generated clientId (the value dYdX actually sees
+    // and reports back in /v4/fills.clientId). The caller-supplied client_id in
+    // the request body is NOT propagated to dYdX — keep it only for log
+    // correlation under caller_client_id. clob_pair_id and order_flags let the
+    // Go side filter fills with belt-and-suspenders precision.
     res.json({
       order_id: clientId.toString(),
-      client_id: client_id || '',
+      client_id: clientId.toString(),
+      caller_client_id: client_id || '',
+      clob_pair_id: marketsData[market] !== undefined ? marketsData[market] : null,
+      order_flags: isShortTerm ? 0 : 64, // 0=SHORT_TERM, 64=LONG_TERM per dYdX OrderFlags
       status: 'submitted',
       tx_hash: tx?.hash || '',
       raw: JSON.stringify(tx, (k, v) => typeof v === 'bigint' ? v.toString() : v),

@@ -128,6 +128,18 @@ func (d *DYDXClient) PlaceMarketOrder(ctx context.Context, o MarketOrder) (*Orde
 		return nil, fmt.Errorf("dydx relay read: %w", err)
 	}
 	if resp.StatusCode >= 400 {
+		// T-103 diagnostic: log the full relay error as a distinct line so it's
+		// not buried inside the asymmetric-fill safety-net error wrapper. We
+		// were getting silent failures because openPosition swallows leg
+		// errors into longRes.err and only the wrapper string ("asymmetric
+		// fill — safety net engaged") was hitting Telegram / log greps.
+		d.log.Error("dydx relay: order rejected",
+			zap.Int("status", resp.StatusCode),
+			zap.String("market", o.Symbol),
+			zap.String("side", string(o.Side)),
+			zap.Float64("size", o.Size),
+			zap.String("body", string(respBody)),
+		)
 		return nil, fmt.Errorf("dydx relay: status %d: %s", resp.StatusCode, string(respBody))
 	}
 
