@@ -245,9 +245,9 @@ async function init() {
   }
 }
 
-// Map side string to OrderSide enum
+// Map side string to OrderSide enum — case-insensitive (Go client sends "BUY"/"SELL").
 function mapSide(side) {
-  return side === 'buy' ? OrderSide.BUY : OrderSide.SELL;
+  return String(side || '').toLowerCase() === 'buy' ? OrderSide.BUY : OrderSide.SELL;
 }
 
 // Map time_in_force string to OrderTimeInForce
@@ -306,8 +306,9 @@ app.post('/order', async (req, res) => {
         const mktInfo = mktsData[market];
         if (mktInfo && mktInfo.oraclePrice) {
           const oraclePrice = Number(mktInfo.oraclePrice);
-          // 5% slippage: buy high, sell low
-          if (side === 'buy') {
+          // 5% slippage: buy high, sell low. Case-insensitive (Go client sends "BUY"/"SELL").
+          const sideLower = String(side || '').toLowerCase();
+          if (sideLower === 'buy') {
             orderPrice = oraclePrice * 1.05;
           } else {
             orderPrice = oraclePrice * 0.95;
@@ -350,7 +351,7 @@ app.post('/order', async (req, res) => {
       const subticksInt = computeSubticks(orderPrice, mp);
 
       const goodTilBlock = await client.validatorClient.get.latestBlockHeight() + 10;
-      const sideEnum = side === 'buy' ? PROTO_ORDER_SIDE.SIDE_BUY : PROTO_ORDER_SIDE.SIDE_SELL;
+      const sideEnum = String(side || '').toLowerCase() === 'buy' ? PROTO_ORDER_SIDE.SIDE_BUY : PROTO_ORDER_SIDE.SIDE_SELL;
       const tifEnum = (tifLower === 'fok')
         ? PROTO_TIME_IN_FORCE.TIME_IN_FORCE_FILL_OR_KILL
         : PROTO_TIME_IN_FORCE.TIME_IN_FORCE_IOC;
