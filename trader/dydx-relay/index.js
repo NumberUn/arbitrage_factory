@@ -26,6 +26,8 @@
 // =============================================================================
 
 const express = require('express');
+const https = require('https');
+const Long = require('long');
 const {
   CompositeClient,
   Network,
@@ -37,6 +39,26 @@ const {
   OrderType,
   BECH32_PREFIX,
 } = require('@dydxprotocol/v4-client-js');
+// Proto enums (Order_Side, Order_TimeInForce, Order_ConditionType) are NOT
+// re-exported from @dydxprotocol/v4-client-js, and the underlying
+// @dydxprotocol/v4-proto package only ships .ts source (no compiled .js
+// resolvable from the top-level node_modules). Inline the integer values —
+// these are stable wire-protocol enum tags and won't change without a
+// breaking proto bump.
+//
+// Source: @dydxprotocol/v4-proto/src/codegen/dydxprotocol/clob/order.ts
+const PROTO_ORDER_SIDE = {
+  SIDE_UNSPECIFIED: 0,
+  SIDE_BUY: 1,
+  SIDE_SELL: 2,
+};
+const PROTO_TIME_IN_FORCE = {
+  TIME_IN_FORCE_UNSPECIFIED: 0,
+  TIME_IN_FORCE_IOC: 1,
+  TIME_IN_FORCE_POST_ONLY: 2,
+  TIME_IN_FORCE_FILL_OR_KILL: 3,
+};
+const PROTO_CONDITION_TYPE_UNSPECIFIED = 0;
 // @cosmjs imports no longer needed — SDK's LocalWallet.fromPrivateKey handles signing internally
 // const { DirectSecp256k1Wallet } = require('@cosmjs/proto-signing');
 // const { fromHex } = require('@cosmjs/encoding');
@@ -77,6 +99,109 @@ let subaccountClient = null;
 let marketsData = {};  // market ticker → clobPairId
 const orderMarkets = new Map();  // clientId → market ticker
 
+// T-105: manual quantum/subtick computation cache.
+// SDK 3.4.0's high-level placeShortTermOrder path is broken — every order
+// produces on-chain `quantums=0` despite the JS-side math computing the
+// correct value. Workaround: pull market params directly from the indexer
+// REST and submit the order via the low-level
+// validatorClient.post.placeOrder() with explicit Long quantums + subticks.
+//
+// Keys are tickers (e.g. "ETH-USD"), values are objects:
+//   { clobPairId, atomicResolution, stepBaseQuantums, quantumConversionExponent,
+//     subticksPerTick, stepSize, tickSize }
+// Numbers are coerced to JS numbers (indexer returns mixed strings/numbers).
+const marketParams = new Map();
+
+// Plain HTTPS GET → JSON. Avoids depending on a Node-version-specific fetch
+// while keeping the relay zero-extra-deps.
+function httpsGetJson(url) {
+  return new Promise((resolve, reject) => {
+    https
+      .get(url, { headers: { Accept: 'application/json' } }, (resp) => {
+        let body = '';
+        resp.on('data', (chunk) => (body += chunk));
+        resp.on('end', () => {
+          if (resp.statusCode < 200 || resp.statusCode >= 300) {
+            reject(new Error(`HTTP ${resp.statusCode} from ${url}: ${body.slice(0, 200)}`));
+            return;
+          }
+          try {
+            resolve(JSON.parse(body));
+          } catch (e) {
+            reject(new Error(`Bad JSON from ${url}: ${e.message}`));
+          }
+        });
+      })
+      .on('error', reject);
+  });
+}
+
+async function fetchAndCacheMarketParams(ticker) {
+  const url = `https://indexer.dydx.trade/v4/perpetualMarkets?ticker=${encodeURIComponent(ticker)}`;
+  const data = await httpsGetJson(url);
+  const m = data && data.markets && data.markets[ticker];
+  if (!m) throw new Error(`indexer returned no market entry for ${ticker}`);
+  // Indexer field types observed (verified 2026-05-01):
+  //   atomicResolution: number (-9 for ETH-USD)
+  //   quantumConversionExponent: number (-9)
+  //   stepBaseQuantums: number (1_000_000)
+  //   subticksPerTick: number (100_000)
+  //   clobPairId: string ("1")
+  //   tickSize: string ("0.1")
+  //   stepSize: string ("0.001")
+  const params = {
+    clobPairId: parseInt(m.clobPairId, 10),
+    atomicResolution: Number(m.atomicResolution),
+    stepBaseQuantums: Number(m.stepBaseQuantums),
+    quantumConversionExponent: Number(m.quantumConversionExponent),
+    subticksPerTick: Number(m.subticksPerTick),
+    stepSize: parseFloat(m.stepSize),
+    tickSize: parseFloat(m.tickSize),
+  };
+  for (const [k, v] of Object.entries(params)) {
+    if (!Number.isFinite(v)) {
+      throw new Error(`indexer field ${k} for ${ticker} is not a finite number: ${v} (raw=${m[k]})`);
+    }
+  }
+  if (params.stepBaseQuantums <= 0 || params.subticksPerTick <= 0) {
+    throw new Error(`indexer returned non-positive step/tick for ${ticker}: ${JSON.stringify(params)}`);
+  }
+  marketParams.set(ticker, params);
+  console.log(`marketParams[${ticker}]: clobPairId=${params.clobPairId} atomicResolution=${params.atomicResolution} stepBaseQuantums=${params.stepBaseQuantums} quantumConversionExponent=${params.quantumConversionExponent} subticksPerTick=${params.subticksPerTick} stepSize=${params.stepSize} tickSize=${params.tickSize}`);
+  return params;
+}
+
+// Compute quantums (integer base-asset count) from a human-readable size.
+// Formula matches the dYdX v4 protocol:
+//   raw = round(size * 10^(-atomicResolution))
+//   quantums = floor(raw / stepBaseQuantums) * stepBaseQuantums
+//   if quantums == 0 → reject (caller's size below one step)
+function computeQuantums(sizeFloat, mp) {
+  if (!Number.isFinite(sizeFloat) || sizeFloat <= 0) {
+    throw new Error(`invalid size ${sizeFloat}`);
+  }
+  const raw = Math.round(sizeFloat * Math.pow(10, -mp.atomicResolution));
+  const stepped = Math.floor(raw / mp.stepBaseQuantums) * mp.stepBaseQuantums;
+  return stepped;
+}
+
+// Compute subticks (integer price quantum) from a human-readable price.
+// dYdX v4 formula (from chain-helpers.calculateSubticks):
+//   QUOTE_QUANTUMS_ATOMIC_RESOLUTION = -6
+//   exponent = atomicResolution - quantumConversionExponent - QUOTE_ATOMIC
+//   raw = price * 10^exponent
+//   subticks = floor(raw / subticksPerTick) * subticksPerTick (min subticksPerTick)
+function computeSubticks(priceFloat, mp) {
+  if (!Number.isFinite(priceFloat) || priceFloat <= 0) {
+    throw new Error(`invalid price ${priceFloat}`);
+  }
+  const QUOTE_QUANTUMS_ATOMIC_RESOLUTION = -6;
+  const exponent = mp.atomicResolution - mp.quantumConversionExponent - QUOTE_QUANTUMS_ATOMIC_RESOLUTION;
+  const raw = priceFloat * Math.pow(10, exponent);
+  const stepped = Math.floor(raw / mp.subticksPerTick) * mp.subticksPerTick;
+  return Math.max(stepped, mp.subticksPerTick);
+}
+
 // Initialize dYdX client
 async function init() {
   if (MNEMONIC) {
@@ -105,6 +230,18 @@ async function init() {
     }
   } catch (e) {
     console.warn('Failed to pre-fetch markets (orders may fail):', e.message);
+  }
+
+  // T-105: pre-cache full market params (atomicResolution, stepBaseQuantums,
+  // quantumConversionExponent, subticksPerTick) for the markets we trade.
+  // The manual placement path needs these to convert size → quantums.
+  // ETH-USD is the only funding-arb market today; extend if/when more are added.
+  for (const ticker of ['ETH-USD']) {
+    try {
+      await fetchAndCacheMarketParams(ticker);
+    } catch (e) {
+      console.warn(`Failed to fetch market params for ${ticker}: ${e.message}`);
+    }
   }
 }
 
@@ -180,42 +317,67 @@ app.post('/order', async (req, res) => {
     }
 
     let tx;
-    // T-103 diagnostic: dump the market params the SDK will use to convert
-    // size → quantums. SDK 3.4.0 has produced quantums=0 for ALL sizes here,
-    // which suggests stepBaseQuantums or atomicResolution is wrong. Logging
-    // them lets us decide whether to override or work around.
-    try {
-      const validatorMkt = await client.validatorClient.get.getPerpetualMarket(market);
-      const sizeNum = Number(size);
-      const ar = Number(validatorMkt?.params?.atomicResolution ?? validatorMkt?.atomicResolution ?? NaN);
-      const step = Number(validatorMkt?.stepBaseQuantums ?? validatorMkt?.params?.stepBaseQuantums ?? NaN);
-      const minQ = Number(validatorMkt?.minOrderBaseQuantums ?? validatorMkt?.params?.minOrderBaseQuantums ?? NaN);
-      const expectedQ = Number.isFinite(ar) && Number.isFinite(step) && step > 0
-        ? Math.round(sizeNum * Math.pow(10, -ar) / step) * step
-        : null;
-      console.log(`  marketParams: atomicResolution=${ar} stepBaseQuantums=${step} minOrderBaseQuantums=${minQ} expectedQuantums=${expectedQ}`);
-      console.log(`  raw market keys: ${Object.keys(validatorMkt || {}).join(',')}`);
-    } catch (mErr) {
-      console.warn(`  marketParams fetch failed: ${mErr?.message || mErr}`);
-    }
 
     if (isShortTerm) {
-      // Short-term order: placed via MsgPlaceOrder with SHORT_TERM flag
-      // These are matched in-memory by validators, no gas required
-      const goodTilBlock = await client.validatorClient.get.latestBlockHeight() + 10;
-      console.log(`  shortTermOrder: price=${orderPrice.toFixed(4)} size=${Number(size)} goodTilBlock=${goodTilBlock}`);
+      // Short-term order: placed via MsgPlaceOrder with SHORT_TERM flag.
+      // These are matched in-memory by validators, no gas required.
+      //
+      // T-105: SDK 3.4.0's high-level placeShortTermOrder() produces on-chain
+      // quantums=0 (the chain rejects with "order size quantums cannot be 0").
+      // Workaround: compute quantums + subticks manually from cached indexer
+      // params and submit via the low-level validatorClient.post.placeOrder()
+      // which takes pre-computed Long quantums/subticks directly.
+      let mp = marketParams.get(market);
+      if (!mp) {
+        // First request for an uncached market — fetch and cache lazily.
+        mp = await fetchAndCacheMarketParams(market);
+      }
 
-      tx = await client.placeShortTermOrder(
-        sub,
-        market,
-        mapSide(side),
-        orderPrice,
-        Number(size),
-        clientId,
-        goodTilBlock,
-        mapTIF(time_in_force || 'ioc'),
-        reduce_only || false,
-      );
+      const sizeFloat = Number(size);
+      const quantumsInt = computeQuantums(sizeFloat, mp);
+      if (quantumsInt <= 0) {
+        return res.status(400).json({
+          error: `size ${sizeFloat} ${market} below one step (stepSize=${mp.stepSize}, stepBaseQuantums=${mp.stepBaseQuantums}); computed quantums=${quantumsInt}`,
+        });
+      }
+      const subticksInt = computeSubticks(orderPrice, mp);
+
+      const goodTilBlock = await client.validatorClient.get.latestBlockHeight() + 10;
+      const sideEnum = side === 'buy' ? PROTO_ORDER_SIDE.SIDE_BUY : PROTO_ORDER_SIDE.SIDE_SELL;
+      const tifEnum = (time_in_force === 'fok')
+        ? PROTO_TIME_IN_FORCE.TIME_IN_FORCE_FILL_OR_KILL
+        : PROTO_TIME_IN_FORCE.TIME_IN_FORCE_IOC;
+
+      console.log(`  manualOrder: market=${market} side=${side} clobPairId=${mp.clobPairId} size=${sizeFloat} price=${orderPrice.toFixed(4)} quantums=${quantumsInt} subticks=${subticksInt} goodTilBlock=${goodTilBlock} tif=${tifEnum}`);
+
+      try {
+        // post.placeOrder signature (verified against SDK 3.4.0
+        // build/cjs/src/clients/modules/post.js, line 238):
+        //   placeOrder(subaccount, clientId, clobPairId, side, quantums,
+        //              subticks, timeInForce, orderFlags, reduceOnly,
+        //              goodTilBlock, goodTilBlockTime, clientMetadata,
+        //              conditionType, conditionalOrderTriggerSubticks, ...)
+        tx = await client.validatorClient.post.placeOrder(
+          sub,
+          clientId,
+          mp.clobPairId,
+          sideEnum,
+          Long.fromString(quantumsInt.toString()),   // uint64 base quantums
+          Long.fromString(subticksInt.toString()),   // uint64 price subticks
+          tifEnum,
+          OrderFlags.SHORT_TERM,                      // 0
+          reduce_only || false,
+          goodTilBlock,
+          0,                                          // goodTilBlockTime (short-term uses goodTilBlock)
+          0,                                          // clientMetadata
+          PROTO_CONDITION_TYPE_UNSPECIFIED,           // conditionType
+          Long.fromInt(0),                            // conditionalOrderTriggerSubticks
+        );
+      } catch (manualErr) {
+        // Defensive: surface the full error before propagating to the 500 handler.
+        console.error('  manualOrder failed:', manualErr && manualErr.stack ? manualErr.stack : manualErr);
+        throw manualErr;
+      }
     } else {
       // Long-term/stateful order: placed as a Cosmos transaction
       const goodTilTimeInSeconds = Math.floor(Date.now() / 1000) + 3600; // 1 hour
