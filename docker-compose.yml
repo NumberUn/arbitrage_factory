@@ -195,6 +195,12 @@ services:
       DYDX_RELAY_URL: ${DYDX_RELAY_URL:-}
       DYDX_API_KEY: ${DYDX_API_KEY:-}
       DYDX_API_SECRET: ${DYDX_API_SECRET:-}
+      # T-081 / T-097 — auto-open and capital-sizing knobs (read by auto_config.go).
+      FUNDING_ARB_AUTO_OPEN_ENABLED: ${FUNDING_ARB_AUTO_OPEN_ENABLED:-}
+      FUNDING_ARB_AUTO_OPEN_COMBO: ${FUNDING_ARB_AUTO_OPEN_COMBO:-}
+      FUNDING_ARB_DEFAULT_LEVERAGE: ${FUNDING_ARB_DEFAULT_LEVERAGE:-}
+      FUNDING_ARB_AUTO_OPEN_MIN_APR_PCT: ${FUNDING_ARB_AUTO_OPEN_MIN_APR_PCT:-}
+      FUNDING_ARB_CAPITAL_BUFFER_PCT: ${FUNDING_ARB_CAPITAL_BUFFER_PCT:-}
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
       TELEGRAM_FUNDING_CHAT_ID: ${TELEGRAM_FUNDING_CHAT_ID:-}
       TELEGRAM_TRADE_CHAT_ID: ${TELEGRAM_TRADE_CHAT_ID:-}
@@ -329,6 +335,34 @@ services:
       - ./trader/config.yaml:/app/configs/config.yaml:ro
       - trader_data:/data
     command: ["--config", "/app/configs/config.yaml"]
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: "0.25"
+
+  # ---------------------------------------------------------------------------
+  # dYdX Relay — signing sidecar for dYdX v4 orders (T-081)
+  # Native node sidecar that signs Cosmos transactions for dYdX v4 with the
+  # subaccount mnemonic. Listens on 127.0.0.1:3100 inside the docker network.
+  # The funding-executor and trader services hit it via DYDX_RELAY_URL.
+  # ---------------------------------------------------------------------------
+  dydx-relay:
+    container_name: arb-dydx-relay
+    build:
+      context: ./trader/dydx-relay
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3100:3100"
+    environment:
+      # DYDX_PRIVATE_KEY: deprecated as of T-081, replaced by DYDX_MNEMONIC
+      # (Cosmos mnemonic enables full dYdX v4 signing path; private key alone
+      # cannot sign Cosmos messages).
+      DYDX_ADDRESS: ${DYDX_ADDRESS:-}
+      PORT: "3100"
+      DYDX_SUBACCOUNT_NUMBER: ${DYDX_SUBACCOUNT_NUMBER:-0}
+      DYDX_MNEMONIC: ${DYDX_MNEMONIC}
     deploy:
       resources:
         limits:
