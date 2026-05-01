@@ -222,18 +222,30 @@ func openPosition(ctx context.Context, d *deps, combo string, notionalUSD float6
 		return 0, err
 	}
 
-	// Mark price for sizing: prefer position's MarkPrice, fall back to funding info.
-	longMark := pf.longPos.MarkPrice
-	shortMark := pf.shortPos.MarkPrice
+	// Mark price for sizing: prefer position's MarkPrice, fall back to instrument
+	// endpoint for BitMEX legs (T-092 — empty position returns MarkPrice=0; the
+	// instrument endpoint always returns a valid mark regardless of position).
+	longMark, err := resolveMarkPrice(ctx, d, spec.LongExch, spec.LongSymbol, pf.longPos)
+	if err != nil {
+		return 0, fmt.Errorf("preflight: long mark: %w", err)
+	}
+	shortMark, err := resolveMarkPrice(ctx, d, spec.ShortExch, spec.ShortSymbol, pf.shortPos)
+	if err != nil {
+		return 0, fmt.Errorf("preflight: short mark: %w", err)
+	}
 	if longMark <= 0 || shortMark <= 0 {
 		return 0, fmt.Errorf("preflight: zero mark price (long=%.4f short=%.4f)", longMark, shortMark)
 	}
 	hedgeMark := 0.0
 	if spec.HasHedge {
-		if pf.hedgePos == nil || pf.hedgePos.MarkPrice <= 0 {
+		hm, err := resolveMarkPrice(ctx, d, spec.HedgeExch, spec.HedgeSymbol, pf.hedgePos)
+		if err != nil {
+			return 0, fmt.Errorf("preflight: hedge mark: %w", err)
+		}
+		if hm <= 0 {
 			return 0, fmt.Errorf("preflight: zero mark price for hedge leg %s", spec.HedgeSymbol)
 		}
-		hedgeMark = pf.hedgePos.MarkPrice
+		hedgeMark = hm
 	}
 
 	// T-073 spread sign convention.
@@ -992,6 +1004,25 @@ var fetchBitmexMarkPrice = func(ctx context.Context, d *deps, symbol string) (fl
 		return 0, fmt.Errorf("fetchBitmexMarkPrice: bitmex client is not *BitMEXClient")
 	}
 	return bm.fetchMarkPrice(ctx, symbol)
+}
+
+// resolveMarkPrice returns the most authoritative mark price for the given leg.
+// Prefers an already-fetched PositionInfo.MarkPrice (which dYdX populates from
+// the indexer regardless of position state). Falls back to the BitMEX
+// instrument endpoint for BitMEX legs whose position is empty/zero.
+//
+// Background: BitMEX's GET /api/v1/position?filter={"symbol":"X"} returns an
+// EMPTY array when no position is open, so PositionInfo.MarkPrice is the
+// zero value. dYdX's indexer returns a position record even when size=0,
+// populated with the live mark — that one's reliable.
+func resolveMarkPrice(ctx context.Context, d *deps, exch, symbol string, pos *PositionInfo) (float64, error) {
+	if pos != nil && pos.MarkPrice > 0 {
+		return pos.MarkPrice, nil
+	}
+	if exch == "bitmex" {
+		return fetchBitmexMarkPrice(ctx, d, symbol)
+	}
+	return 0, fmt.Errorf("resolveMarkPrice: no fallback for %s/%s (pos.MarkPrice=0)", exch, symbol)
 }
 
 // Implemented as a package var so tests can override it without needing a real
