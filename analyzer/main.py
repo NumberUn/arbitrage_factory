@@ -45,7 +45,15 @@ def normalize_pair_quote(pair: str) -> str:
 
 
 def get_db():
-    return psycopg2.connect(DB_URL)
+    # T-139: raise per-session statement_timeout above the global 5min cap set in
+    # T-126. analyze_pair() queries on the 28GB orderbook_snapshots hypertable
+    # routinely take 2-3+ minutes and were getting killed mid-run, causing the
+    # nightly crash. Mirrors the Go daily-report-runner fix from T-136.
+    conn = psycopg2.connect(DB_URL)
+    with conn.cursor() as cur:
+        cur.execute("SET statement_timeout = '15min'")
+    conn.commit()
+    return conn
 
 
 def get_active_exchanges(conn):
@@ -247,9 +255,20 @@ def run_daily_analysis():
                 if pair_a is None or pair_b is None:
                     # This normalized pair isn't tracked on both exchanges in this combo.
                     continue
-                result = analyze_pair(
-                    conn, exch_a, exch_b, pair_a, pair_b, norm_pair, report_date
-                )
+                # T-139: isolate per-pair failures so one bad query (timeout,
+                # transient DB error) doesn't kill the entire nightly report.
+                try:
+                    result = analyze_pair(
+                        conn, exch_a, exch_b, pair_a, pair_b, norm_pair, report_date
+                    )
+                except Exception as e:
+                    log.error(
+                        f"analyze_pair failed for {exch_a['name']}/{exch_b['name']} "
+                        f"{norm_pair}: {e}"
+                    )
+                    conn.rollback()
+                    continue
+
                 if result:
                     results.append(result)
 

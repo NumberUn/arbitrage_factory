@@ -107,6 +107,8 @@ def send_telegram_report(report_date, bidirectional_results: list, round_trip_re
                 f"(fwd: {fwd_net:+.1f}, rev: {rev_net:+.1f}) | {count}x\n"
             )
 
+    lines.append("\n<i>⚠ Фильтр: bid&lt;ask + outlier cap 500bps</i>")
+
     msg = "\n".join(lines)
 
     # Telegram message limit is 4096 chars
