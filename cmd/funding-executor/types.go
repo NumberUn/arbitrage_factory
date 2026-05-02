@@ -41,12 +41,21 @@ type OrderResult struct {
 }
 
 // PositionInfo describes the current on-exchange position state for one leg.
+//
+// EquityUSD is the wallet-level equity backing this position (subaccount equity
+// for dYdX, XBt+USDt margin balance for BitMEX). The monitor's danger metric
+// is MaintenanceMargin / EquityUSD — the fraction of wallet equity locked in
+// the maintenance-margin requirement, monotonic in price moves and bounded
+// [0, 1+]. MarginUsedUSD (the initial-margin posted) is retained for audit
+// but no longer drives tier classification — it is mechanically ~IM/MM ≈ 1.67
+// on a healthy fresh open and would trip HardStop on every position.
 type PositionInfo struct {
 	Symbol            string
 	Size              float64 // signed: + = long, - = short
 	MarkPrice         float64
 	MarginUsedUSD     float64
 	MaintenanceMargin float64 // USD-denominated maintenance margin requirement
+	EquityUSD         float64 // wallet/subaccount equity in USD-equivalent
 }
 
 // FundingInfo is the live funding state for a perp.

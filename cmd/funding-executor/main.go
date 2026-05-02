@@ -241,6 +241,10 @@ type storeIface interface {
 	HistoricalFundingMean(ctx context.Context, exchange, symbol string) (float64, error)
 	LatestLiveFundingRow(ctx context.Context, exchange, canonicalSymbol string) (rate float64, intervalH int, polledAt time.Time, ok bool)
 
+	// T-125 (bug 3) — latest btc_hedger_funding_payments row for the
+	// standing-hedge funding line in funding-event Telegram messages.
+	LatestBTCHedgerFunding(ctx context.Context) (rate float64, intervalH int, ts time.Time, ok bool)
+
 	// T-100 — crash-safe extensions.
 	ListNonTerminalPositions(ctx context.Context) ([]ArbPosition, error)
 	LoadActiveTierStates(ctx context.Context) ([]TierStateRow, error)

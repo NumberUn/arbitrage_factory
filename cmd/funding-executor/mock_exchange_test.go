@@ -173,6 +173,10 @@ type mockStore struct {
 	// Tests set directly via setLiveFundingRow().
 	liveFunding map[string]liveFundingRow
 
+	// T-125 (bug 3): latest btc_hedger_funding_payments row, set via
+	// setBTCHedgerFunding(). nil means "no row yet".
+	btcHedgerFunding *liveFundingRow
+
 	// T-091: margin events + partial closes audit.
 	marginEvents      []MarginEventRow
 	nextMarginEventID int64
@@ -222,6 +226,23 @@ func (m *mockStore) LatestLiveFundingRow(_ context.Context, exchange, canonicalS
 		return 0, 0, time.Time{}, false
 	}
 	return r.rate, r.interval, r.polledAt, true
+}
+
+// setBTCHedgerFunding installs a synthetic latest btc_hedger_funding_payments
+// row for testing the bug-3 standing-hedge display line.
+func (m *mockStore) setBTCHedgerFunding(rate float64, intervalH int, ts time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.btcHedgerFunding = &liveFundingRow{rate: rate, interval: intervalH, polledAt: ts}
+}
+
+func (m *mockStore) LatestBTCHedgerFunding(_ context.Context) (float64, int, time.Time, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.btcHedgerFunding == nil {
+		return 0, 0, time.Time{}, false
+	}
+	return m.btcHedgerFunding.rate, m.btcHedgerFunding.interval, m.btcHedgerFunding.polledAt, true
 }
 
 func (m *mockStore) InsertOpeningPosition(_ context.Context, p ArbPosition) (int64, error) {

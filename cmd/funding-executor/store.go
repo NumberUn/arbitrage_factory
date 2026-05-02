@@ -646,6 +646,30 @@ func (s *Store) LatestLiveFundingRow(ctx context.Context, exchange, canonicalSym
 	return rate, intervalH, polledAt, true
 }
 
+// LatestBTCHedgerFunding returns the most recent btc_hedger_funding_payments
+// row, used by the funding-event Telegram message to display the standing
+// XBTUSD hedge's funding APR (separate P&L line — NOT folded into combined
+// gross/net). Errors and empty tables both yield ok=false; the caller renders
+// nothing in that case.
+//
+// Schema source: cmd/btc-hedger/store.go HedgeFundingRow + infra/sql/011.
+func (s *Store) LatestBTCHedgerFunding(ctx context.Context) (rate float64, intervalH int, ts time.Time, ok bool) {
+	const q = `
+		SELECT rate, interval_hours, ts
+		FROM btc_hedger_funding_payments
+		ORDER BY ts DESC
+		LIMIT 1`
+	err := s.pool.QueryRow(ctx, q).Scan(&rate, &intervalH, &ts)
+	if err == pgx.ErrNoRows || err == sql.ErrNoRows {
+		return 0, 0, time.Time{}, false
+	}
+	if err != nil {
+		s.log.Warn("LatestBTCHedgerFunding query failed", zap.Error(err))
+		return 0, 0, time.Time{}, false
+	}
+	return rate, intervalH, ts, true
+}
+
 // LatestLiveFundingRates fetches the most recent rate for each leg from the
 // funding_rates_live table for status display. Returns (longRate, shortRate, ok).
 func (s *Store) LatestLiveFundingRates(ctx context.Context, exchLong, exchShort, symbol string) (float64, float64, bool) {

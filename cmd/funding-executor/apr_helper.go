@@ -98,6 +98,12 @@ func canonicalSymbolFor(exchange, legSymbol string) (string, bool) {
 // projectedAPR computes the current expected APR for a position based on the
 // latest funding-scout poll for each leg.
 //
+// capitalDeployedUSD is the denominator used for the gross/net "APR on capital"
+// figure. When > 0, gross = sum(sign × annualized_rate × leg_notional) /
+// capitalDeployedUSD × 100. When 0 or negative, falls back to the legacy
+// notional-weighted blend (sum of notionals as denominator) — useful for unit
+// tests that don't yet plumb live equity through.
+//
 // Returns:
 //   gross  : sum over legs of (sign × annualized_rate × leg_notional) / capital, in %
 //   net    : gross - fee_drag (% APR)
@@ -105,7 +111,7 @@ func canonicalSymbolFor(exchange, legSymbol string) (string, bool) {
 //   info   : per-leg detail for the renderer (role, sign, in-our-favor flag, etc.)
 //   noData : true when one or more legs lack a funding_rates_live row (caller
 //            renders "N/A" gracefully but the gross/net are still partial sums)
-func projectedAPR(ctx context.Context, store storeIface, p *ArbPosition, spec *comboSpec) (
+func projectedAPR(ctx context.Context, store storeIface, p *ArbPosition, spec *comboSpec, capitalDeployedUSD float64) (
 	gross, net float64,
 	perLeg map[string]float64,
 	info []legAPRInfo,
@@ -140,11 +146,16 @@ func projectedAPR(ctx context.Context, store storeIface, p *ArbPosition, spec *c
 		}{"hedge", spec.HedgeExch, spec.HedgeSymbol, 1.0, legNotional})
 	}
 
-	totalCapital := 0.0
-	for _, l := range legs {
-		totalCapital += l.notional
+	// Denominator for gross APR. Prefer the live capitalDeployedUSD (= sum of
+	// real exchange equities at observation time); fall back to sum-of-notionals
+	// if the caller didn't (or couldn't) supply it.
+	denom := capitalDeployedUSD
+	if denom <= 0 {
+		for _, l := range legs {
+			denom += l.notional
+		}
 	}
-	if totalCapital <= 0 {
+	if denom <= 0 {
 		return 0, 0, perLeg, nil, true, fmt.Errorf("projectedAPR: zero capital")
 	}
 
@@ -179,8 +190,11 @@ func projectedAPR(ctx context.Context, store storeIface, p *ArbPosition, spec *c
 		entry.HasData = true
 		perLeg[l.role] = legAPR * 100
 
-		// Contribution to gross combined APR (signed, weighted by leg notional).
-		gross += l.sign * legAPR * (l.notional / totalCapital) * 100
+		// Contribution to gross combined APR (signed, weighted by leg notional /
+		// capital_deployed). With denom = sum-of-notionals this collapses to the
+		// legacy 1/legCount weighting; with denom = real equity it gives the true
+		// gross APR on dollars actually committed.
+		gross += l.sign * legAPR * (l.notional / denom) * 100
 		info = append(info, entry)
 	}
 
@@ -196,23 +210,39 @@ func projectedAPR(ctx context.Context, store storeIface, p *ArbPosition, spec *c
 // formatProjectionBlock renders the "Live projection" + "Current balances"
 // section of the enriched funding-event message. Self-contained so it can be
 // unit-tested in isolation.
+//
+// capitalDeployedUSD: actual dollars committed to this position (sum of
+// exchange equities). When > 0 it's printed verbatim; otherwise we fall back
+// to legCount × leg_notional (legacy display, useful for tests without live
+// balances).
+//
+// hedgerFundingAPRPct + hedgerHasData: optional XBTUSD standing-hedge funding
+// rate displayed under "Live projection" as a separate P&L line. NOT included
+// in the Combined gross/net figures (the hedge has its own ledger).
 func formatProjectionBlock(spec *comboSpec, p *ArbPosition,
 	dydxBal, bmBal *AccountBalance,
 	dydxBalErr, bmBalErr error,
 	gross, net float64,
-	info []legAPRInfo, noData bool, now time.Time) string {
+	info []legAPRInfo, noData bool, now time.Time,
+	capitalDeployedUSD float64,
+	hedgerFundingAPRPct float64, hedgerHasData bool) string {
 
 	// Capital deployed for APR-on-capital projection.
-	leverage := p.Leverage
-	if leverage <= 0 {
-		leverage = 1
+	capital := capitalDeployedUSD
+	capitalLabel := "Capital deployed"
+	if capital <= 0 {
+		// Fallback for callers without live balances.
+		leverage := p.Leverage
+		if leverage <= 0 {
+			leverage = 1
+		}
+		legNotional := p.NotionalUSD * float64(leverage)
+		legCount := 2
+		if spec.HasHedge {
+			legCount = 3
+		}
+		capital = float64(legCount) * legNotional
 	}
-	legNotional := p.NotionalUSD * float64(leverage)
-	legCount := 2
-	if spec.HasHedge {
-		legCount = 3
-	}
-	capital := float64(legCount) * legNotional
 
 	var b strings.Builder
 	b.WriteString("─────────────────\n")
@@ -256,6 +286,12 @@ func formatProjectionBlock(spec *comboSpec, p *ArbPosition,
 			stalest = l.PolledAt
 		}
 	}
+	// T-125 (bug 3): standing XBTUSD hedger line — separate P&L, NOT folded
+	// into the Combined gross/net.
+	if hedgerHasData {
+		fmt.Fprintf(&b, "  BTC hedger XBTUSD funding : %+.3f%% APR (standing hedge — separate P&L)\n",
+			hedgerFundingAPRPct)
+	}
 
 	b.WriteString("  ─────\n")
 	if noData {
@@ -275,7 +311,7 @@ func formatProjectionBlock(spec *comboSpec, p *ArbPosition,
 		fmt.Fprintf(&b, "  Combined gross APR on capital : %.2f%%\n", gross)
 		fmt.Fprintf(&b, "  Combined net APR on capital   : %.2f%% (after %s fee drag)\n", net, feeKind)
 	}
-	fmt.Fprintf(&b, "  Capital deployed : $%.2f\n", capital)
+	fmt.Fprintf(&b, "  %s : $%.2f\n", capitalLabel, capital)
 
 	// Stale-data footer.
 	if !stalest.IsZero() {
@@ -290,6 +326,10 @@ func formatProjectionBlock(spec *comboSpec, p *ArbPosition,
 
 // formatEnrichedFundingMessage builds the full T-092 funding-event Telegram
 // message: original cumulative block + balances + live projection.
+//
+// capitalDeployedUSD = dydxBal.TotalEquityUSD + bmBal.TotalEquityUSD at the
+// observation time (the actual dollars at risk). hedgerFundingAPRPct +
+// hedgerHasData carry the optional XBTUSD standing-hedge funding rate.
 func formatEnrichedFundingMessage(p *ArbPosition, spec *comboSpec,
 	exchange, legSymbol string, intervalHours int,
 	rate, amountUSD, totalFundingAfter, notionalUSD float64, holdDur time.Duration,
@@ -297,6 +337,8 @@ func formatEnrichedFundingMessage(p *ArbPosition, spec *comboSpec,
 	dydxBalErr, bmBalErr error,
 	gross, net float64,
 	info []legAPRInfo, noData bool, now time.Time,
+	capitalDeployedUSD float64,
+	hedgerFundingAPRPct float64, hedgerHasData bool,
 ) string {
 	holdHours := holdDur.Hours()
 	effAPR, effOK := effectiveAPRPct(totalFundingAfter, notionalUSD, holdHours)
@@ -334,6 +376,7 @@ func formatEnrichedFundingMessage(p *ArbPosition, spec *comboSpec,
 		effStr,
 	)
 	body := formatProjectionBlock(spec, p, dydxBal, bmBal, dydxBalErr, bmBalErr,
-		gross, net, info, noData, now)
+		gross, net, info, noData, now,
+		capitalDeployedUSD, hedgerFundingAPRPct, hedgerHasData)
 	return header + body
 }

@@ -53,13 +53,42 @@ func runMonitorOnce(d *deps, pos *ArbPosition) *marginState {
 	return st
 }
 
+// TestSafeRatio_FreshHealthyOpenStaysGreen pins the bug-1 regression: a freshly
+// opened 5× position (Position #14: dYdX equity $48, MaintenanceMargin $5.40)
+// must yield danger pct ≈ 0.1125 → tier GREEN, NOT trip HardStop.
+func TestSafeRatio_FreshHealthyOpenStaysGreen(t *testing.T) {
+	pos := &PositionInfo{Symbol: "ETH-USD", MarkPrice: 2000, EquityUSD: 48, MaintenanceMargin: 5.40}
+	got := safeRatio(pos)
+	want := 5.40 / 48.0
+	if got < want-0.0001 || got > want+0.0001 {
+		t.Errorf("safeRatio = %.6f, want ~%.6f", got, want)
+	}
+	th := marginThresholds{Yellow: 0.30, Orange: 0.45, Red: 0.60, HardStop: 0.75}
+	if tier := classifyTier(got, th); tier != TierGreen {
+		t.Errorf("classifyTier(%.4f) = %s, want GREEN (Position #14 fresh-open regression)", got, tier)
+	}
+}
+
+// TestSafeRatio_NilOrZeroEquity covers the NaN / zero-equity guards.
+func TestSafeRatio_NilOrZeroEquity(t *testing.T) {
+	if got := safeRatio(nil); got != 0 {
+		t.Errorf("safeRatio(nil) = %v, want 0", got)
+	}
+	if got := safeRatio(&PositionInfo{EquityUSD: 0, MaintenanceMargin: 5}); got != 0 {
+		t.Errorf("safeRatio(equity=0) = %v, want 0", got)
+	}
+	if got := safeRatio(&PositionInfo{EquityUSD: -10, MaintenanceMargin: 5}); got != 0 {
+		t.Errorf("safeRatio(equity<0) = %v, want 0", got)
+	}
+}
+
 func TestMonitor_HardStopOnHighMargin(t *testing.T) {
 	d, ms, dy, bm := newTestDeps(t)
 	pos := holdingPos(t, ms)
 
-	// Long margin used = 90, maintenance = 100 → 0.9 > 0.75 hardstop.
-	dy.position = &PositionInfo{Symbol: "ETH-USD", MarkPrice: 2000, MarginUsedUSD: 90, MaintenanceMargin: 100}
-	bm.position = &PositionInfo{Symbol: "ETHUSD", MarkPrice: 2000, MarginUsedUSD: 10, MaintenanceMargin: 100}
+	// Long danger pct = MM/equity = 90/100 = 0.9 > 0.75 hardstop.
+	dy.position = &PositionInfo{Symbol: "ETH-USD", MarkPrice: 2000, EquityUSD: 100, MaintenanceMargin: 90}
+	bm.position = &PositionInfo{Symbol: "ETHUSD", MarkPrice: 2000, EquityUSD: 100, MaintenanceMargin: 10}
 	dy.funding = &FundingInfo{Rate: -0.0001, IntervalHours: 1}
 	bm.funding = &FundingInfo{Rate: 0.0003, IntervalHours: 8}
 
@@ -82,9 +111,9 @@ func TestMonitor_FundingFlipShort(t *testing.T) {
 	d, ms, dy, bm := newTestDeps(t)
 	pos := holdingPos(t, ms)
 
-	// Margins healthy.
-	dy.position = &PositionInfo{Symbol: "ETH-USD", MarkPrice: 2000, MarginUsedUSD: 10, MaintenanceMargin: 100}
-	bm.position = &PositionInfo{Symbol: "ETHUSD", MarkPrice: 2000, MarginUsedUSD: 10, MaintenanceMargin: 100}
+	// Margins healthy: danger pct = 10/100 = 0.10 → GREEN.
+	dy.position = &PositionInfo{Symbol: "ETH-USD", MarkPrice: 2000, EquityUSD: 100, MaintenanceMargin: 10}
+	bm.position = &PositionInfo{Symbol: "ETHUSD", MarkPrice: 2000, EquityUSD: 100, MaintenanceMargin: 10}
 	dy.funding = &FundingInfo{Rate: -0.0001, IntervalHours: 1}
 	bm.funding = &FundingInfo{Rate: -0.0001, IntervalHours: 8}
 
@@ -107,8 +136,8 @@ func TestMonitor_FundingCrystallization(t *testing.T) {
 	pos := holdingPos(t, ms)
 
 	// Margins healthy, no Tier-1 trigger.
-	dy.position = &PositionInfo{Symbol: "ETH-USD", MarkPrice: 2000, MarginUsedUSD: 10, MaintenanceMargin: 100}
-	bm.position = &PositionInfo{Symbol: "ETHUSD", MarkPrice: 2000, MarginUsedUSD: 10, MaintenanceMargin: 100}
+	dy.position = &PositionInfo{Symbol: "ETH-USD", MarkPrice: 2000, EquityUSD: 100, MaintenanceMargin: 10}
+	bm.position = &PositionInfo{Symbol: "ETHUSD", MarkPrice: 2000, EquityUSD: 100, MaintenanceMargin: 10}
 	dy.funding = &FundingInfo{Rate: -0.0001, IntervalHours: 1}
 	bm.funding = &FundingInfo{Rate: 0.0003, IntervalHours: 8}
 
@@ -161,8 +190,9 @@ func TestMonitor_TierTransitions(t *testing.T) {
 	th := marginThresholds{Yellow: 0.30, Orange: 0.45, Red: 0.60, HardStop: 0.75, RedRecover: 0.50, RedCountdown: 100 * time.Millisecond}
 
 	step := func(longPct float64) MarginTier {
-		dy.position = &PositionInfo{Symbol: "ETH-USD", MarkPrice: 2000, MarginUsedUSD: longPct * 100, MaintenanceMargin: 100}
-		bm.position = &PositionInfo{Symbol: "ETHUSD", MarkPrice: 2000, MarginUsedUSD: 1, MaintenanceMargin: 100}
+		// Danger pct = MaintenanceMargin / EquityUSD; equity=100, MM=longPct*100.
+		dy.position = &PositionInfo{Symbol: "ETH-USD", MarkPrice: 2000, EquityUSD: 100, MaintenanceMargin: longPct * 100}
+		bm.position = &PositionInfo{Symbol: "ETHUSD", MarkPrice: 2000, EquityUSD: 100, MaintenanceMargin: 1}
 		monitorOne(context.Background(), d, *pos, mu, cache, st, th)
 		return st.tier
 	}
@@ -190,10 +220,10 @@ func TestMonitor_RedCountdownTriggersPartialClose(t *testing.T) {
 	pos := holdingPos3Leg(t, ms)
 
 	bm.positions = map[string]*PositionInfo{
-		"ETHUSD":  {Symbol: "ETHUSD", MarkPrice: 2000, MarginUsedUSD: 5, MaintenanceMargin: 100},
-		"XBTUSDT": {Symbol: "XBTUSDT", MarkPrice: 75000, MarginUsedUSD: 1, MaintenanceMargin: 100},
+		"ETHUSD":  {Symbol: "ETHUSD", MarkPrice: 2000, EquityUSD: 100, MaintenanceMargin: 5},
+		"XBTUSDT": {Symbol: "XBTUSDT", MarkPrice: 75000, EquityUSD: 100, MaintenanceMargin: 1},
 	}
-	dy.position = &PositionInfo{Symbol: "ETH-USD", MarkPrice: 2000, MarginUsedUSD: 65, MaintenanceMargin: 100}
+	dy.position = &PositionInfo{Symbol: "ETH-USD", MarkPrice: 2000, EquityUSD: 100, MaintenanceMargin: 65}
 	dy.funding = &FundingInfo{Rate: -0.0001, IntervalHours: 1}
 	bm.funding = &FundingInfo{Rate: 0.0003, IntervalHours: 8}
 
@@ -234,9 +264,9 @@ func TestMonitor_HardStopOverridesCountdown(t *testing.T) {
 	d, ms, dy, bm := newTestDeps(t)
 	pos := holdingPos(t, ms)
 
-	// Tick 1: RED.
-	dy.position = &PositionInfo{Symbol: "ETH-USD", MarkPrice: 2000, MarginUsedUSD: 65, MaintenanceMargin: 100}
-	bm.position = &PositionInfo{Symbol: "ETHUSD", MarkPrice: 2000, MarginUsedUSD: 5, MaintenanceMargin: 100}
+	// Tick 1: RED (long danger pct = 65/100 = 0.65).
+	dy.position = &PositionInfo{Symbol: "ETH-USD", MarkPrice: 2000, EquityUSD: 100, MaintenanceMargin: 65}
+	bm.position = &PositionInfo{Symbol: "ETHUSD", MarkPrice: 2000, EquityUSD: 100, MaintenanceMargin: 5}
 	dy.funding = &FundingInfo{Rate: -0.0001, IntervalHours: 1}
 	bm.funding = &FundingInfo{Rate: 0.0003, IntervalHours: 8}
 
@@ -250,8 +280,8 @@ func TestMonitor_HardStopOverridesCountdown(t *testing.T) {
 		t.Fatalf("tier=%s want RED", st.tier)
 	}
 
-	// Tick 2: HARD_STOP — full close orders queued.
-	dy.position = &PositionInfo{Symbol: "ETH-USD", MarkPrice: 2000, MarginUsedUSD: 80, MaintenanceMargin: 100}
+	// Tick 2: HARD_STOP (danger pct = 80/100 = 0.80) — full close orders queued.
+	dy.position = &PositionInfo{Symbol: "ETH-USD", MarkPrice: 2000, EquityUSD: 100, MaintenanceMargin: 80}
 	dy.placeResps = []orderResp{{res: &OrderResult{OrderID: "C1", FilledSize: 0.5, FilledPrice: 2000, Status: "filled"}}}
 	bm.placeResps = []orderResp{{res: &OrderResult{OrderID: "C2", FilledSize: 0.5, FilledPrice: 2000, Status: "filled"}}}
 	pos2, _ := ms.GetPosition(context.Background(), pos.ID)
@@ -272,22 +302,22 @@ func TestMonitor_RedRecoversBeforeCountdown(t *testing.T) {
 
 	dy.funding = &FundingInfo{Rate: -0.0001, IntervalHours: 1}
 	bm.funding = &FundingInfo{Rate: 0.0003, IntervalHours: 8}
-	bm.position = &PositionInfo{Symbol: "ETHUSD", MarkPrice: 2000, MarginUsedUSD: 5, MaintenanceMargin: 100}
+	bm.position = &PositionInfo{Symbol: "ETHUSD", MarkPrice: 2000, EquityUSD: 100, MaintenanceMargin: 5}
 
 	st := &marginState{tier: TierGreen}
 	mu := &sync.Mutex{}
 	cache := map[string]time.Time{}
 	th := marginThresholds{Yellow: 0.30, Orange: 0.45, Red: 0.60, HardStop: 0.75, RedRecover: 0.50, RedCountdown: 30 * time.Minute}
 
-	// Tick 1: RED.
-	dy.position = &PositionInfo{Symbol: "ETH-USD", MarkPrice: 2000, MarginUsedUSD: 65, MaintenanceMargin: 100}
+	// Tick 1: RED (danger pct = 65/100 = 0.65).
+	dy.position = &PositionInfo{Symbol: "ETH-USD", MarkPrice: 2000, EquityUSD: 100, MaintenanceMargin: 65}
 	monitorOne(context.Background(), d, *pos, mu, cache, st, th)
 	if st.tier != TierRed {
 		t.Fatalf("tier=%s want RED", st.tier)
 	}
 
-	// Tick 2: margin recovers to 40% → tier drops to YELLOW, no partial close.
-	dy.position = &PositionInfo{Symbol: "ETH-USD", MarkPrice: 2000, MarginUsedUSD: 40, MaintenanceMargin: 100}
+	// Tick 2: danger pct recovers to 40/100 = 0.40 → tier drops to YELLOW, no partial close.
+	dy.position = &PositionInfo{Symbol: "ETH-USD", MarkPrice: 2000, EquityUSD: 100, MaintenanceMargin: 40}
 	pos2, _ := ms.GetPosition(context.Background(), pos.ID)
 	monitorOne(context.Background(), d, *pos2, mu, cache, st, th)
 
@@ -328,7 +358,7 @@ func TestProjectedAPR_2LegHappyPath(t *testing.T) {
 	}
 	spec, _ := resolveCombo("dydx-bitmex-eth")
 
-	gross, net, perLeg, info, noData, err := projectedAPR(context.Background(), ms, pos, spec)
+	gross, net, perLeg, info, noData, err := projectedAPR(context.Background(), ms, pos, spec, 0)
 	if err != nil {
 		t.Fatalf("projectedAPR err: %v", err)
 	}
@@ -374,7 +404,7 @@ func TestProjectedAPR_3LegHappyPath(t *testing.T) {
 	}
 	spec, _ := resolveCombo("dydx-bitmex-eth-b")
 
-	gross, net, perLeg, info, noData, err := projectedAPR(context.Background(), ms, pos, spec)
+	gross, net, perLeg, info, noData, err := projectedAPR(context.Background(), ms, pos, spec, 0)
 	if err != nil {
 		t.Fatalf("projectedAPR err: %v", err)
 	}
@@ -408,7 +438,7 @@ func TestProjectedAPR_PartialData(t *testing.T) {
 	pos := &ArbPosition{ID: 9, ComboName: "dydx-bitmex-eth", NotionalUSD: 1000, Leverage: 1}
 	spec, _ := resolveCombo("dydx-bitmex-eth")
 
-	gross, _, perLeg, info, noData, err := projectedAPR(context.Background(), ms, pos, spec)
+	gross, _, perLeg, info, noData, err := projectedAPR(context.Background(), ms, pos, spec, 0)
 	if err != nil {
 		t.Fatalf("projectedAPR err: %v", err)
 	}
@@ -445,7 +475,7 @@ func TestProjectedAPR_StaleData(t *testing.T) {
 	pos := &ArbPosition{ID: 10, ComboName: "dydx-bitmex-eth", NotionalUSD: 1000, Leverage: 1}
 	spec, _ := resolveCombo("dydx-bitmex-eth")
 
-	gross, _, _, info, noData, err := projectedAPR(context.Background(), ms, pos, spec)
+	gross, _, _, info, noData, err := projectedAPR(context.Background(), ms, pos, spec, 0)
 	if err != nil {
 		t.Fatalf("projectedAPR err: %v", err)
 	}
@@ -484,11 +514,15 @@ func TestEnrichedFundingMessage_Format(t *testing.T) {
 		{Role: "short", Exchange: "bitmex", LegSymbol: "ETHUSD", Sign: 1, Rate: 0.0003, IntervalHours: 8, APRPct: 32.85, NotionalUSD: 250, PolledAt: now, HasData: true},
 		{Role: "hedge", Exchange: "bitmex", LegSymbol: "XBTUSDT", Sign: 1, Rate: 0.0001, IntervalHours: 8, APRPct: 10.95, NotionalUSD: 250, PolledAt: now, HasData: true},
 	}
+	// capitalDeployedUSD = dy.equity + bm.equity = 250.5 + 320 = 570.5.
+	// hedgerAPRPct = 0.00012 * (24/8) * 365 * 100 = 13.14%.
 	msg := formatEnrichedFundingMessage(
 		pos, spec, "bitmex", "ETHUSD", 8,
 		0.0003, 0.075, 1.305, 50, 26*time.Hour,
 		dyBal, bmBal, nil, nil,
 		43.8, 40.15, info, false, now,
+		570.5,
+		13.14, true,
 	)
 
 	wants := []string{
@@ -504,9 +538,10 @@ func TestEnrichedFundingMessage_Format(t *testing.T) {
 		"Dydx ETH-USD",
 		"Bitmex ETHUSD",
 		"Bitmex XBTUSDT",
+		"BTC hedger XBTUSD funding : +13.140% APR (standing hedge — separate P&L)",
 		"Combined gross APR on capital : 43.80%",
 		"Combined net APR on capital   : 40.15% (after 3-leg fee drag)",
-		"Capital deployed : $750.00",
+		"Capital deployed : $570.50",
 		"in our favor: yes",
 	}
 	for _, w := range wants {
@@ -532,11 +567,15 @@ func TestEnrichedFundingMessage_DegradedMode(t *testing.T) {
 		{Role: "long", Exchange: "dydx", LegSymbol: "ETH-USD", Sign: -1, Rate: -0.0001, IntervalHours: 1, APRPct: -87.6, NotionalUSD: 100, PolledAt: now, HasData: true},
 		{Role: "short", Exchange: "bitmex", LegSymbol: "ETHUSD", Sign: 1, NotionalUSD: 100, HasData: false},
 	}
+	// Degraded: bitmex balance fetch failed, so capital_deployed = dy.equity only.
+	// No hedger row → display omitted.
 	msg := formatEnrichedFundingMessage(
 		pos, spec, "dydx", "ETH-USD", 1,
 		-0.0001, 0.01, 0.01, 100, 1*time.Hour,
 		dyBal, nil, nil, bmErr,
 		0, 0, info, true, now,
+		100.0,
+		0, false,
 	)
 
 	wants := []string{
@@ -548,5 +587,82 @@ func TestEnrichedFundingMessage_DegradedMode(t *testing.T) {
 		if !strings.Contains(msg, w) {
 			t.Errorf("degraded message missing %q\n--- full message ---\n%s", w, msg)
 		}
+	}
+}
+
+// TestProjectedAPR_Position14_CapitalDeployed pins the bug-2 regression:
+// for Position #14 inputs (dydx $48.24, bitmex $92.61, notional/leg $179.95,
+// short funding 0.034%/8h), Capital deployed must be $140.85 and gross APR
+// must be ≈ 47.6% — NOT the 6.07% produced by the legacy 2×notional×leverage
+// denominator that double-counted leverage.
+func TestProjectedAPR_Position14_CapitalDeployed(t *testing.T) {
+	ms := newMockStore()
+	now := time.Now()
+	// Long leg has zero funding (Position #14 was opened on a 0-rate dYdX hour
+	// — only the short leg drove the projection); short leg pays positive.
+	ms.setLiveFundingRow("dydx", "ETH", 0, 1, now)
+	ms.setLiveFundingRow("bitmex", "ETH", 0.00034, 8, now)
+
+	pos := &ArbPosition{
+		ID: 14, ComboName: "dydx-bitmex-eth", NotionalUSD: 35.99, Leverage: 5,
+	}
+	spec, _ := resolveCombo("dydx-bitmex-eth")
+
+	const capitalDeployed = 48.24 + 92.61 // = 140.85
+	gross, _, _, _, _, err := projectedAPR(context.Background(), ms, pos, spec, capitalDeployed)
+	if err != nil {
+		t.Fatalf("projectedAPR err: %v", err)
+	}
+
+	// legNotional = 35.99 * 5 = 179.95.
+	// short_apr  = 0.00034 * 3 * 365 = 0.3723 (decimal)
+	// gross      = 1 * 0.3723 * (179.95 / 140.85) * 100 = 47.566...%
+	const want = 47.566
+	if gross < want-0.1 || gross > want+0.1 {
+		t.Errorf("gross APR on capital = %.4f, want ~%.4f%% (Position #14 bug-2 regression)", gross, want)
+	}
+
+	// Render the full message and assert "Capital deployed : $140.85".
+	dyBal := &AccountBalance{Exchange: "dydx", TotalEquityUSD: 48.24, FreeUSD: 48.24, Currency: "USDC"}
+	bmBal := &AccountBalance{Exchange: "bitmex", TotalEquityUSD: 92.61, FreeUSD: 90, Currency: "XBt"}
+	info := []legAPRInfo{
+		{Role: "long", Exchange: "dydx", LegSymbol: "ETH-USD", Sign: -1, Rate: 0, IntervalHours: 1, APRPct: 0, NotionalUSD: 179.95, PolledAt: now, HasData: true},
+		{Role: "short", Exchange: "bitmex", LegSymbol: "ETHUSD", Sign: 1, Rate: 0.00034, IntervalHours: 8, APRPct: 37.23, NotionalUSD: 179.95, PolledAt: now, HasData: true},
+	}
+	msg := formatEnrichedFundingMessage(
+		pos, spec, "bitmex", "ETHUSD", 8,
+		0.00034, 0.0612, 0.0612, 35.99, 0,
+		dyBal, bmBal, nil, nil,
+		gross, gross-twoLegFeeDragAPRPct, info, false, now,
+		capitalDeployed,
+		0, false,
+	)
+	if !strings.Contains(msg, "Capital deployed : $140.85") {
+		t.Errorf("message missing 'Capital deployed : $140.85'\n--- full message ---\n%s", msg)
+	}
+}
+
+// TestEnrichedFundingMessage_HedgerLineOmittedWithoutData asserts bug-3
+// negative case: no hedger row → no XBTUSD funding line in the projection.
+func TestEnrichedFundingMessage_HedgerLineOmittedWithoutData(t *testing.T) {
+	pos := &ArbPosition{ID: 50, ComboName: "dydx-bitmex-eth", NotionalUSD: 100, Leverage: 1}
+	spec, _ := resolveCombo("dydx-bitmex-eth")
+	now := time.Now()
+	dyBal := &AccountBalance{Exchange: "dydx", TotalEquityUSD: 50, FreeUSD: 50, Currency: "USDC"}
+	bmBal := &AccountBalance{Exchange: "bitmex", TotalEquityUSD: 50, FreeUSD: 50, Currency: "XBt"}
+	info := []legAPRInfo{
+		{Role: "long", Exchange: "dydx", LegSymbol: "ETH-USD", Sign: -1, Rate: -0.0001, IntervalHours: 1, APRPct: -87.6, NotionalUSD: 100, PolledAt: now, HasData: true},
+		{Role: "short", Exchange: "bitmex", LegSymbol: "ETHUSD", Sign: 1, Rate: 0.0003, IntervalHours: 8, APRPct: 32.85, NotionalUSD: 100, PolledAt: now, HasData: true},
+	}
+	msg := formatEnrichedFundingMessage(
+		pos, spec, "bitmex", "ETHUSD", 8,
+		0.0003, 0.03, 0.03, 100, time.Hour,
+		dyBal, bmBal, nil, nil,
+		60.225, 57.795, info, false, now,
+		100.0,
+		0, false,
+	)
+	if strings.Contains(msg, "BTC hedger XBTUSD funding") {
+		t.Errorf("hedger line should be omitted when no data; got:\n%s", msg)
 	}
 }

@@ -512,6 +512,7 @@ func (b *BitMEXClient) GetPosition(ctx context.Context, symbol string) (*Positio
 		MarkPrice        float64 `json:"markPrice"`
 		MaintMargin      float64 `json:"maintMargin"`     // satoshi (XBt) or micro-USDt
 		PosMargin        float64 `json:"posMargin"`       // initial margin posted (satoshi/micro)
+		MarginBalance    float64 `json:"marginBalance"`   // wallet equity backing this position (satoshi/micro)
 		LiqPrice         float64 `json:"liquidationPrice"`
 		Currency         string  `json:"currency"`        // "XBt" or "USDt"
 	}
@@ -532,15 +533,21 @@ func (b *BitMEXClient) GetPosition(ctx context.Context, symbol string) (*Positio
 		info.Size = size
 		info.MarkPrice = it.MarkPrice
 		// Maintenance margin: satoshi → BTC → USD via mark, or micro-USDt → USD.
+		// EquityUSD uses the same conversion against the per-position marginBalance
+		// (wallet equity backing this leg) so the danger metric MM/equity is in
+		// matched USD units.
 		if it.Currency == "XBt" && it.MarkPrice > 0 {
 			info.MaintenanceMargin = (it.MaintMargin / 1e8) * it.MarkPrice
 			info.MarginUsedUSD = (it.PosMargin / 1e8) * it.MarkPrice
+			info.EquityUSD = (it.MarginBalance / 1e8) * it.MarkPrice
 		} else if it.Currency == "USDt" {
 			info.MaintenanceMargin = it.MaintMargin / 1e6
 			info.MarginUsedUSD = it.PosMargin / 1e6
+			info.EquityUSD = it.MarginBalance / 1e6
 		} else {
 			info.MaintenanceMargin = it.MaintMargin
 			info.MarginUsedUSD = it.PosMargin
+			info.EquityUSD = it.MarginBalance
 		}
 		break
 	}

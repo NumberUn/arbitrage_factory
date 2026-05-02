@@ -267,7 +267,15 @@ func monitorOne(ctx context.Context, d *deps, p ArbPosition,
 	var maxPct float64
 	var worstLeg string
 	if spec.SharedWallet && spec.HasHedge {
-		maxPct, worstLeg = worstMarginCrossWallet(longMarginPct, shortPos, hedgePos)
+		// Both BitMEX legs report the same wallet equity in marginBalance — use
+		// whichever leg responded.
+		bitmexEquity := 0.0
+		if shortPos != nil && shortPos.EquityUSD > 0 {
+			bitmexEquity = shortPos.EquityUSD
+		} else if hedgePos != nil && hedgePos.EquityUSD > 0 {
+			bitmexEquity = hedgePos.EquityUSD
+		}
+		maxPct, worstLeg = worstMarginCrossWallet(longMarginPct, shortPos, hedgePos, bitmexEquity)
 	} else {
 		maxPct, worstLeg = worstMargin(longMarginPct, shortMarginPct, hedgeMarginPct, spec.HasHedge)
 	}
@@ -457,35 +465,28 @@ func worstMargin(long, short, hedge float64, hasHedge bool) (float64, string) {
 	return worst, leg
 }
 
-// worstMarginCrossWallet computes the worst margin pct accounting for BitMEX
+// worstMarginCrossWallet computes the worst danger pct accounting for BitMEX
 // cross-margin between the short and hedge legs (Scenario E). Both BitMEX
-// positions sit in the same XBt wallet, so unrealized PnL on one offsets the
-// other before margin is computed. We approximate the wallet-level pct as
-// (combined MarginUsedUSD) / (combined MaintenanceMargin), which gives the
-// blended ratio whose worst case is a single liquidation event for the wallet.
+// positions sit in the same XBt wallet, so a single equity figure backs both
+// maintenance-margin requirements. We compute the wallet-level pct as
+// (combined MaintenanceMargin) / bitmexEquity — the fraction of wallet
+// equity locked in maintenance margin across both legs.
 //
 // dYdX leg stays as a separate dimension (different exchange, different wallet).
 //
 // Returns (max(longPct, bitmexCombinedPct), worstLeg).
 //   worstLeg ∈ {"long", "bitmex_combined"}.
-func worstMarginCrossWallet(longPct float64, shortPos, hedgePos *PositionInfo) (float64, string) {
-	combinedUsed := 0.0
+func worstMarginCrossWallet(longPct float64, shortPos, hedgePos *PositionInfo, bitmexEquity float64) (float64, string) {
 	combinedMaint := 0.0
-	if shortPos != nil {
-		combinedUsed += shortPos.MarginUsedUSD
-		if shortPos.MaintenanceMargin > 0 {
-			combinedMaint += shortPos.MaintenanceMargin
-		}
+	if shortPos != nil && shortPos.MaintenanceMargin > 0 {
+		combinedMaint += shortPos.MaintenanceMargin
 	}
-	if hedgePos != nil {
-		combinedUsed += hedgePos.MarginUsedUSD
-		if hedgePos.MaintenanceMargin > 0 {
-			combinedMaint += hedgePos.MaintenanceMargin
-		}
+	if hedgePos != nil && hedgePos.MaintenanceMargin > 0 {
+		combinedMaint += hedgePos.MaintenanceMargin
 	}
 	bitmexPct := 0.0
-	if combinedMaint > 0 {
-		bitmexPct = combinedUsed / combinedMaint
+	if bitmexEquity > 0 {
+		bitmexPct = combinedMaint / bitmexEquity
 	}
 	if bitmexPct < 0 || bitmexPct != bitmexPct {
 		bitmexPct = 0
@@ -800,12 +801,39 @@ func recordCrystallizationIfNew(ctx context.Context, d *deps, p ArbPosition, spe
 	// T-092: enrich with current balances + projected APR. Failures from the
 	// pre-insert balance fetches above (dydxBalErr / bmBalErr) MUST NOT block
 	// the notification — render an inline error and continue.
-	gross, net, _, info, noData, _ := projectedAPR(ctx, d.store, &p, spec)
+	//
+	// T-125 (bug 2): capital_deployed is the SUM of real exchange equities at
+	// observation time (not 2× or 3× notional × leverage, which double-counted
+	// leverage). Both gross APR (denominator) and the printed "Capital deployed"
+	// line MUST use this same value.
+	capitalDeployedUSD := 0.0
+	if dydxBalErr == nil && dydxBal != nil {
+		capitalDeployedUSD += dydxBal.TotalEquityUSD
+	}
+	if bmBalErr == nil && bmBal != nil {
+		capitalDeployedUSD += bmBal.TotalEquityUSD
+	}
+
+	gross, net, _, info, noData, _ := projectedAPR(ctx, d.store, &p, spec, capitalDeployedUSD)
+
+	// T-125 (bug 3): standing XBTUSD hedger funding — separate P&L line, NOT
+	// folded into the combined APR. Missing rows render no line.
+	hedgerRate, hedgerIntervalH, _, hedgerOk := d.store.LatestBTCHedgerFunding(ctx)
+	hedgerAPRPct := 0.0
+	if hedgerOk {
+		if hedgerIntervalH <= 0 {
+			hedgerIntervalH = 8
+		}
+		hedgerAPRPct = hedgerRate * (24.0 / float64(hedgerIntervalH)) * 365.0 * 100
+	}
+
 	notify(d, formatEnrichedFundingMessage(
 		&p, spec, exch, legSymbol, intervalHours,
 		pay.Rate, amount, totalAfter, p.NotionalUSD, holdDur,
 		dydxBal, bmBal, dydxBalErr, bmBalErr,
 		gross, net, info, noData, time.Now(),
+		capitalDeployedUSD,
+		hedgerAPRPct, hedgerOk,
 	))
 }
 
@@ -818,12 +846,20 @@ func intervalHoursOf(f *FundingInfo) int {
 	return f.IntervalHours
 }
 
-// safeRatio returns posMargin / maintMargin with NaN/zero guards.
+// safeRatio returns the leg's "danger pct" — MaintenanceMargin / EquityUSD —
+// with NaN/zero guards. The metric rises 0 → 1 as equity erodes toward the
+// maintenance-margin floor (i.e. liquidation), and aligns with the existing
+// marginThresholds (Yellow 0.30, Orange 0.45, Red 0.60, HardStop 0.75) being
+// interpreted as "fraction of equity locked in maintenance margin".
+//
+// Historical note: this used to be MarginUsedUSD/MaintenanceMargin (initial
+// margin / maintenance margin), which is mechanically ≈ IM/MM ≈ 1.67 on a
+// healthy fresh open and instantly tripped HardStop — see Position #14.
 func safeRatio(p *PositionInfo) float64 {
-	if p == nil || p.MaintenanceMargin <= 0 {
+	if p == nil || p.EquityUSD <= 0 {
 		return 0
 	}
-	v := p.MarginUsedUSD / p.MaintenanceMargin
+	v := p.MaintenanceMargin / p.EquityUSD
 	if v < 0 || v != v {
 		return 0
 	}

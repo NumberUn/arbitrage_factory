@@ -481,6 +481,7 @@ func (d *DYDXClient) GetPosition(ctx context.Context, symbol string) (*PositionI
 			equity := parseFloat(subResp.Subaccount.Equity)
 			free := parseFloat(subResp.Subaccount.FreeCollateral)
 			info.MarginUsedUSD = equity - free
+			info.EquityUSD = equity
 		}
 	}
 

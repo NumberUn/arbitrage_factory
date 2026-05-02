@@ -127,9 +127,9 @@ func TestMonitor_TierStateHydratedOnStartup(t *testing.T) {
 		t.Fatalf("seed tier state: %v", err)
 	}
 
-	// Margin still RED (worst leg = long at 65%) so the loaded state survives.
-	dy.position = &PositionInfo{Symbol: "ETH-USD", MarkPrice: 2000, MarginUsedUSD: 65, MaintenanceMargin: 100}
-	bm.position = &PositionInfo{Symbol: "ETHUSD", MarkPrice: 2000, MarginUsedUSD: 5, MaintenanceMargin: 100}
+	// Margin still RED (worst leg = long at 65/100 = 0.65) so the loaded state survives.
+	dy.position = &PositionInfo{Symbol: "ETH-USD", MarkPrice: 2000, EquityUSD: 100, MaintenanceMargin: 65}
+	bm.position = &PositionInfo{Symbol: "ETHUSD", MarkPrice: 2000, EquityUSD: 100, MaintenanceMargin: 5}
 	dy.funding = &FundingInfo{Rate: -0.0001, IntervalHours: 1}
 	bm.funding = &FundingInfo{Rate: 0.0003, IntervalHours: 8}
 
@@ -181,15 +181,15 @@ func TestMonitor_TierStatePersistedOnTransition(t *testing.T) {
 
 	dy.funding = &FundingInfo{Rate: -0.0001, IntervalHours: 1}
 	bm.funding = &FundingInfo{Rate: 0.0003, IntervalHours: 8}
-	bm.position = &PositionInfo{Symbol: "ETHUSD", MarkPrice: 2000, MarginUsedUSD: 5, MaintenanceMargin: 100}
+	bm.position = &PositionInfo{Symbol: "ETHUSD", MarkPrice: 2000, EquityUSD: 100, MaintenanceMargin: 5}
 
 	st := &marginState{tier: TierGreen}
 	mu := &sync.Mutex{}
 	cache := map[string]time.Time{}
 	th := marginThresholds{Yellow: 0.30, Orange: 0.45, Red: 0.60, HardStop: 0.75, RedRecover: 0.50, RedCountdown: 30 * time.Minute}
 
-	// Step into ORANGE: long margin pct = 0.50.
-	dy.position = &PositionInfo{Symbol: "ETH-USD", MarkPrice: 2000, MarginUsedUSD: 50, MaintenanceMargin: 100}
+	// Step into ORANGE: long danger pct = 50/100 = 0.50.
+	dy.position = &PositionInfo{Symbol: "ETH-USD", MarkPrice: 2000, EquityUSD: 100, MaintenanceMargin: 50}
 	monitorOne(context.Background(), d, *pos, mu, cache, st, th)
 	if st.tier != TierOrange {
 		t.Fatalf("after orange tick, tier=%s want ORANGE", st.tier)
@@ -198,8 +198,8 @@ func TestMonitor_TierStatePersistedOnTransition(t *testing.T) {
 		t.Errorf("ORANGE row not persisted: got=%+v ok=%v", got, ok)
 	}
 
-	// Step up into RED: long margin pct = 0.65.
-	dy.position = &PositionInfo{Symbol: "ETH-USD", MarkPrice: 2000, MarginUsedUSD: 65, MaintenanceMargin: 100}
+	// Step up into RED: long danger pct = 65/100 = 0.65.
+	dy.position = &PositionInfo{Symbol: "ETH-USD", MarkPrice: 2000, EquityUSD: 100, MaintenanceMargin: 65}
 	pos2, _ := ms.GetPosition(context.Background(), pos.ID)
 	monitorOne(context.Background(), d, *pos2, mu, cache, st, th)
 	if st.tier != TierRed {
@@ -223,22 +223,22 @@ func TestMonitor_TierStateClearedOnRecovery(t *testing.T) {
 
 	dy.funding = &FundingInfo{Rate: -0.0001, IntervalHours: 1}
 	bm.funding = &FundingInfo{Rate: 0.0003, IntervalHours: 8}
-	bm.position = &PositionInfo{Symbol: "ETHUSD", MarkPrice: 2000, MarginUsedUSD: 5, MaintenanceMargin: 100}
+	bm.position = &PositionInfo{Symbol: "ETHUSD", MarkPrice: 2000, EquityUSD: 100, MaintenanceMargin: 5}
 
 	st := &marginState{tier: TierGreen}
 	mu := &sync.Mutex{}
 	cache := map[string]time.Time{}
 	th := marginThresholds{Yellow: 0.30, Orange: 0.45, Red: 0.60, HardStop: 0.75, RedRecover: 0.50, RedCountdown: 30 * time.Minute}
 
-	// Tick 1: enter RED → row persisted.
-	dy.position = &PositionInfo{Symbol: "ETH-USD", MarkPrice: 2000, MarginUsedUSD: 65, MaintenanceMargin: 100}
+	// Tick 1: enter RED → row persisted (danger pct = 65/100 = 0.65).
+	dy.position = &PositionInfo{Symbol: "ETH-USD", MarkPrice: 2000, EquityUSD: 100, MaintenanceMargin: 65}
 	monitorOne(context.Background(), d, *pos, mu, cache, st, th)
 	if _, ok := ms.tierStates[pos.ID]; !ok {
 		t.Fatalf("RED row not persisted after tick 1")
 	}
 
-	// Tick 2: margin drops to GREEN (10%) → row deleted.
-	dy.position = &PositionInfo{Symbol: "ETH-USD", MarkPrice: 2000, MarginUsedUSD: 10, MaintenanceMargin: 100}
+	// Tick 2: danger pct drops to GREEN (10/100 = 0.10) → row deleted.
+	dy.position = &PositionInfo{Symbol: "ETH-USD", MarkPrice: 2000, EquityUSD: 100, MaintenanceMargin: 10}
 	pos2, _ := ms.GetPosition(context.Background(), pos.ID)
 	monitorOne(context.Background(), d, *pos2, mu, cache, st, th)
 	if st.tier != TierGreen {
@@ -257,8 +257,8 @@ func TestMonitor_DuplicateFundingPaymentSkipped(t *testing.T) {
 	d, ms, dy, bm := newTestDeps(t)
 	pos := holdingPos(t, ms)
 
-	dy.position = &PositionInfo{Symbol: "ETH-USD", MarkPrice: 2000, MarginUsedUSD: 10, MaintenanceMargin: 100}
-	bm.position = &PositionInfo{Symbol: "ETHUSD", MarkPrice: 2000, MarginUsedUSD: 10, MaintenanceMargin: 100}
+	dy.position = &PositionInfo{Symbol: "ETH-USD", MarkPrice: 2000, EquityUSD: 100, MaintenanceMargin: 10}
+	bm.position = &PositionInfo{Symbol: "ETHUSD", MarkPrice: 2000, EquityUSD: 100, MaintenanceMargin: 10}
 	dy.funding = &FundingInfo{Rate: -0.0001, IntervalHours: 1}
 	bm.funding = &FundingInfo{Rate: 0.0003, IntervalHours: 8}
 
