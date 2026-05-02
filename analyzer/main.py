@@ -90,37 +90,53 @@ def analyze_pair(conn, exch_a, exch_b, pair_a, pair_b, norm_pair, report_date):
     total_fees = fee_a + fee_b
 
     with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-        # Combined query: original metrics + round-trip metrics in one pass
+        # Combined query: original metrics + round-trip metrics in one pass.
+        #
+        # T-142: source rows now come from the orderbook_1min continuous
+        # aggregate (infra/sql/012_orderbook_1min_cagg.sql) instead of the raw
+        # orderbook_snapshots hypertable. The cagg pre-buckets into 1-minute
+        # windows per (exchange_id, pair) and pre-computes the per-bucket
+        # aggregates we used to compute on the fly:
+        #     MAX(bid_price)      → bid_price_max     (best bid in bucket)
+        #     MIN(ask_price)      → ask_price_min     (best ask in bucket)
+        #     AVG(bid_depth_usd)  → bid_depth_usd_avg
+        #     AVG(ask_depth_usd)  → ask_depth_usd_avg
+        # Same MAX/MIN best-case-spread semantics as before (Jensen's inequality
+        # argument from T-062 still holds: AVG would dilute spread spikes).
+        #
+        # Bucket size change: 1s → 1min. spread_ab_count / spread_ba_count now
+        # count MINUTES with positive spread, not seconds. The threshold of
+        # `>= 10` (set in the bidirectional check below) used to mean "≥10s of
+        # profitable spread out of 86400s/day"; it now means "≥10 min out of
+        # ~1440 min/day" ≈ 0.7% of the day. Tighter, more meaningful signal —
+        # kept at 10 for now, architect can tune later.
         cur.execute("""
             WITH
-            -- MAX(bid) and MIN(ask) capture best-case spread within each bucket.
-            -- AVG would dilute momentary spread spikes (Jensen's inequality:
-            -- AVG(bid)-AVG(ask) <= AVG(bid-ask)), causing daily report to miss
-            -- opportunities the Go hourly (post-T-062 fix) finds. MAX/MIN matches
-            -- the Go hourly aggregation in arb_analyzer.go.
             snaps_a AS (
                 SELECT
-                    time_bucket('1 second', ts_local) AS bucket,
-                    MAX(bid_price) as bid_price, MIN(ask_price) as ask_price,
-                    AVG(bid_depth_usd) as bid_depth_usd, AVG(ask_depth_usd) as ask_depth_usd
-                FROM orderbook_snapshots
+                    bucket_ts AS bucket,
+                    bid_price_max     AS bid_price,
+                    ask_price_min     AS ask_price,
+                    bid_depth_usd_avg AS bid_depth_usd,
+                    ask_depth_usd_avg AS ask_depth_usd
+                FROM orderbook_1min
                 WHERE exchange_id = %(a_id)s AND pair = %(pair_a)s
-                  AND ts_local >= %(start)s AND ts_local < %(end)s
-                  AND bid_price > 0 AND ask_price > 0
-                  AND ask_price > bid_price
-                GROUP BY bucket
+                  AND bucket_ts >= %(start)s AND bucket_ts < %(end)s
+                  AND bid_price_max > 0 AND ask_price_min > 0
+                  AND ask_price_min > bid_price_max
             ),
             snaps_b AS (
                 SELECT
-                    time_bucket('1 second', ts_local) AS bucket,
-                    MAX(bid_price) as bid_price, MIN(ask_price) as ask_price,
-                    AVG(bid_depth_usd) as bid_depth_usd, AVG(ask_depth_usd) as ask_depth_usd
-                FROM orderbook_snapshots
+                    bucket_ts AS bucket,
+                    bid_price_max     AS bid_price,
+                    ask_price_min     AS ask_price,
+                    bid_depth_usd_avg AS bid_depth_usd,
+                    ask_depth_usd_avg AS ask_depth_usd
+                FROM orderbook_1min
                 WHERE exchange_id = %(b_id)s AND pair = %(pair_b)s
-                  AND ts_local >= %(start)s AND ts_local < %(end)s
-                  AND bid_price > 0 AND ask_price > 0
-                  AND ask_price > bid_price
-                GROUP BY bucket
+                  AND bucket_ts >= %(start)s AND bucket_ts < %(end)s
+                  AND bid_price_max > 0 AND ask_price_min > 0
+                  AND ask_price_min > bid_price_max
             ),
             matched AS (
                 SELECT
