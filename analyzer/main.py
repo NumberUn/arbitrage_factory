@@ -326,12 +326,19 @@ def get_common_pairs(conn, exchange_ids):
     The original_pair preserves the per-exchange trading symbol so that
     downstream SQL queries filter `WHERE pair = :original_symbol`.
     """
+    # T-143: read pair list from orderbook_1min cagg, not raw orderbook_snapshots.
+    # The raw table is 28GB and the count-by-pair query took 3+ minutes (T-142
+    # observation: 3m19s out of 3m28s wall-clock was this single query). The cagg
+    # has ~1440 rows/day per pair-exchange instead of ~120k, so this becomes
+    # near-instant. row_count is now "1-min buckets in last 24h" instead of "raw
+    # snapshots", but the relative ordering is preserved (more buckets = more
+    # liveness), which is all the downstream "most-rows wins" tiebreak needs.
     with conn.cursor() as cur:
         cur.execute("""
             SELECT exchange_id, pair, COUNT(*) AS row_count
-            FROM orderbook_snapshots
+            FROM orderbook_1min
             WHERE exchange_id = ANY(%s)
-              AND ts_local >= NOW() - INTERVAL '1 day'
+              AND bucket_ts >= NOW() - INTERVAL '1 day'
             GROUP BY exchange_id, pair
         """, (exchange_ids,))
         rows = cur.fetchall()
