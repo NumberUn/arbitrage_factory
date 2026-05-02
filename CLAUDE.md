@@ -134,6 +134,35 @@ If `git push` fails (auth, conflicts, non-fast-forward), Claude Code STOPS and w
 
 This rule exists because the sandbox where Opus runs cannot write to `.git`, but Claude Code on the user's machine can — there is no reason to round-trip through the user.
 
+#### 6.1.1. Pre-flight git-state check (mandatory in EVERY Claude Code task)
+**Every Claude Code task — deploy, diagnostic, data-collection, anything that touches the repo — MUST start with:**
+```bash
+cd <repo>
+git status --short
+```
+and the task file MUST instruct what to do with any uncommitted state found:
+
+- **If the architect's task lists explicit files to commit:** commit ONLY those files with the architect-provided message, push, then proceed.
+- **If `git status` shows OTHER uncommitted changes beyond what the task lists:** STOP at Stage A0, write the unexpected file list into the result file with `Status: BLOCKED — uncommitted state outside task scope`, and exit. Do NOT silently commit them or silently ignore them.
+- **If `git status` is clean and the task does NOT list any files to commit:** proceed without git operations.
+
+The "blocked on unexpected state" path is intentional. It surfaces the architect's accumulated dirty working tree (a real failure mode — see T-131/T-132 cascade where two unrelated work streams piled into the same working tree and blocked deploy). When this happens, the architect MUST write a follow-up task that either:
+1. Commits the orphan files in their own commit (with their own message), then re-runs the original task, OR
+2. Discards the orphan files (`git restore`) if they were experimental.
+
+**Never let untracked or unstaged work accumulate silently.** If Opus (architect) writes code via Sonnet agents, every Sonnet code-change must be paired with an immediately-following deploy task that pushes it. If a deploy task is delayed for any reason, the orphan files become a landmine for the next deploy.
+
+#### 6.1.2. Architect must always provide commit message + push instructions when code changed
+**Role A self-check before sending a task to the user:** if the previous turn's work involved ANY local code change (Sonnet agent edited files, architect did surgical edits, anything that produces a non-empty `git status` in the repo), the task file MUST include:
+- An explicit `git add <files>` list naming each modified file.
+- An explicit `git commit -m "..."` line with the commit message text.
+- An explicit `git push origin main` step.
+- A `git log -1 --oneline` verification at the end of the git-stage so the result file records the commit hash.
+
+If the task is a pure read-only / diagnostic task and no code changes happened, the task MUST still include a `git status --short` sanity check at the start (per §6.1.1) so any drift is surfaced.
+
+This rule exists because the architect's working memory is unreliable across multiple Sonnet-agent turns — it is easy to forget which files an agent touched two turns ago. Forcing every code-touching task to ship with explicit `git add` + commit + push prevents the orphan-files cascade.
+
 ### 6.2. One Claude Code deploy at a time
 **Never run two `claude -p` deploy tasks in parallel.** They share the same git repo, the same docker-compose project, and the same Telegram chat. Concurrent runs cause:
 - `git push` conflicts (non-fast-forward on the second pusher).
