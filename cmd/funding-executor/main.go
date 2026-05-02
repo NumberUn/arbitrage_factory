@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -254,11 +255,13 @@ type storeIface interface {
 
 // deps bundles the constructed clients + store + telegram for handlers.
 type deps struct {
-	store    storeIface
-	dydx     Exchange
-	bitmex   Exchange
-	telegram *Telegram
-	log      *zap.Logger
+	store       storeIface
+	dydx        Exchange
+	bitmex      Exchange
+	hyperliquid Exchange // Phase-1: read-only methods only; nil if env not set.
+	bingx       Exchange // T-131: read+write client for hl-bingx-sei combo; nil if env not set.
+	telegram    *Telegram
+	log         *zap.Logger
 
 	// realStore is held only so Close() can release the connection pool. It is
 	// the same object as `store` in production; nil in tests.
@@ -314,13 +317,72 @@ func mustBuildDeps(ctx context.Context, log *zap.Logger) *deps {
 	)
 	tg := NewTelegram(tgToken, tgChat, log)
 
+	// Hyperliquid — Phase 1 (read-only). Constructed only when both required
+	// env vars are present so deploys that don't yet target the hl-bingx-sei
+	// combo can keep running unchanged. SignerKey is never logged; only the
+	// presence of the env var is reported.
+	var hyperliquid Exchange
+	hlAddr := os.Getenv("HYPERLIQUID_ACCOUNT_ADDRESS")
+	hlKey := os.Getenv("HYPERLIQUID_SIGNER_KEY")
+	if hlAddr != "" && hlKey != "" {
+		hlURL := os.Getenv("HYPERLIQUID_API_URL")
+		// HYPERLIQUID_USE_TESTNET defaults to true (Phase 1 dev runs on testnet).
+		// Any non-empty value other than "false"/"0"/"no" keeps testnet on.
+		hlUseTestnet := true
+		if v := strings.ToLower(strings.TrimSpace(os.Getenv("HYPERLIQUID_USE_TESTNET"))); v == "false" || v == "0" || v == "no" {
+			hlUseTestnet = false
+		}
+		if hlURL == "" {
+			if hlUseTestnet {
+				hlURL = "https://api.hyperliquid-testnet.xyz"
+			} else {
+				hlURL = "https://api.hyperliquid.xyz"
+			}
+		}
+		hl, err := NewHyperliquidClient(HyperliquidOpts{
+			APIBaseURL:  hlURL,
+			AccountAddr: hlAddr,
+			SignerKey:   hlKey,
+			IsMainnet:   !hlUseTestnet,
+		}, log)
+		if err != nil {
+			log.Fatal("hyperliquid client init", zap.Error(err))
+		}
+		log.Info("hyperliquid client initialised",
+			zap.String("api_url", hlURL),
+			zap.Bool("testnet", hlUseTestnet),
+			zap.String("account_addr", hlAddr),
+		)
+		hyperliquid = hl
+	}
+
+	// BingX — T-131. Constructed only when both API key + secret are present so
+	// deploys that don't yet target the hl-bingx-sei combo can keep running
+	// unchanged. Secret is never logged.
+	var bingx Exchange
+	bxKey := os.Getenv("BINGX_API_KEY")
+	bxSecret := os.Getenv("BINGX_API_SECRET")
+	if bxKey != "" && bxSecret != "" {
+		bx, err := NewBingXClient(BingXOpts{
+			APIKey:    bxKey,
+			APISecret: bxSecret,
+		}, log)
+		if err != nil {
+			log.Fatal("bingx client init", zap.Error(err))
+		}
+		log.Info("bingx client initialised")
+		bingx = bx
+	}
+
 	return &deps{
-		store:     store,
-		realStore: store,
-		dydx:      dydx,
-		bitmex:    bitmex,
-		telegram:  tg,
-		log:       log,
+		store:       store,
+		realStore:   store,
+		dydx:        dydx,
+		bitmex:      bitmex,
+		hyperliquid: hyperliquid,
+		bingx:       bingx,
+		telegram:    tg,
+		log:         log,
 	}
 }
 
