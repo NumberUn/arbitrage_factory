@@ -206,9 +206,9 @@ func projectedAPR(ctx context.Context, store storeIface, p *ArbPosition, spec *c
 	return gross, net, perLeg, info, noData, nil
 }
 
-// formatProjectionBlock renders the "Live projection" + "Current balances"
-// section of the enriched funding-event message. Self-contained so it can be
-// unit-tested in isolation.
+// formatProjectionBlock renders the "Capital" + "Live projection" section of
+// the enriched funding-event message. Self-contained so it can be unit-tested
+// in isolation.
 //
 // capitalDeployedUSD: actual dollars committed to this position (sum of
 // exchange equities). When > 0 it's printed verbatim; otherwise we fall back
@@ -218,6 +218,16 @@ func projectedAPR(ctx context.Context, store storeIface, p *ArbPosition, spec *c
 // hedgerFundingAPRPct + hedgerHasData: optional XBTUSD standing-hedge funding
 // rate displayed under "Live projection" as a separate P&L line. NOT included
 // in the Combined gross/net figures (the hedge has its own ledger).
+//
+// T-132 (bug 4): Capital section is restructured into per-exchange components
+// followed by the Total deployed line, all grouped together. The "free"
+// columns are dropped (they were leverage-multiplied buying-power values for
+// BitMEX — see bug 5 — and inconsistent with dYdX's free-collateral column).
+//
+// T-132 (bug 3): adds an "All-in APR (incl. hedger drag)" pair of lines below
+// Combined gross/net when a standing XBTUSD hedger is present. Hedger drag
+// is the hedger's funding APR scaled by hedger_notional / capital_deployed
+// (sign preserved — negative XBTUSD funding for shorts is a drag).
 func formatProjectionBlock(spec *comboSpec, p *ArbPosition,
 	dydxBal, bmBal *AccountBalance,
 	dydxBalErr, bmBalErr error,
@@ -228,7 +238,7 @@ func formatProjectionBlock(spec *comboSpec, p *ArbPosition,
 
 	// Capital deployed for APR-on-capital projection.
 	capital := capitalDeployedUSD
-	capitalLabel := "Capital deployed"
+	capitalLabel := "Total deployed"
 	if capital <= 0 {
 		// Fallback for callers without live balances.
 		leverage := p.Leverage
@@ -245,25 +255,36 @@ func formatProjectionBlock(spec *comboSpec, p *ArbPosition,
 
 	var b strings.Builder
 	b.WriteString("─────────────────\n")
-	b.WriteString("Current balances (snapshot)\n")
+	// T-132 (bug 4): per-exchange capital components followed by Total deployed.
+	b.WriteString("Capital (snapshot)\n")
 	if dydxBalErr != nil {
-		fmt.Fprintf(&b, "  dYdX     : error fetching balance: %s\n", truncErr(dydxBalErr))
+		fmt.Fprintf(&b, "  dYdX                : error fetching balance: %s\n", truncErr(dydxBalErr))
 	} else if dydxBal != nil {
-		fmt.Fprintf(&b, "  dYdX     : equity $%.2f, free $%.2f  (%s)\n",
-			dydxBal.TotalEquityUSD, dydxBal.FreeUSD, dydxBal.Currency)
+		fmt.Fprintf(&b, "  dYdX                : $%.2f (%s)\n",
+			dydxBal.TotalEquityUSD, dydxBal.Currency)
 	}
 	if bmBalErr != nil {
-		fmt.Fprintf(&b, "  BitMEX   : error fetching balance: %s\n", truncErr(bmBalErr))
+		fmt.Fprintf(&b, "  BitMEX              : error fetching balance: %s\n", truncErr(bmBalErr))
 	} else if bmBal != nil {
-		// Show the per-currency breakdown when both wallets have balance.
-		if bmBal.BitmexBalanceXBtUSD > 0 && bmBal.BitmexBalanceUSDtUSD > 0 {
-			fmt.Fprintf(&b, "  BitMEX   : equity $%.2f (XBt $%.2f + USDt $%.2f), free $%.2f\n",
-				bmBal.TotalEquityUSD, bmBal.BitmexBalanceXBtUSD, bmBal.BitmexBalanceUSDtUSD, bmBal.FreeUSD)
-		} else {
-			fmt.Fprintf(&b, "  BitMEX   : equity $%.2f, free $%.2f  (%s)\n",
-				bmBal.TotalEquityUSD, bmBal.FreeUSD, bmBal.Currency)
+		// Show only the present sub-wallets — many accounts run all-USDt or
+		// all-XBt and a $0.00 line would just be noise.
+		if bmBal.BitmexBalanceUSDtUSD > 0 {
+			fmt.Fprintf(&b, "  BitMEX USDt         : $%.2f\n", bmBal.BitmexBalanceUSDtUSD)
+		}
+		if bmBal.BitmexBalanceXBtUSD > 0 {
+			fmt.Fprintf(&b, "  BitMEX XBt          : $%.2f  (also collateralizes XBTUSD hedger)\n",
+				bmBal.BitmexBalanceXBtUSD)
+		}
+		// Edge case: TotalEquity > 0 but neither sub-wallet field is populated
+		// (e.g. tests using a single-wallet AccountBalance fixture). Fall back
+		// to a single BitMEX line so we never silently omit the venue.
+		if bmBal.BitmexBalanceUSDtUSD == 0 && bmBal.BitmexBalanceXBtUSD == 0 && bmBal.TotalEquityUSD > 0 {
+			fmt.Fprintf(&b, "  BitMEX              : $%.2f (%s)\n",
+				bmBal.TotalEquityUSD, bmBal.Currency)
 		}
 	}
+	b.WriteString("  ─────\n")
+	fmt.Fprintf(&b, "  %-19s : $%.2f\n", capitalLabel, capital)
 
 	b.WriteString("─────────────────\n")
 	b.WriteString("Live projection (at current funding rates)\n")
@@ -309,8 +330,25 @@ func formatProjectionBlock(spec *comboSpec, p *ArbPosition,
 		}
 		fmt.Fprintf(&b, "  Combined gross APR on capital : %.2f%%\n", gross)
 		fmt.Fprintf(&b, "  Combined net APR on capital   : %.2f%% (after %s fee drag)\n", net, feeKind)
+
+		// T-132 (bug 3): "All-in" APR including the standing XBTUSD hedger drag.
+		// Hedger drag (in APR-on-capital units) =
+		//   hedger_funding_apr_pct × hedger_notional_usd / capital_deployed_usd
+		// where hedger_notional_usd = bmBal.BitmexBalanceXBtUSD (the XBt wallet
+		// equity, which is what the standing hedger sizes itself to). Sign is
+		// preserved: when XBTUSD funding is negative the short hedger PAYS,
+		// which is a drag on the all-in figure.
+		if hedgerHasData && bmBal != nil && bmBal.BitmexBalanceXBtUSD > 0 && capital > 0 {
+			hedgerNotional := bmBal.BitmexBalanceXBtUSD
+			hedgerDragAPR := hedgerFundingAPRPct * hedgerNotional / capital
+			fmt.Fprintf(&b, "  Hedger drag (XBTUSD on $%.0f hedger)  : %+.2f%% APR (drag on $%.0f total capital)\n",
+				hedgerNotional, hedgerDragAPR, capital)
+			fmt.Fprintf(&b, "  All-in APR (gross incl. hedger)      : %.2f%% APR\n",
+				gross+hedgerDragAPR)
+			fmt.Fprintf(&b, "  All-in APR (net  incl. hedger + fees): %.2f%% APR\n",
+				net+hedgerDragAPR)
+		}
 	}
-	fmt.Fprintf(&b, "  %s : $%.2f\n", capitalLabel, capital)
 
 	// Stale-data footer.
 	if !stalest.IsZero() {
@@ -323,12 +361,108 @@ func formatProjectionBlock(spec *comboSpec, p *ArbPosition,
 	return b.String()
 }
 
+// T-137: formatOpenPositionsBlock renders the "Open positions (legs)" section
+// inserted between the cumulative-funding block and the Capital snapshot. The
+// goal is to make every funding-event Telegram message self-contained — the
+// reader sees exactly which legs are accruing the funding without having to
+// cross-reference the original open notification.
+//
+// Format conventions:
+//   - Role prefix is right-padded so "Long  " / "Short " / "Hedge " line up.
+//   - Exchange is title-cased (dydx → dYdX, bitmex → BitMEX, etc.) and padded
+//     to 6 chars; symbol is padded to 7 chars.
+//   - Sizes: 4 decimals + canonical asset symbol from spec (e.g. "0.0780 ETH").
+//     XBTUSD inverse hedge sizes are denominated in contracts, expressed as a
+//     negative integer with the literal "contracts" unit (we're always short
+//     the hedge).
+//   - Entry prices: 2 decimals when ≥ $1, 4 decimals when < $1 (handles SEI-
+//     style sub-dollar instruments without losing precision).
+//
+// If spec.HasHedge is true but p.LegHedgeSize == 0 (the hedge leg never opened
+// or was already fully closed), the hedge line is silently omitted — printing
+// "0.0000 BTC @ $0.00 entry" would just be misleading noise.
+func formatOpenPositionsBlock(spec *comboSpec, p *ArbPosition) string {
+	var b strings.Builder
+	b.WriteString("─────────────────\n")
+	b.WriteString("Open positions (legs)\n")
+	b.WriteString(formatLegLine("Long ", spec.LongExch, spec.LongSymbol, spec.Symbol,
+		p.LegLongSize, p.LegLongEntryPrice))
+	b.WriteString(formatLegLine("Short", spec.ShortExch, spec.ShortSymbol, spec.Symbol,
+		p.LegShortSize, p.LegShortEntryPrice))
+	if spec.HasHedge && p.LegHedgeSize != 0 {
+		b.WriteString(formatLegLine("Hedge", spec.HedgeExch, spec.HedgeSymbol, spec.HedgeName,
+			p.LegHedgeSize, p.LegHedgeEntryPrice))
+	}
+	return b.String()
+}
+
+// formatLegLine renders a single leg row of the Open-positions block.
+// role is the 5-char column ("Long ", "Short", "Hedge"); the function adds a
+// trailing space to align with the other roles.
+func formatLegLine(role, exchange, legSymbol, baseAsset string,
+	size, entryPrice float64) string {
+	exchDisplay := titleCaseExchange(exchange)
+	sizeStr := formatLegSize(legSymbol, baseAsset, size)
+	priceStr := formatLegEntryPrice(entryPrice)
+	return fmt.Sprintf("  %s %-6s %-7s : %s @ %s entry\n",
+		role, exchDisplay, legSymbol, sizeStr, priceStr)
+}
+
+// titleCaseExchange maps lowercase venue names to the casing used everywhere
+// else in the funding-event Telegram message ("dydx" → "dYdX",
+// "bitmex" → "BitMEX", "hyperliquid" → "Hyperliquid", "bingx" → "BingX").
+// Unknown venues fall back to first-letter uppercase, matching the existing
+// formatProjectionBlock behaviour.
+func titleCaseExchange(exchange string) string {
+	switch exchange {
+	case "dydx":
+		return "dYdX"
+	case "bitmex":
+		return "BitMEX"
+	case "hyperliquid":
+		return "Hyperliquid"
+	case "bingx":
+		return "BingX"
+	}
+	if exchange == "" {
+		return ""
+	}
+	return strings.ToUpper(exchange[:1]) + exchange[1:]
+}
+
+// formatLegSize renders a size with the appropriate unit. BitMEX XBTUSD is an
+// inverse contract whose size is denominated in contracts — we always run it
+// as a short hedge so we render "-N contracts". Every other leg is base-asset
+// denominated and gets 4-decimal precision plus the canonical asset symbol.
+func formatLegSize(legSymbol, baseAsset string, size float64) string {
+	if legSymbol == "XBTUSD" {
+		// Inverse contract: integer contracts, sign reflects short direction.
+		return fmt.Sprintf("-%.0f contracts", size)
+	}
+	return fmt.Sprintf("%.4f %s", size, baseAsset)
+}
+
+// formatLegEntryPrice picks a precision based on price magnitude: 2 decimals
+// for ≥ $1 (e.g. $2305.30), 4 decimals for < $1 (e.g. $0.4300 — keeps SEI-
+// style sub-dollar prices readable).
+func formatLegEntryPrice(price float64) string {
+	if price >= 1.0 {
+		return fmt.Sprintf("$%.2f", price)
+	}
+	return fmt.Sprintf("$%.4f", price)
+}
+
 // formatEnrichedFundingMessage builds the full T-092 funding-event Telegram
 // message: original cumulative block + balances + live projection.
 //
 // capitalDeployedUSD = dydxBal.TotalEquityUSD + bmBal.TotalEquityUSD at the
 // observation time (the actual dollars at risk). hedgerFundingAPRPct +
 // hedgerHasData carry the optional XBTUSD standing-hedge funding rate.
+//
+// T-137: an "Open positions (legs)" block is rendered between the cumulative
+// block and the Capital snapshot — every funding event tells the reader which
+// legs the cashflow was applied to without requiring them to look up the
+// original open notification.
 func formatEnrichedFundingMessage(p *ArbPosition, spec *comboSpec,
 	exchange, legSymbol string, intervalHours int,
 	rate, amountUSD, totalFundingAfter, notionalUSD float64, holdDur time.Duration,
@@ -340,7 +474,11 @@ func formatEnrichedFundingMessage(p *ArbPosition, spec *comboSpec,
 	hedgerFundingAPRPct float64, hedgerHasData bool,
 ) string {
 	holdHours := holdDur.Hours()
-	effAPR, effOK := effectiveAPRPct(totalFundingAfter, notionalUSD, holdHours)
+	// T-132 (bug 1+2): Effective APR is denominated in capital deployed (the
+	// same base used for Combined gross/net APR-on-capital below) and gated
+	// to >= 24h hold to avoid wildly inflated short-window extrapolations.
+	_ = notionalUSD // T-132: kept in signature for source compat; no longer the denominator.
+	effAPR, effOK := effectiveAPROnCapital(totalFundingAfter, capitalDeployedUSD, holdHours)
 	effStr := "N/A"
 	if effOK {
 		effStr = fmt.Sprintf("%.2f%%", effAPR)
@@ -365,7 +503,7 @@ func formatEnrichedFundingMessage(p *ArbPosition, spec *comboSpec,
 			"Cumulative for this position\n"+
 			"  Total funding received : $%.2f\n"+
 			"  Hold elapsed           : %s\n"+
-			"  Effective APR (running): %s\n",
+			"  Effective APR on capital (running): %s\n",
 		icon, p.ID, p.ComboName, leverage,
 		exchange, legSymbol, intervalHours,
 		rate*100,
@@ -374,8 +512,12 @@ func formatEnrichedFundingMessage(p *ArbPosition, spec *comboSpec,
 		formatHumanDuration(holdDur),
 		effStr,
 	)
+	// T-137: insert the Open-positions block between the cumulative-funding
+	// summary and the Capital snapshot so every funding-event message carries
+	// a self-contained record of the legs in play.
+	openPositions := formatOpenPositionsBlock(spec, p)
 	body := formatProjectionBlock(spec, p, dydxBal, bmBal, dydxBalErr, bmBalErr,
 		gross, net, info, noData, now,
 		capitalDeployedUSD, hedgerFundingAPRPct, hedgerHasData)
-	return header + body
+	return header + openPositions + body
 }

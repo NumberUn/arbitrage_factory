@@ -1212,14 +1212,23 @@ func formatHumanDuration(d time.Duration) string {
 	return fmt.Sprintf("%dd %dh", days, hours)
 }
 
-// effectiveAPRPct returns the running effective APR percent given total funding
-// received, the per-leg notional, and elapsed hold hours. Returns 0 and ok=false
-// when the elapsed window is too short to be meaningful (< 1h).
-func effectiveAPRPct(totalFundingUSD, notionalUSD, holdHours float64) (float64, bool) {
-	if holdHours < 1 || notionalUSD <= 0 {
+// effectiveAPROnCapital returns the running effective APR percent given total
+// funding received, capital deployed (sum of exchange equities backing the
+// position), and elapsed hold hours. Returns 0 and ok=false when the elapsed
+// window is too short to be meaningful (< 24h) or capital is unknown.
+//
+// T-132 (bug 1): denominator is capitalDeployedUSD (NOT per-leg notional) so
+// the figure matches the Combined gross/net APR-on-capital line printed in
+// the same Telegram message — they were on different bases before.
+//
+// T-132 (bug 2): bumped the short-window guard from 1h → 24h. At sub-day
+// holds a single 8h crystallization extrapolates to a wildly inflated APR
+// that is more misleading than helpful.
+func effectiveAPROnCapital(totalFundingUSD, capitalDeployedUSD, holdHours float64) (float64, bool) {
+	if holdHours < 24 || capitalDeployedUSD <= 0 {
 		return 0, false
 	}
-	apr := (totalFundingUSD / notionalUSD) * (365.25 * 24.0 / holdHours) * 100
+	apr := (totalFundingUSD / capitalDeployedUSD) * (365.25 * 24.0 / holdHours) * 100
 	return apr, true
 }
 
@@ -1270,7 +1279,20 @@ func formatCloseMessage(p *ArbPosition, spec *comboSpec, reason string,
 		holdDur = time.Since(p.OpenedAt)
 	}
 	holdHours := holdDur.Hours()
-	effAPR, effOK := effectiveAPRPct(p.TotalFundingReceivedUSD, p.NotionalUSD, holdHours)
+	// T-132 (bug 1): effective APR is now denominated in capital (matches the
+	// Combined APR-on-capital line in the funding-event message). Close path
+	// has no live balance fetch, so we derive capital from the leveraged leg
+	// notional already stored on the position: capital ≈ legCount × leg_notional / leverage.
+	leverage := p.Leverage
+	if leverage <= 0 {
+		leverage = 1
+	}
+	legCount := 2
+	if spec.HasHedge {
+		legCount = 3
+	}
+	capitalDeployedUSD := float64(legCount) * p.NotionalUSD / float64(leverage)
+	effAPR, effOK := effectiveAPROnCapital(p.TotalFundingReceivedUSD, capitalDeployedUSD, holdHours)
 	effStr := "N/A"
 	if effOK {
 		effStr = fmt.Sprintf("%.2f%%", effAPR)
