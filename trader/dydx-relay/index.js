@@ -226,7 +226,12 @@ async function init() {
     console.log(`Pre-fetched ${Object.keys(mkt).length} perpetual markets`);
     // Store clobPairId mapping for order cancellations
     for (const [ticker, info] of Object.entries(mkt)) {
-      marketsData[ticker] = info.clobPairId;
+      // T-117: indexer returns clobPairId as a STRING (e.g. "1"). Go executor's
+      // response struct types `clob_pair_id` as `*int` — string-to-int unmarshal
+      // fails immediately, returning a JSON parse error in PlaceMarketOrder.
+      // Coerce to int here so the JSON response sends a number, not a string.
+      const numericId = parseInt(info.clobPairId, 10);
+      marketsData[ticker] = Number.isFinite(numericId) ? numericId : info.clobPairId;
     }
   } catch (e) {
     console.warn('Failed to pre-fetch markets (orders may fail):', e.message);

@@ -149,10 +149,16 @@ func (d *DYDXClient) PlaceMarketOrder(ctx context.Context, o MarketOrder) (*Orde
 		return nil, fmt.Errorf("dydx relay: status %d: %s", resp.StatusCode, string(respBody))
 	}
 
+	// T-120: parse only the fields we strictly need. The relay returns a few
+	// extras (clob_pair_id, order_flags, tx_hash, raw, caller_client_id) whose
+	// types have shifted between SDK builds (string vs int, struct vs string,
+	// etc). Go's default unmarshal silently ignores absent fields, but if a
+	// field IS present in the struct with the wrong type the whole parse fails
+	// — which previously produced 339 ms "asymmetric fill" cascades. Keeping
+	// this struct minimal is the simplest belt-and-suspenders defence.
 	var parsed struct {
 		OrderID     string  `json:"order_id"`
-		ClientID    string  `json:"client_id"`     // T-101: relay-generated on-chain clientId
-		ClobPairID  *int    `json:"clob_pair_id"`  // T-101: numeric market id, nullable
+		ClientID    string  `json:"client_id"` // relay-generated on-chain clientId
 		FilledSize  float64 `json:"filled_size"`
 		FilledPrice float64 `json:"filled_price"`
 		Status      string  `json:"status"`
@@ -187,7 +193,10 @@ func (d *DYDXClient) PlaceMarketOrder(ctx context.Context, o MarketOrder) (*Orde
 		var lastErr error
 		for i := 0; i < 30; i++ {
 			time.Sleep(1 * time.Second)
-			size, price, fee, err := d.pollFill(ctx, o.Symbol, expectedCID, parsed.ClobPairID)
+			// T-120: clobPairID is no longer parsed from the relay response (see
+			// T-120 note above). Pass nil — pollFill matches by clientId, the
+			// clobPairId check was belt-and-suspenders only.
+			size, price, fee, err := d.pollFill(ctx, o.Symbol, expectedCID, nil)
 			if err != nil {
 				lastErr = err
 				continue
