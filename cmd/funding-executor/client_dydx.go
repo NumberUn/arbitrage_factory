@@ -163,6 +163,15 @@ func (d *DYDXClient) PlaceMarketOrder(ctx context.Context, o MarketOrder) (*Orde
 	// filter strictly by relay-issued clientId (T-101). Recency-only matching
 	// is unsafe — any concurrent open/close on the same address+market would
 	// be mis-attributed and corrupt leg sizes / entry prices.
+	//
+	// T-112: budget extended from 3s (6 × 500ms) to 30s (30 × 1000ms). Empirical
+	// observation: dYdX V4 chain matches IOC orders within 1-2s, but the indexer
+	// REST surface (where pollFill reads) typically lags 5-15s and occasionally
+	// up to 25s under load. Old 3s budget caused executor to falsely conclude
+	// "dYdX no fill" → asymmetric → BitMEX flatten by safety net, while dYdX
+	// position was actually open (visible in user's UI with $0.06-$0.66 close
+	// losses on subsequent unwinds). 30s window covers indexer lag with margin
+	// while still bounded enough to not block the executor goroutine.
 	if parsed.FilledSize == 0 && parsed.Status == "submitted" {
 		expectedCID := parsed.ClientID
 		if expectedCID == "" {
@@ -170,8 +179,8 @@ func (d *DYDXClient) PlaceMarketOrder(ctx context.Context, o MarketOrder) (*Orde
 			expectedCID = parsed.OrderID
 		}
 		var lastErr error
-		for i := 0; i < 6; i++ {
-			time.Sleep(500 * time.Millisecond)
+		for i := 0; i < 30; i++ {
+			time.Sleep(1 * time.Second)
 			size, price, fee, err := d.pollFill(ctx, o.Symbol, expectedCID, parsed.ClobPairID)
 			if err != nil {
 				lastErr = err
@@ -183,14 +192,20 @@ func (d *DYDXClient) PlaceMarketOrder(ctx context.Context, o MarketOrder) (*Orde
 				parsed.Fee = fee
 				parsed.Status = "filled"
 				lastErr = nil
+				d.log.Info("dydx pollFill: matched",
+					zap.String("client_id", expectedCID),
+					zap.String("market", o.Symbol),
+					zap.Float64("size", size),
+					zap.Int("attempts", i+1),
+				)
 				break
 			}
 		}
-		if parsed.FilledSize == 0 && lastErr != nil {
-			d.log.Warn("dydx pollFill: no matching fill within budget",
+		if parsed.FilledSize == 0 {
+			d.log.Warn("dydx pollFill: no matching fill within 30s budget",
 				zap.String("client_id", expectedCID),
 				zap.String("market", o.Symbol),
-				zap.Error(lastErr),
+				zap.NamedError("last_poll_err", lastErr),
 			)
 		}
 	}
