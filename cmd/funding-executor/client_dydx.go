@@ -59,7 +59,13 @@ func NewDYDXClient(address string, subaccount int, orderRelayURL string, log *za
 		address:       address,
 		subaccount:    subaccount,
 		orderRelayURL: orderRelayURL,
-		httpClient:    &http.Client{Timeout: 10 * time.Second},
+		// T-115: 45s timeout to accommodate dYdX V4 chain confirmation (10-15s
+		// typical for SHORT_TERM IOC) plus relay/HTTP overhead. Old 10s budget
+		// fired BEFORE chain confirmed → executor declared "dYdX leg failed" →
+		// asymmetric fill → BitMEX safety-net flatten while dYdX position was
+		// actually about to fill 2-5s later. This produced 10 consecutive naked
+		// longs over 24h (T-114 root cause analysis).
+		httpClient: &http.Client{Timeout: 45 * time.Second},
 		log:           log,
 	}
 }
