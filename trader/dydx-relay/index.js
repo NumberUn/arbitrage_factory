@@ -358,14 +358,25 @@ app.post('/order', async (req, res) => {
 
       console.log(`  manualOrder: market=${market} side=${side} clobPairId=${mp.clobPairId} size=${sizeFloat} price=${orderPrice.toFixed(4)} quantums=${quantumsInt} subticks=${subticksInt} goodTilBlock=${goodTilBlock} tif=${tifEnum}`);
 
-      try {
-        // post.placeOrder signature (verified against SDK 3.4.0
-        // build/cjs/src/clients/modules/post.js, line 238):
-        //   placeOrder(subaccount, clientId, clobPairId, side, quantums,
-        //              subticks, timeInForce, orderFlags, reduceOnly,
-        //              goodTilBlock, goodTilBlockTime, clientMetadata,
-        //              conditionType, conditionalOrderTriggerSubticks, ...)
-        tx = await client.validatorClient.post.placeOrder(
+      // T-116: FIRE-AND-FORGET broadcast.
+      //
+      // The SDK's post.placeOrder() awaits Tendermint Sync-mode confirmation,
+      // which the SDK 3.4.0's tendermint client cuts at 10s with a timeout
+      // error — even when the on-chain tx confirms 2-5s after that. The
+      // resulting cycle was: relay returns 500 → executor declares dYdX leg
+      // failed → asymmetric → BitMEX flatten → on-chain fill arrives 5s later
+      // → naked dYdX long left over (11 consecutive failures with this
+      // pattern over ~24h, T-114/T-115 root cause).
+      //
+      // Fix: kick off the broadcast as a background promise and return to the
+      // executor IMMEDIATELY with status="submitted". The executor's pollFill
+      // (30s budget, T-112) then polls the dYdX indexer to surface the actual
+      // fill via /v4/fills filtered by clientId. If the broadcast fails for a
+      // real reason (insufficient margin, etc.), it logs the error here and
+      // pollFill times out — same outcome as a chain rejection, no worse than
+      // the current state.
+      const broadcastPromise = client.validatorClient.post
+        .placeOrder(
           sub,
           clientId,
           mp.clobPairId,
@@ -380,12 +391,18 @@ app.post('/order', async (req, res) => {
           0,                                          // clientMetadata
           PROTO_CONDITION_TYPE_UNSPECIFIED,           // conditionType
           Long.fromInt(0),                            // conditionalOrderTriggerSubticks
-        );
-      } catch (manualErr) {
-        // Defensive: surface the full error before propagating to the 500 handler.
-        console.error('  manualOrder failed:', manualErr && manualErr.stack ? manualErr.stack : manualErr);
-        throw manualErr;
-      }
+        )
+        .then((bgTx) => {
+          console.log(`  manualOrder background OK: clientId=${clientId} txHash=${bgTx?.hash || '<no-hash>'}`);
+        })
+        .catch((bgErr) => {
+          console.error(`  manualOrder background FAILED: clientId=${clientId} err=${bgErr?.message || bgErr}`);
+        });
+      // We DON'T `await broadcastPromise`. Suppress unhandled rejection warnings:
+      broadcastPromise.catch(() => {});
+      // tx remains undefined — we have no hash to surface yet. Executor uses
+      // clientId for pollFill matching, not txHash.
+      tx = null;
     } else {
       // Long-term/stateful order: placed as a Cosmos transaction
       const goodTilTimeInSeconds = Math.floor(Date.now() / 1000) + 3600; // 1 hour
