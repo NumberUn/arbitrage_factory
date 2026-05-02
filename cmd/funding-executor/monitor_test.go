@@ -400,7 +400,8 @@ func TestProjectedAPR_3LegHappyPath(t *testing.T) {
 	ms.setLiveFundingRow("bitmex", "BTC_USDT", 0.0001, 8, now)
 
 	pos := &ArbPosition{
-		ID: 8, ComboName: "dydx-bitmex-eth-b", NotionalUSD: 50, Leverage: 5,
+		// T-127: NotionalUSD = leveraged leg notional (capital 50 × leverage 5).
+		ID: 8, ComboName: "dydx-bitmex-eth-b", NotionalUSD: 250, Leverage: 5,
 	}
 	spec, _ := resolveCombo("dydx-bitmex-eth-b")
 
@@ -591,10 +592,16 @@ func TestEnrichedFundingMessage_DegradedMode(t *testing.T) {
 }
 
 // TestProjectedAPR_Position14_CapitalDeployed pins the bug-2 regression:
-// for Position #14 inputs (dydx $48.24, bitmex $92.61, notional/leg $179.95,
-// short funding 0.034%/8h), Capital deployed must be $140.85 and gross APR
-// must be ≈ 47.6% — NOT the 6.07% produced by the legacy 2×notional×leverage
-// denominator that double-counted leverage.
+// for Position #14 inputs (dydx $48.24, bitmex $92.61, leveraged leg notional
+// $179.95, short funding 0.034%/8h), Capital deployed must be $140.85 and
+// gross APR must be ≈ 47.6% — NOT the 6.07% produced by the legacy
+// 2×notional×leverage denominator that double-counted leverage.
+//
+// T-127: NotionalUSD is the LEVERAGED leg notional per T-101 (see
+// lifecycle.go store comment). The previous test fixture set NotionalUSD =
+// 35.99 (capital input) and relied on projectedAPR multiplying by leverage,
+// which masked the very ×leverage inflation T-127 removed. Updated to set
+// NotionalUSD = 179.95 directly, matching production semantics.
 func TestProjectedAPR_Position14_CapitalDeployed(t *testing.T) {
 	ms := newMockStore()
 	now := time.Now()
@@ -604,7 +611,7 @@ func TestProjectedAPR_Position14_CapitalDeployed(t *testing.T) {
 	ms.setLiveFundingRow("bitmex", "ETH", 0.00034, 8, now)
 
 	pos := &ArbPosition{
-		ID: 14, ComboName: "dydx-bitmex-eth", NotionalUSD: 35.99, Leverage: 5,
+		ID: 14, ComboName: "dydx-bitmex-eth", NotionalUSD: 179.95, Leverage: 5,
 	}
 	spec, _ := resolveCombo("dydx-bitmex-eth")
 
@@ -614,7 +621,7 @@ func TestProjectedAPR_Position14_CapitalDeployed(t *testing.T) {
 		t.Fatalf("projectedAPR err: %v", err)
 	}
 
-	// legNotional = 35.99 * 5 = 179.95.
+	// legNotional = NotionalUSD = 179.95 (already leveraged per T-101).
 	// short_apr  = 0.00034 * 3 * 365 = 0.3723 (decimal)
 	// gross      = 1 * 0.3723 * (179.95 / 140.85) * 100 = 47.566...%
 	const want = 47.566

@@ -120,11 +120,10 @@ func projectedAPR(ctx context.Context, store storeIface, p *ArbPosition, spec *c
 ) {
 	perLeg = map[string]float64{}
 
-	leverage := p.Leverage
-	if leverage <= 0 {
-		leverage = 1
-	}
-	legNotional := p.NotionalUSD * float64(leverage)
+	// p.NotionalUSD is already the LEVERAGED position notional per T-101
+	// (see lifecycle.go store comment). Do NOT multiply by leverage again —
+	// that produced a ×leverage inflation in gross/net APR (T-127 fix).
+	legNotional := p.NotionalUSD
 
 	legs := []struct {
 		role     string
