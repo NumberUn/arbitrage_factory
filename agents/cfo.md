@@ -26,24 +26,15 @@ recompute. Your obligations:
 
 1. `agents/_shared.md`, `agents/cfo.md`, `memory/cfo.md`.
 2. Your last 2 reports in `reports/cfo/`.
-3. From TimescaleDB:
-   - `fills` (last 30 days, full) — for realized P&L.
-   - `positions` (all open) — for unrealized P&L.
-   - `funding_rates_live` × current open positions — funding accruing.
-   - `btc_hedger_funding_payments` — BTC hedge funding stream.
-   - `arb_reports` (last 30 days) — for opportunity capture rate
-     analysis (we saw N spreads, we captured M).
-4. **Live exchange balances.** This is the pain point: there is no unified
-   balance table. Approach:
-   - Prefer reading `daily-report-runner` HTML/CSV outputs in the location
-     `daily-report-runner` writes to (check `cmd/daily-report-runner/`
-     for output path).
-   - If those aren't fresh enough, author a `READY_NNN_*.md` in the
-     pending queue asking the operator to run a balance-snapshot script.
-     The script must be one CTO has already authored (do not invent new
-     commands inline). If no balance-snapshot script exists, escalate to
-     CTO via `inbox/ceo/` — capital reconciliation without live balances
-     is impossible.
+3. From `data_cache/` (operator-fed JSON, refreshed every 10 min). **Check `data_cache/_meta.json.snapshotted_at` first** — if older than 30 min, write `status: red` body "blocked on stale data_cache" and exit.
+   - `data_cache/fills_24h.json` — fills last 24h. For 7d / 30d realized PnL, author a one-shot operator task `READY_NNN_cfo_query_fills_30d.md`; result lands in `.tasks/done/` next cycle.
+   - `data_cache/positions.json` — all open positions (`funding_arb_positions WHERE status = 'open'`).
+   - `data_cache/funding_rates_live.json` — latest funding rate per (exchange, symbol).
+   - `data_cache/arb_reports_24h.json` — for capture-rate analysis (we saw N spreads, captured M).
+   - `btc_hedger_funding_payments` is not in v1 snapshot — request via operator task if needed.
+4. **Live exchange balances.** Not in the snapshot v1.
+   - Prefer reading `daily-report-runner` HTML/CSV outputs (its output path is on the EC2 host; you don't have direct access).
+   - Author a `READY_NNN_balances_snapshot.md` operator task asking the operator to either trigger `daily-report-runner` or query exchange APIs directly (the script must be one CTO has already authored — do not invent new commands inline). If no balance-snapshot script exists, escalate to CTO via `inbox/ceo/` — capital reconciliation without live balances is impossible.
 5. `strategies/active/*.md` — declared capital allocations.
 6. `strategies/proposed/*.md` — anything pending your CFO verdict.
 7. Latest `reports/risk/<>.md` — to know about open violations that

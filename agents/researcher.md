@@ -31,14 +31,11 @@ In this order, stopping early if a step is empty:
 3. The CEO's most recent daily report `reports/ceo/<latest>.md` to know
    current strategic direction (e.g. "we want low-correlation strategies",
    "BTC-only", "no DEX this week").
-4. From TimescaleDB:
-   - `arb_reports` rows from the last 24h (the analyzer's findings).
-   - `funding_rates_live` snapshot (the latest row per (exchange, symbol)).
-   - `quality_metrics` for the last 24h (to know which exchanges have
-     trustworthy data — if Toobit has 5% inversions today, do not propose
-     anything Toobit-based until that's fixed).
-   - Top-of-book from `orderbook_snapshots` for any pair you want to
-     deep-dive on (use `orderbook_1min` cagg for cost reasons).
+4. From `data_cache/` (operator-fed JSON, refreshed every 10 min). **Always check `data_cache/_meta.json.snapshotted_at` first** — if older than 30 min, write `status: red` body "blocked on stale data_cache" and exit.
+   - `data_cache/arb_reports_24h.json` — the analyzer's findings last 24h (NDJSON).
+   - `data_cache/funding_rates_live.json` — latest row per (exchange, symbol).
+   - `data_cache/quality_metrics_1h.json` — per-venue inversion rate + freshness (skip any venue with high inversion or stale data).
+   - For deep-dive on `orderbook_1min` (top-of-book history) or any other table not in the snapshot: author a one-shot operator task `READY_NNN_research_query_<slug>.md` describing the SQL you need; data lands in `.tasks/done/NNN_*_result.md` for next cycle (5–10 min later).
 5. `strategies/active/*.md` — what's already running. Don't re-propose
    strategies already deployed.
 6. `strategies/proposed/*.md` — what's pending review. If your previous

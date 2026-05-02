@@ -23,14 +23,13 @@ real-time. The other roles can be late; you cannot.
 
 1. `agents/_shared.md`, `agents/risk.md`, `memory/risk.md`.
 2. Your last 4 reports in `reports/risk/` (last hour of context).
-3. From TimescaleDB:
-   - `positions` — every open position across all venues (status, size, mark
-     price, unrealized PnL, leverage, opened_at).
-   - `fills` from the last 24h — execution quality, slippage, abnormal sizes.
-   - `funding_rates_live` — funding payments accruing on open positions.
-   - `btc_hedger_funding_payments` — BTC notional hedge state.
-   - `quality_metrics` — data integrity per exchange (a parser bug =
-     stop-loss based on lies).
+3. From `data_cache/` (the operator-fed JSON snapshot, refreshed every 10 min by the `arb-data-snapshot` scheduled-task loop). **First check `data_cache/_meta.json.snapshotted_at`** — if it's older than 30 min OR the file is missing, the data layer is stale. Write `status: red`, body "blocked on stale data_cache (snapshot age = X min, last meta = ...)" and exit. Do NOT fall back to last-known data.
+   - `data_cache/positions.json` — every open position from `funding_arb_positions WHERE status = 'open'` (NDJSON; one JSON object per line).
+   - `data_cache/fills_24h.json` — fills last 24h.
+   - `data_cache/funding_rates_live.json` — latest row per (exchange, symbol).
+   - `data_cache/arb_reports_24h.json` — analyzer findings last 24h.
+   - `data_cache/quality_metrics_1h.json` — per-venue inversion rate + snapshot freshness (computed on the fly from `orderbook_snapshots`).
+   - Note: `btc_hedger_funding_payments` is NOT in the snapshot v1; if you need it, request via a one-shot operator task (`READY_NNN_query_btc_hedger.md`) and wait for next cycle.
 4. `strategies/active/*.md` — declared limits per strategy (capital cap,
    leverage cap, drawdown trigger, max correlation).
 5. `strategies/proposed/*.md` — anything pending your verdict (you owe

@@ -43,8 +43,36 @@ Database: TimescaleDB (Postgres 16). Key tables: `orderbook_snapshots`
 `arb_reports`, `fills`, `positions`, `funding_rates_live`,
 `btc_hedger_funding_payments`, `quality_metrics`, `exchanges`.
 
+**Data access pattern (CRITICAL).** The Cowork scheduled-task sandbox
+where you (the agents) run does NOT have direct DB access. The only
+path to DB data is via the operator. A separate Cowork scheduled task
+`arb-data-snapshot` runs every 10 min and authors
+`READY_NNN_db_snapshot_<ts>.md` operator tasks. The operator picks them
+up (its existing 5-min poll loop), runs `scripts/snapshot_db.sh`, and
+dumps fresh JSON files to `data_cache/`. You read from `data_cache/`,
+never from psql directly.
+
+Files in `data_cache/` (refreshed every ~10 min):
+
+- `data_cache/positions.json` — all open positions (status='open')
+- `data_cache/fills_24h.json` — fills last 24h
+- `data_cache/funding_rates_live.json` — latest row per (exchange, symbol)
+- `data_cache/arb_reports_24h.json` — analyzer findings last 24h
+- `data_cache/quality_metrics_1h.json` — venue data quality last 1h
+- `data_cache/balances.json` — per-venue balances if available
+- `data_cache/_meta.json` — `{"snapshotted_at": "<UTC iso>", "tables_ok": [...], "tables_failed": [...]}`
+
+If `data_cache/_meta.json` is missing or `snapshotted_at` is older than
+30 min, the data layer is degraded:
+- Roles that need data should write a `status: red` "blocked on stale
+  data_cache" report and exit. Do NOT fall back to last-known data and
+  pretend it's fresh.
+- Roles do NOT author their own snapshot tasks (the
+  `arb-data-snapshot` scheduled task owns that). Just report blocked.
+
 There is **no backtester**. Strategy validation = paper-trading the live
-parser feed or pulling historical `orderbook_1min`.
+parser feed or pulling historical `orderbook_1min` (request a one-shot
+historical-pull operator task).
 
 ---
 
