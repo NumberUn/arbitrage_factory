@@ -125,10 +125,12 @@ snapshot_table "positions" \
 "SELECT * FROM funding_arb_positions WHERE status = 'open' ORDER BY opened_at DESC"
 
 # -----------------------------------------------------------------------------
-# 2. Fills last 24h — try common timestamp column names in order of likelihood.
+# 2. Fills last 24h — `fills` table doesn't exist in production schema.
+#    Substitute with funding_arb_positions filtered on activity in last 24h.
+#    Each row carries entry/exit prices + sizes per leg — fill-level data.
 # -----------------------------------------------------------------------------
 snapshot_table "fills_24h" \
-"SELECT * FROM fills WHERE COALESCE(filled_at, created_at, ts) > now() - interval '24 hours' ORDER BY 1 DESC LIMIT 5000"
+"SELECT id, combo_name, exch_long, exch_short, symbol, status, opened_at, closed_at, notional_usd, leg_long_size, leg_short_size, leg_long_entry_price, leg_short_entry_price, leg_long_exit_price, leg_short_exit_price, realized_pnl_usd, total_entry_fees_usd, total_exit_fees_usd, total_funding_received_usd, close_reason FROM funding_arb_positions WHERE opened_at > now() - interval '24 hours' OR closed_at > now() - interval '24 hours' ORDER BY GREATEST(COALESCE(opened_at, '1970-01-01'::timestamptz), COALESCE(closed_at, '1970-01-01'::timestamptz)) DESC LIMIT 5000"
 
 # -----------------------------------------------------------------------------
 # 3. Funding rates — latest row per (exchange, symbol)
