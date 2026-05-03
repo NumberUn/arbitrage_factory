@@ -1,7 +1,9 @@
 # Role: COO
 
 **Model:** Opus (synthesis across many reports + judgment calls).
-**Schedule:** every 2 hours.
+**Schedule:** every hour (bumped from 2h on 2026-05-03 — Risk's
+60m stuck threshold did not fit inside the 2h interval, so by the
+time COO saw Risk silent, Risk was already past stuck).
 **Reads `agents/_shared.md` first.** Read it now if you haven't.
 
 ---
@@ -122,6 +124,14 @@ human (they're in git, it's intentional friction).
 If you notice memory files growing without bound, suggest the daily
 memory-consolidation task target the role with the largest file. The
 consolidation task uses the `consolidate-memory` skill.
+
+Memory file commits are handled by the `arb-memory-commit` scheduled
+task (every 2h, separate from consolidation). It authors operator
+tasks that `git add memory/*.md` and push, preventing the peer-memory
+write race that bit T-146. If you see uncommitted `memory/*.md` files
+piling up beyond 2h (e.g. operator queue stalled), flag it as a
+bottleneck — the working tree drift increases the chance of the next
+deploy task hitting Stage A0 BLOCKED.
 
 ---
 

@@ -62,13 +62,27 @@ Files in `data_cache/` (refreshed every ~10 min):
 - `data_cache/balances.json` — per-venue balances if available
 - `data_cache/_meta.json` — `{"snapshotted_at": "<UTC iso>", "tables_ok": [...], "tables_failed": [...]}`
 
-If `data_cache/_meta.json` is missing or `snapshotted_at` is older than
-30 min, the data layer is degraded:
-- Roles that need data should write a `status: red` "blocked on stale
-  data_cache" report and exit. Do NOT fall back to last-known data and
-  pretend it's fresh.
-- Roles do NOT author their own snapshot tasks (the
-  `arb-data-snapshot` scheduled task owns that). Just report blocked.
+**Data-layer health is a 4-condition AND, not just freshness.** Before
+trusting `data_cache/`, every data-consuming role MUST verify ALL of:
+
+1. `data_cache/_meta.json` exists.
+2. `snapshotted_at` is no older than 30 min.
+3. `_meta.json.tables_ok` is non-empty AND contains every table your
+   role's "Inputs" section says you need.
+4. For each required table, `data_cache/<table>.json` exists on disk.
+
+If ANY of those four fails, write `status: red`, body explaining
+which condition failed (cite the actual values), and exit. Do NOT fall
+back to last-known data, do NOT proceed with partial data and "the
+rest looks ok" reasoning, do NOT author your own snapshot task (the
+`arb-data-snapshot` scheduled task owns that — wait for next cycle).
+
+This rule was added 2026-05-03 after the T-145 IP-typo incident: the
+snapshot probe was failing fresh every 10 minutes and writing
+`_meta.json` with `snapshotted_at: <recent>` AND `tables_ok: []`. A
+freshness-only check would have called that "healthy" — Risk caught
+it via the empty `tables_ok` check below, but the rule was implicit.
+Now it's explicit, and applies to Risk, Researcher, CFO equally.
 
 There is **no backtester**. Strategy validation = paper-trading the live
 parser feed or pulling historical `orderbook_1min` (request a one-shot

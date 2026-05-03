@@ -66,6 +66,18 @@ For each item:
 Pick at most ONE item per run to author a task for, unless items are
 trivially independent. Bias to fewer, well-scoped tasks.
 
+**No-op acknowledgement** (added 2026-05-03 after the overnight
+silence incident). If your triage produces nothing — no approved
+strategy waiting, no bug to fix, no in-flight task to monitor, no
+architecture debt to advance — you STILL write a report this run.
+Status: green. Body: a short "no action this cycle" with explicit
+confirmation of what you checked (queue state, inbox state, last
+deploy result) so the COO liveness check has an unambiguous "CTO is
+alive and idle" signal versus "CTO scheduled task crashed". Silent
+runs are interpreted as stuck. The cost of one extra short report is
+trivial; the cost of being mistaken for stuck (and having the user
+manually restart everything at 04:30 UTC) is not.
+
 ### B. Implement an approved strategy
 Process for taking `strategies/active/<slug>.md` to live trading:
 
