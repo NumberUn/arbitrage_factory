@@ -18,7 +18,7 @@
 # Each table file is NDJSON (one JSON object per line). Empty result = empty file.
 #
 # Connection (overridable via env):
-#   EC2_HOST   default: ubuntu@3.115.49.195            (Tokyo, from existing scripts)
+#   EC2_HOST   default: ubuntu@35.75.232.42            (Tokyo)
 #   SSH_KEY    default: $HOME/.ssh/tokyo_key.pem
 #   REMOTE_REPO default: /home/ubuntu/arbitrage_factory (matches run_daily_quarantine.sh)
 #   DB_USER    default: arb
@@ -33,7 +33,7 @@ cd "$REPO_DIR"
 DATA_DIR="$REPO_DIR/data_cache"
 mkdir -p "$DATA_DIR"
 
-EC2_HOST="${EC2_HOST:-ubuntu@3.115.49.195}"
+EC2_HOST="${EC2_HOST:-ubuntu@35.75.232.42}"
 SSH_KEY="${SSH_KEY:-$HOME/.ssh/tokyo_key.pem}"
 REMOTE_REPO="${REMOTE_REPO:-/home/ubuntu/arbitrage_factory}"
 DB_USER="${DB_USER:-arb}"
