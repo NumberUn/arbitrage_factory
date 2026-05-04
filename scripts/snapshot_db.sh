@@ -163,6 +163,28 @@ snapshot_table "quality_metrics_1h" \
  ORDER BY e.slug"
 
 # -----------------------------------------------------------------------------
+# 6. Per-venue balances — invoked via scripts/snapshot_balances.sh, which
+#    SSHes to EC2 and runs `docker exec arb-trader /app/trader
+#    -mode=balance-snapshot`. Output lands at data_cache/balances.json.
+#    Failure here does NOT abort the rest of the snapshot — balances are
+#    one of N tables and a per-venue degradation is recorded in _meta.json.
+# -----------------------------------------------------------------------------
+if "$REPO_DIR/scripts/snapshot_balances.sh"; then
+  OK_TABLES+=("balances")
+  echo "OK  : balances → $DATA_DIR/balances.json"
+else
+  rc=$?
+  FAIL_TABLES+=("balances")
+  if [ "$rc" -eq 2 ]; then
+    ERRORS+=("balances: ssh probe failed")
+  else
+    err_summary=$(head -2 "$DATA_DIR/_balances.err" 2>/dev/null | tr '\n' ' ' | head -c 300)
+    ERRORS+=("balances: $err_summary")
+  fi
+  echo "FAIL: balances — exit=$rc" >&2
+fi
+
+# -----------------------------------------------------------------------------
 # Write meta.json
 # -----------------------------------------------------------------------------
 SNAPSHOT_TS="$(date -u +%FT%TZ)"

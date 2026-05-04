@@ -118,6 +118,15 @@ func main() {
 		}
 	}
 
+	// Balance snapshot subcommand — emit one NDJSON line per venue to
+	// stdout, then exit. Used by scripts/snapshot_balances.sh as the
+	// CFO data-pipeline source. Does NOT require ≥ 2 exchanges.
+	if *mode == "balance-snapshot" {
+		snapCtx, snapCancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer snapCancel()
+		os.Exit(RunBalanceSnapshot(snapCtx, exchanges, log))
+	}
+
 	if len(exchanges) < 2 {
 		log.Fatal("need at least 2 enabled exchanges for arbitrage")
 	}
