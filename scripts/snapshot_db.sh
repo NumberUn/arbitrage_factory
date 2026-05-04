@@ -122,7 +122,7 @@ rm -f "$DATA_DIR/_probe.err"
 # 1. Open positions
 # -----------------------------------------------------------------------------
 snapshot_table "positions" \
-"SELECT * FROM funding_arb_positions WHERE status = 'open' ORDER BY opened_at DESC"
+"SELECT * FROM funding_arb_positions WHERE status IN ('opening', 'holding', 'closing') ORDER BY opened_at DESC"
 
 # -----------------------------------------------------------------------------
 # 2. Fills last 24h — `fills` table doesn't exist in production schema.

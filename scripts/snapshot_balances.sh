@@ -57,7 +57,7 @@ echo "EC2_HOST=$EC2_HOST"
 # stdout = NDJSON rows (captured to $TMP), stderr = zap logs (captured to $ERR
 # for diagnostics, only kept on failure).
 if ssh "${SSH_OPTS[@]}" "$EC2_HOST" \
-     "docker exec arb-trader /app/trader -mode=balance-snapshot --config /app/configs/config.yaml" \
+     "docker exec arb-trader /trader -mode=balance-snapshot --config /app/configs/config.yaml" \
      > "$TMP" 2> "$ERR"
 then
   # Strip blank lines.
